@@ -1,0 +1,724 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://iced-t3.griset.io/manifest/v1/schema.json",
+  "title": "iced-t3 Compiled Reconciler Manifest (v1)",
+  "description": "Versioned contract for compiled iced-t3 reconciler manifests. Use #/$defs/rawManifest to validate raw manifests prior to t3-oracle compilation.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "runtimeVersion",
+    "targets",
+    "operations",
+    "themes",
+    "migrations",
+    "defaults"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "runtimeVersion": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "targets": {
+      "$ref": "#/$defs/targetsMap"
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/compiledOperation"
+      }
+    },
+    "themes": {
+      "$ref": "#/$defs/themesMap"
+    },
+    "migrations": {
+      "$ref": "#/$defs/migrationsList"
+    },
+    "defaults": {
+      "$ref": "#/$defs/defaultsMap"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "targetId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+    },
+    "octalPermissions": {
+      "type": "string",
+      "pattern": "^0[0-7]{3}$"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?:[^/\\\\\\x00-\\x1f.][^/\\\\\\x00-\\x1f]*|\\.[^/\\\\\\x00-\\x1f.][^/\\\\\\x00-\\x1f]*|\\.\\.[^/\\\\\\x00-\\x1f]+)(?:/(?:[^/\\\\\\x00-\\x1f.][^/\\\\\\x00-\\x1f]*|\\.[^/\\\\\\x00-\\x1f.][^/\\\\\\x00-\\x1f]*|\\.\\.[^/\\\\\\x00-\\x1f]+))*$"
+    },
+    "absoluteFilePath": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^/"
+    },
+    "sha256Hash": {
+      "type": "string",
+      "pattern": "^(sha256:)?[0-9a-f]{64}$"
+    },
+    "pathSegments": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "absentSentinel": {
+      "type": "object",
+      "required": ["__iced_t3_absent__"],
+      "properties": {
+        "__iced_t3_absent__": {
+          "const": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "operationValue": {
+      "not": {
+        "$ref": "#/$defs/absentSentinel"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/operationValue"
+      },
+      "items": {
+        "$ref": "#/$defs/operationValue"
+      }
+    },
+    "targetSpec": {
+      "type": "object",
+      "required": ["relativePath", "format", "permissions"],
+      "properties": {
+        "relativePath": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "format": {
+          "type": "string",
+          "enum": ["json-object", "json-array", "theme-files"]
+        },
+        "permissions": {
+          "$ref": "#/$defs/octalPermissions"
+        },
+        "dirPermissions": {
+          "$ref": "#/$defs/octalPermissions"
+        }
+      },
+      "additionalProperties": false
+    },
+    "targetsMap": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/targetId"
+      },
+      "patternProperties": {
+        "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$": {
+          "$ref": "#/$defs/targetSpec"
+        }
+      },
+      "additionalProperties": false
+    },
+    "keybindingRule": {
+      "type": "object",
+      "required": ["key", "command"],
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "command": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "when": {
+          "$ref": "#/$defs/nonEmptyString"
+        }
+      },
+      "additionalProperties": false
+    },
+    "leafUnit": {
+      "type": "object",
+      "required": ["path", "value", "expectedPersistedForms"],
+      "properties": {
+        "path": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        },
+        "value": {
+          "$ref": "#/$defs/operationValue"
+        },
+        "expectedPersistedForms": {
+          "type": "array",
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "operationMode": {
+      "type": "string",
+      "enum": ["enforce", "default", "seedOnce"]
+    },
+    "operationStrategy": {
+      "type": "string",
+      "enum": [
+        "atomic",
+        "leaves",
+        "recordEntry",
+        "setMembers",
+        "keybindingRules"
+      ]
+    },
+    "operationRetire": {
+      "type": "string",
+      "enum": [
+        "none",
+        "removeKey",
+        "removeEntryIfOwned",
+        "removeOwnedMembers"
+      ]
+    },
+    "operationStrategyConstraints": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "const": "atomic"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "properties": {
+              "retire": {
+                "enum": ["none", "removeKey"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "const": "leaves"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "minItems": 1
+              },
+              "value": {
+                "type": "object",
+                "minProperties": 1
+              },
+              "retire": {
+                "enum": ["none", "removeKey"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "const": "recordEntry"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "minItems": 2
+              },
+              "value": {
+                "type": "object"
+              },
+              "retire": {
+                "enum": ["none", "removeEntryIfOwned", "removeKey"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "const": "setMembers"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "minItems": 1
+              },
+              "value": {
+                "type": "array",
+                "uniqueItems": true
+              },
+              "retire": {
+                "enum": ["none", "removeOwnedMembers", "removeKey"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "const": "keybindingRules"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "maxItems": 0
+              },
+              "value": {
+                "type": "array",
+                "maxItems": 256,
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "#/$defs/keybindingRule"
+                }
+              },
+              "retire": {
+                "enum": ["none", "removeOwnedMembers"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "seedOnce"
+              }
+            },
+            "required": ["mode"]
+          },
+          "then": {
+            "properties": {
+              "retire": {
+                "const": "none"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "rawOperation": {
+      "type": "object",
+      "required": ["id", "target", "path", "mode", "strategy", "value", "retire"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "target": {
+          "$ref": "#/$defs/targetId"
+        },
+        "path": {
+          "$ref": "#/$defs/pathSegments"
+        },
+        "mode": {
+          "$ref": "#/$defs/operationMode"
+        },
+        "strategy": {
+          "$ref": "#/$defs/operationStrategy"
+        },
+        "value": {
+          "$ref": "#/$defs/operationValue"
+        },
+        "expectedPersistedForms": {
+          "type": "array"
+        },
+        "leafUnits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/leafUnit"
+          }
+        },
+        "retire": {
+          "$ref": "#/$defs/operationRetire"
+        },
+        "source": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "allowExternalInstance": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/operationStrategyConstraints"
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "not": {
+                  "const": "leaves"
+                }
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "not": {
+              "required": ["leafUnits"]
+            }
+          }
+        }
+      ]
+    },
+    "compiledOperation": {
+      "type": "object",
+      "required": [
+        "id",
+        "target",
+        "path",
+        "mode",
+        "strategy",
+        "value",
+        "expectedPersistedForms",
+        "retire"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "target": {
+          "$ref": "#/$defs/targetId"
+        },
+        "path": {
+          "$ref": "#/$defs/pathSegments"
+        },
+        "mode": {
+          "$ref": "#/$defs/operationMode"
+        },
+        "strategy": {
+          "$ref": "#/$defs/operationStrategy"
+        },
+        "value": {
+          "$ref": "#/$defs/operationValue"
+        },
+        "expectedPersistedForms": {
+          "type": "array",
+          "minItems": 1
+        },
+        "leafUnits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/leafUnit"
+          }
+        },
+        "retire": {
+          "$ref": "#/$defs/operationRetire"
+        },
+        "source": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "allowExternalInstance": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/operationStrategyConstraints"
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "const": "leaves"
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "required": ["leafUnits"]
+          },
+          "else": {
+            "not": {
+              "required": ["leafUnits"]
+            }
+          }
+        }
+      ]
+    },
+    "themeSpec": {
+      "type": "object",
+      "required": ["sourcePath", "contentHash"],
+      "properties": {
+        "sourcePath": {
+          "$ref": "#/$defs/absoluteFilePath"
+        },
+        "contentHash": {
+          "$ref": "#/$defs/sha256Hash"
+        },
+        "mode": {
+          "$ref": "#/$defs/operationMode"
+        },
+        "retire": {
+          "type": "string",
+          "enum": ["none", "removeFile"]
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "seedOnce"
+          }
+        },
+        "required": ["mode"]
+      },
+      "then": {
+        "properties": {
+          "retire": {
+            "const": "none"
+          }
+        }
+      }
+    },
+    "themesMap": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,47}$",
+        "not": {
+          "enum": [
+            "system",
+            "light",
+            "dark",
+            "t3-code",
+            "t3-chat",
+            "grove",
+            "ocean",
+            "ember",
+            "iris",
+            "t3-chat-dark",
+            "t3-grove",
+            "t3-ocean",
+            "t3-ember",
+            "t3-iris"
+          ]
+        }
+      },
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9-]{0,47}$": {
+          "$ref": "#/$defs/themeSpec"
+        }
+      },
+      "additionalProperties": false
+    },
+    "migrationImportLegacySeedLedger": {
+      "type": "object",
+      "required": ["id", "version", "target", "kind", "params"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "target": {
+          "$ref": "#/$defs/targetId"
+        },
+        "kind": {
+          "const": "importLegacySeedLedger"
+        },
+        "params": {
+          "type": "object",
+          "required": ["legacyRelativePath"],
+          "properties": {
+            "legacyRelativePath": {
+              "$ref": "#/$defs/relativePath"
+            },
+            "deleteAfterImport": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "migrationRemoveKey": {
+      "type": "object",
+      "required": ["id", "version", "target", "kind", "params"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "target": {
+          "$ref": "#/$defs/targetId"
+        },
+        "kind": {
+          "const": "removeKey"
+        },
+        "params": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {
+            "path": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/nonEmptyString"
+              }
+            },
+            "onlyIfValueEquals": true
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "migrationRemoveRecordEntry": {
+      "type": "object",
+      "required": ["id", "version", "target", "kind", "params"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "target": {
+          "$ref": "#/$defs/targetId"
+        },
+        "kind": {
+          "const": "removeRecordEntry"
+        },
+        "params": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {
+            "path": {
+              "type": "array",
+              "minItems": 2,
+              "items": {
+                "$ref": "#/$defs/nonEmptyString"
+              }
+            },
+            "onlyIfValueEquals": true
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "migrationsList": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/migrationImportLegacySeedLedger"
+          },
+          {
+            "$ref": "#/$defs/migrationRemoveKey"
+          },
+          {
+            "$ref": "#/$defs/migrationRemoveRecordEntry"
+          }
+        ]
+      }
+    },
+    "defaultEntry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["hasDefault", "value"],
+          "properties": {
+            "hasDefault": {
+              "const": true
+            },
+            "value": true
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["hasDefault"],
+          "properties": {
+            "hasDefault": {
+              "const": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "defaultsMap": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyString"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/defaultEntry"
+      }
+    },
+    "rawManifest": {
+      "title": "iced-t3 Raw Reconciler Manifest (v1)",
+      "description": "Pre-compilation manifest emitted by Nix modules and validated/compiled by t3-oracle.",
+      "type": "object",
+      "required": ["schemaVersion", "targets", "operations"],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "runtimeVersion": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "targets": {
+          "$ref": "#/$defs/targetsMap"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rawOperation"
+          }
+        },
+        "themes": {
+          "$ref": "#/$defs/themesMap"
+        },
+        "migrations": {
+          "$ref": "#/$defs/migrationsList"
+        },
+        "defaults": {
+          "$ref": "#/$defs/defaultsMap"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

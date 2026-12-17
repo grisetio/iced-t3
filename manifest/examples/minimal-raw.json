@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "targets": {
+    "serverSettings": {
+      "relativePath": "settings.json",
+      "format": "json-object",
+      "permissions": "0600"
+    }
+  },
+  "operations": [
+    {
+      "id": "server.automaticGitFetchInterval",
+      "target": "serverSettings",
+      "path": ["automaticGitFetchInterval"],
+      "mode": "default",
+      "strategy": "atomic",
+      "value": 30000,
+      "retire": "removeKey",
+      "source": "programs.t3.settings.automaticGitFetchInterval"
+    },
+    {
+      "id": "server.branchNamePrefix",
+      "target": "serverSettings",
+      "path": ["branchNamePrefix"],
+      "mode": "enforce",
+      "strategy": "atomic",
+      "value": "t3",
+      "retire": "removeKey",
+      "source": "programs.t3.settings.branchNamePrefix"
+    }
+  ]
+}

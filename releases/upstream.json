@@ -1,0 +1,26 @@
+{
+  "platforms": {
+    "aarch64-darwin": {
+      "asset": "t3-0.1.16-darwin-arm64.tar.gz",
+      "hash": "sha256-qctVo5yY59E16WbtzMIioIx926I8lQ5nMKPgRe/XFLE=",
+      "sha256": "a9cb55a39c98e7d135e966edccc222a08c7ddba23c950e6730a3e045efd714b1",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.16/t3-0.1.16-darwin-arm64.tar.gz"
+    },
+    "aarch64-linux": {
+      "asset": "t3-0.1.16-linux-arm64.tar.gz",
+      "hash": "sha256-RGY9WCyVB3Tvn7FQc0nZYQLdPnH1tyiojiCs9ntEfAQ=",
+      "sha256": "44663d582c950774ef9fb1507349d96102dd3e71f5b728a88e20acf67b447c04",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.16/t3-0.1.16-linux-arm64.tar.gz"
+    },
+    "x86_64-linux": {
+      "asset": "t3-0.1.16-linux-x64.tar.gz",
+      "hash": "sha256-8bp+86ZAEmz9/9Mo4t28PWNKolEYmInxCyJCpIHUE8o=",
+      "sha256": "f1ba7ef3a640126cfdffd328e2ddbc3d634aa251189889f10b2242a481d413ca",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.16/t3-0.1.16-linux-x64.tar.gz"
+    }
+  },
+  "publishedAt": "2026-12-12T12:02:00Z",
+  "repo": "pingdotgg/t3code",
+  "tag": "v0.1.16",
+  "version": "0.1.16"
+}
