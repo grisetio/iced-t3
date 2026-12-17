@@ -60,6 +60,50 @@
             platforms = supportedSystems;
           };
         };
+
+      reconcilerSource = builtins.path {
+        name = "iced-t3-reconciler";
+        path = ./reconciler;
+        filter =
+          path: type:
+          !(type == "directory" && baseNameOf path == "__pycache__") && !(nixpkgs.lib.hasSuffix ".pyc" path);
+      };
+
+      mkReconcilerPackage =
+        pkgs:
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "t3-reconcile";
+          version = "0.1.0";
+          dontUnpack = true;
+          dontConfigure = true;
+          dontBuild = true;
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/libexec/t3-reconcile" "$out/bin"
+            cp -R ${reconcilerSource} "$out/libexec/t3-reconcile/reconciler"
+            chmod -R u+w "$out/libexec/t3-reconcile/reconciler"
+            cat > "$out/libexec/t3-reconcile/t3_reconcile_main.py" <<'PY'
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+            from reconciler.cli import main
+
+            raise SystemExit(main())
+            PY
+            makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/t3-reconcile" \
+              --add-flags "-I" \
+              --add-flags "$out/libexec/t3-reconcile/t3_reconcile_main.py"
+            runHook postInstall
+          '';
+          meta = {
+            description = "Crash-safe reconciler applying compiled iced-t3 manifests to writable T3 profile files";
+            mainProgram = "t3-reconcile";
+            platforms = supportedSystems;
+          };
+        };
     in
     {
       lib = {
@@ -98,9 +142,15 @@
             script = ./scripts/t3_oracle.py;
             description = "Build-time introspection, validation, and compilation oracle for iced-t3 manifests";
           };
+          t3-reconcile = mkReconcilerPackage pkgs;
         in
         {
-          inherit t3-runtime t3-bump t3-oracle;
+          inherit
+            t3-runtime
+            t3-bump
+            t3-oracle
+            t3-reconcile
+            ;
           default = t3-runtime;
         }
       );
@@ -199,6 +249,36 @@
                 chmod -R u+w ./src
                 cd ./src
                 python3 -m unittest discover -s tests -v
+                touch "$out"
+              '';
+
+          reconciler-tests =
+            pkgs.runCommand "iced-t3-reconciler-tests"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                T3_RECONCILE_BIN = "${self.packages.${system}.t3-reconcile}/bin/t3-reconcile";
+              }
+              ''
+                cp -R ${self} ./src
+                chmod -R u+w ./src
+                (
+                  cd ./src
+                  python3 -m unittest discover -s tests -p 'test_reconciler*.py' -v
+                )
+
+                # The installed package must ignore CWD shadowing and preserve caller PYTHONPATH across exec.
+                standalone="$(mktemp -d)"
+                mkdir -p "$standalone/reconciler"
+                printf 'raise RuntimeError("shadowed by CWD")\n' > "$standalone/reconciler/__init__.py"
+                (
+                  cd "$standalone"
+                  "$T3_RECONCILE_BIN" --help > help.txt
+                  test -s help.txt
+                  PYTHONPATH="/caller/sentinel" "$T3_RECONCILE_BIN" exec \
+                    --state-dir "$standalone/state" \
+                    --manifest "${self}/manifest/examples/minimal-compiled.json" \
+                    -- python3 -c 'import os; assert os.environ.get("PYTHONPATH") == "/caller/sentinel", os.environ.get("PYTHONPATH")'
+                )
                 touch "$out"
               '';
 
