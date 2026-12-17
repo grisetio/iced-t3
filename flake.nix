@@ -3,10 +3,18 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    home-manager = {
+      url = "github:nix-community/home-manager";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      home-manager,
+    }:
     let
       supportedSystems = [
         "aarch64-darwin"
@@ -77,6 +85,27 @@
           assertNoManifestSecrets
           ;
         manifestSchema = ./manifest/schema.json;
+      };
+
+      homeManagerModules = rec {
+        default = import ./modules/home-manager.nix {
+          inherit self runtimeLib oracleLib;
+        };
+        t3 = default;
+      };
+
+      nixosModules = rec {
+        default = import ./modules/nixos.nix {
+          inherit self runtimeLib oracleLib;
+        };
+        t3 = default;
+      };
+
+      darwinModules = rec {
+        default = import ./modules/darwin.nix {
+          inherit self runtimeLib oracleLib;
+        };
+        t3 = default;
       };
 
       packages = forAllSystems (
@@ -178,6 +207,20 @@
           t3Bin = runtimeLib.resolveT3Binary runtime;
         in
         {
+          module-tests = import ./tests/modules {
+            inherit
+              self
+              pkgs
+              system
+              nixpkgs
+              home-manager
+              runtime
+              introspection
+              runtimeLib
+              oracleLib
+              ;
+          };
+
           formatting =
             pkgs.runCommand "iced-t3-formatting"
               {
@@ -185,7 +228,10 @@
               }
               ''
                 cd ${self}
-                nixfmt --check flake.nix lib/runtime.nix lib/oracle.nix
+                mapfile -t nix_files < <(find . -path './.work' -prune -o -path './.git' -prune -o -name '*.nix' -type f -print | sort)
+                if [ "''${#nix_files[@]}" -gt 0 ]; then
+                  nixfmt --check "''${nix_files[@]}"
+                fi
                 touch "$out"
               '';
 
