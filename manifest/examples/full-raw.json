@@ -1,0 +1,225 @@
+{
+  "schemaVersion": 1,
+  "targets": {
+    "serverSettings": {
+      "relativePath": "settings.json",
+      "format": "json-object",
+      "permissions": "0600"
+    },
+    "desktopSettings": {
+      "relativePath": "desktop-settings.json",
+      "format": "json-object",
+      "permissions": "0600"
+    },
+    "clientSettings": {
+      "relativePath": "client-settings.json",
+      "format": "json-object",
+      "permissions": "0600"
+    },
+    "keybindings": {
+      "relativePath": "keybindings.json",
+      "format": "json-array",
+      "permissions": "0644"
+    },
+    "themes": {
+      "relativePath": "themes",
+      "format": "theme-files",
+      "permissions": "0644",
+      "dirPermissions": "0755"
+    }
+  },
+  "operations": [
+    {
+      "id": "server.providerInstances.codex",
+      "target": "serverSettings",
+      "path": ["providerInstances", "codex"],
+      "mode": "enforce",
+      "strategy": "recordEntry",
+      "value": {
+        "driver": "codex",
+        "enabled": true,
+        "config": {
+          "binaryPath": "/usr/bin/codex",
+          "launchArgs": ""
+        }
+      },
+      "retire": "removeEntryIfOwned",
+      "source": "programs.t3.providerInstances.codex"
+    },
+    {
+      "id": "server.providerInstances.claudeAgent",
+      "target": "serverSettings",
+      "path": ["providerInstances", "claudeAgent"],
+      "mode": "default",
+      "strategy": "leaves",
+      "value": {
+        "driver": "claudeAgent",
+        "enabled": true,
+        "config": {
+          "binaryPath": "/usr/bin/claude"
+        }
+      },
+      "retire": "removeKey",
+      "source": "programs.t3.providerInstances.claudeAgent"
+    },
+    {
+      "id": "server.defaultModelSelection",
+      "target": "serverSettings",
+      "path": ["defaultModelSelection"],
+      "mode": "default",
+      "strategy": "atomic",
+      "value": {
+        "instanceId": "codex",
+        "model": "gpt-6-luna",
+        "options": [
+          {
+            "id": "reasoningEffort",
+            "value": "high"
+          }
+        ]
+      },
+      "retire": "removeKey",
+      "source": "programs.t3.settings.defaultModelSelection"
+    },
+    {
+      "id": "server.textGenerationModelSelection",
+      "target": "serverSettings",
+      "path": ["textGenerationModelSelection"],
+      "mode": "default",
+      "strategy": "atomic",
+      "value": {
+        "instanceId": "codex",
+        "model": "gpt-6-luna",
+        "options": [
+          {
+            "id": "reasoningEffort",
+            "value": "low"
+          }
+        ]
+      },
+      "retire": "removeKey",
+      "source": "programs.t3.settings.textGenerationModelSelection"
+    },
+    {
+      "id": "server.providerModelPreferences",
+      "target": "serverSettings",
+      "path": ["providerModelPreferences"],
+      "mode": "default",
+      "strategy": "atomic",
+      "value": null,
+      "retire": "removeKey",
+      "source": "programs.t3.settings.providerModelPreferences"
+    },
+    {
+      "id": "server.storageCleanup",
+      "target": "serverSettings",
+      "path": ["storageCleanup"],
+      "mode": "default",
+      "strategy": "leaves",
+      "value": {
+        "logsAfterDays": 14,
+        "worktreeOnMerge": false
+      },
+      "retire": "removeKey",
+      "source": "programs.t3.settings.storageCleanup"
+    },
+    {
+      "id": "server.mcpServers.github",
+      "target": "serverSettings",
+      "path": ["mcpServers", "github"],
+      "mode": "enforce",
+      "strategy": "recordEntry",
+      "value": {
+        "enabled": true,
+        "transport": {
+          "type": "stdio",
+          "command": "npx",
+          "args": ["-y", "@modelcontextprotocol/server-github"],
+          "env": []
+        }
+      },
+      "retire": "removeEntryIfOwned",
+      "source": "programs.t3.mcpServers.github"
+    },
+    {
+      "id": "server.sourceControlHosts.github",
+      "target": "serverSettings",
+      "path": ["sourceControlHosts", "github.com"],
+      "mode": "default",
+      "strategy": "recordEntry",
+      "value": {
+        "provider": "github"
+      },
+      "retire": "removeEntryIfOwned",
+      "source": "programs.t3.settings.sourceControlHosts.\"github.com\""
+    },
+    {
+      "id": "server.disabledSkills",
+      "target": "serverSettings",
+      "path": ["disabledSkills"],
+      "mode": "default",
+      "strategy": "setMembers",
+      "value": ["example-skill"],
+      "retire": "removeOwnedMembers",
+      "source": "programs.t3.settings.disabledSkills"
+    },
+    {
+      "id": "server.sidebarAutoSettleAfterDays",
+      "target": "serverSettings",
+      "path": ["sidebarAutoSettleAfterDays"],
+      "mode": "seedOnce",
+      "strategy": "atomic",
+      "value": 7,
+      "retire": "none",
+      "source": "programs.t3.seedSettings.sidebarAutoSettleAfterDays"
+    },
+    {
+      "id": "desktop.confirmQuit",
+      "target": "desktopSettings",
+      "path": ["confirmQuit"],
+      "mode": "default",
+      "strategy": "atomic",
+      "value": "hold",
+      "retire": "removeKey",
+      "source": "programs.t3.desktopSettings.confirmQuit"
+    },
+    {
+      "id": "client.timestampFormat",
+      "target": "clientSettings",
+      "path": ["timestampFormat"],
+      "mode": "default",
+      "strategy": "atomic",
+      "value": "24-hour",
+      "retire": "removeKey",
+      "source": "programs.t3.clientSettings.timestampFormat"
+    },
+    {
+      "id": "keybindings.defaults",
+      "target": "keybindings",
+      "path": [],
+      "mode": "default",
+      "strategy": "keybindingRules",
+      "value": [
+        {
+          "key": "mod+k",
+          "command": "commandPalette.toggle"
+        }
+      ],
+      "retire": "removeOwnedMembers",
+      "source": "programs.t3.keybindings"
+    }
+  ],
+  "themes": {},
+  "migrations": [
+    {
+      "id": "import-legacy-nix-defaults",
+      "version": 1,
+      "target": "serverSettings",
+      "kind": "importLegacySeedLedger",
+      "params": {
+        "legacyRelativePath": ".nix-defaults-seeded.json",
+        "deleteAfterImport": false
+      }
+    }
+  ]
+}
