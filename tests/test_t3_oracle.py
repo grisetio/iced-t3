@@ -95,6 +95,8 @@ else:
             fail("expected one complete instance")
         if k == "providerInstances.bad":
             fail("invalid instance group")
+        if k.startswith("providerModelPreferences."):
+            fail("inside a setting that can be empty; manage it as a whole")
     if "one" in values and "two" in values:
         fail("incompatible settings")
 """
@@ -388,7 +390,67 @@ class FakeOracleTests(OracleCLI):
                 manifest(op("providerModelPreferences", bad)),
                 "providerModelPreferences",
             )
-        self.rejected(manifest(op(["providerModelPreferences", "a"], {})), "whole")
+        self.rejected(
+            manifest(op(["providerModelPreferences", "a"], {})), "recordEntry"
+        )
+        self.rejected(
+            manifest(op("providerModelPreferences", {}, strategy="recordEntry")),
+            "recordEntry requires a record path",
+        )
+        self.compiled(
+            manifest(
+                op(
+                    "providerModelPreferences",
+                    {"codex": {"hiddenModels": [], "modelOrder": []}},
+                    strategy="leaves",
+                )
+            )
+        )
+
+    def entry(self, name, value, **overrides):
+        return op(
+            ["providerModelPreferences", name],
+            value,
+            strategy="recordEntry",
+            retire="removeEntryIfOwned",
+            **overrides,
+        )
+
+    def test_provider_preference_entries_assemble_one_policy_group(self):
+        codex = {"hiddenModels": ["gpt-old"], "modelOrder": ["gpt-6-luna"]}
+        work = {"hiddenModels": [], "modelOrder": []}
+        result = self.compiled(
+            manifest(self.entry("codex", codex), self.entry("claudeWork", work))
+        )
+        self.assertEqual(
+            [o["expectedPersistedForms"] for o in result["operations"]],
+            [[codex], [work]],
+        )
+        self.assertEqual(
+            self.policies(),
+            [{"providerModelPreferences": {"codex": codex, "claudeWork": work}}],
+        )
+
+    def test_provider_preference_entries_reject_bad_values(self):
+        for bad in (
+            {},
+            {"hiddenModels": []},
+            {"hiddenModels": [], "modelOrder": [1]},
+            {"hiddenModels": "a", "modelOrder": []},
+            {"hiddenModels": [], "modelOrder": [], "extra": []},
+        ):
+            with self.subTest(bad=bad):
+                self.rejected(
+                    manifest(self.entry("codex", bad, source="nix.prefs")),
+                    "nix.prefs",
+                )
+        self.rejected(
+            manifest(
+                self.entry("codex", {"hiddenModels": [], "modelOrder": []}),
+                op("providerModelPreferences", None),
+            ),
+            "overlapping paths",
+        )
 
     def test_dotted_siblings_and_provider_groups(self):
         data = manifest(
@@ -550,6 +612,51 @@ class FakeOracleTests(OracleCLI):
                 json.dumps(first["path"]),
                 json.dumps(second["path"]),
             )
+
+    def test_auto_compact_window(self):
+        def instance(value):
+            return op(
+                ["providerInstances", "claudeAgent"],
+                {"driver": "claudeAgent", "config": {"autoCompactWindow": value}},
+                strategy="recordEntry",
+                source="nix.window",
+            )
+
+        for value in (None, "", "100000", "200000", "1000000", 100000, 200000, 1000000):
+            with self.subTest(valid=value):
+                self.run_manifest(manifest(instance(value)))
+        for value in (
+            "0",
+            "1",
+            "99999",
+            "1000001",
+            "0000100000",
+            "-1",
+            "+5",
+            " 200000",
+            "200000 ",
+            "1e5",
+            "not-a-number",
+            "\u0661\u0660\u0660\u0660\u0660\u0660",
+            "1\u06600000",
+            0,
+            1,
+            99999,
+            1000001,
+            -5,
+            True,
+            False,
+            1.5,
+            200000.0,
+            [],
+            {},
+        ):
+            with self.subTest(invalid=value):
+                self.rejected(
+                    manifest(instance(value)),
+                    "config.autoCompactWindow",
+                    "nix.window",
+                )
 
     def test_driver_config_for_whole_and_subpath_operations(self):
         invalid = {
@@ -1092,8 +1199,14 @@ class LiveOracleTests(OracleCLI):
                     strategy="recordEntry",
                 ),
                 op(
-                    "providerModelPreferences",
-                    {"codex": {"modelOrder": [], "hiddenModels": []}},
+                    ["providerModelPreferences", "codex"],
+                    {"modelOrder": [], "hiddenModels": ["gpt-old"]},
+                    strategy="recordEntry",
+                ),
+                op(
+                    ["providerModelPreferences", "claudeWork"],
+                    {"modelOrder": ["opus"], "hiddenModels": []},
+                    strategy="recordEntry",
                 ),
                 op(
                     ["providerInstances", "codex"],
@@ -1118,6 +1231,60 @@ class LiveOracleTests(OracleCLI):
         self.assertEqual(
             result["operations"][-1]["expectedPersistedForms"], [model, ABSENT]
         )
+
+    def test_live_provider_preferences_whole_object(self):
+        self.cli("introspect", "--output", self.info)
+        for value in (None, {}, {"codex": {"hiddenModels": [], "modelOrder": ["a"]}}):
+            with self.subTest(value=value):
+                self.compiled(
+                    manifest(op("providerModelPreferences", value)),
+                    "--introspection",
+                    self.info,
+                )
+
+    def test_live_provider_preference_entries_checked_as_one_record(self):
+        self.cli("introspect", "--output", self.info)
+        error = self.rejected(
+            manifest(
+                op(
+                    ["providerModelPreferences", "codex"],
+                    {"hiddenModels": [], "modelOrder": []},
+                    strategy="recordEntry",
+                    source="nix.codex",
+                ),
+                op(
+                    ["providerModelPreferences", "work"],
+                    {"hiddenModels": [], "modelOrder": ["gpt"]},
+                    strategy="recordEntry",
+                    source="nix.work",
+                ),
+                op("automaticGitFetchInterval", "bad", source="nix.fetch"),
+            ),
+            "nix.fetch",
+            "wrong type",
+            args=("--introspection", self.info),
+        )
+        self.assertNotIn("nix.codex", error)
+        self.assertNotIn("can be empty", error)
+
+    def test_live_auto_compact_window_string(self):
+        self.cli("introspect", "--output", self.info)
+        for value in ("", "200000", 200000):
+            with self.subTest(value=value):
+                self.compiled(
+                    manifest(
+                        op(
+                            ["providerInstances", "claudeAgent"],
+                            {
+                                "driver": "claudeAgent",
+                                "config": {"autoCompactWindow": value},
+                            },
+                            strategy="recordEntry",
+                        )
+                    ),
+                    "--introspection",
+                    self.info,
+                )
 
     def test_live_failure_attribution(self):
         error = self.rejected(

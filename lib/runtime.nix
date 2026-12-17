@@ -22,11 +22,17 @@ let
     themes = [ "t3-chat-dark" ];
 
     # Fork-only.
+    # Verified present in grisetio/t3code v0.1.16-fork.42. Option and type
+    # names are minified away in the SEA bundle, so the markers are the
+    # environment variables, socket names, and settings keys that survive.
     environmentTags = [ "environmentTags" ];
-    sensitiveProviderInstances = [ "sensitiveProviderInstances" ];
-    selfTextGeneration = [ "selfTextGeneration" ];
+    sensitiveProviderInstances = [ "T3CODE_SENSITIVE_PROVIDER_INSTANCES" ];
+    selfTextGeneration = [ "T3CODE_SELF_TEXT_GENERATION_PROVIDER_INSTANCES" ];
     # Not bare "elevation": that string appears in SVG attributes of stock builds.
-    elevation = [ "elevationPolicy" ];
+    elevation = [
+      "elevation.sock"
+      "t3-elevation"
+    ];
   };
 
   # Features every stock runtime built by mkT3Runtime advertises (and verifies).

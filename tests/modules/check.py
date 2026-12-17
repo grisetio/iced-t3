@@ -107,7 +107,8 @@ expected_paths = {
     ("providerInstances", "codex"),
     ("providerInstances", "claudeAgent"),
     ("providerInstances", "antigravity"),
-    ("providerModelPreferences",),
+    ("providerModelPreferences", "codex"),
+    ("providerModelPreferences", "claudeAgent"),
     ("mcpServers", "canonical-stdio"),
     ("mcpServers", "short-stdio"),
     ("mcpServers", "canonical-http"),
@@ -169,6 +170,65 @@ check(
     set_at,
 )
 check("full: migrations survive compilation", [m["kind"] for m in full["migrations"]] == ["importLegacySeedLedger", "removeKey"])
+
+# -- Per-instance providerModelPreferences through the reconciler ------------
+
+sys.path.insert(0, plan["src"])
+from reconciler.reconcile import apply_manifest  # noqa: E402
+
+preference_ops = [op for op in full["operations"] if op["path"][:1] == ["providerModelPreferences"]]
+preference_manifest = {
+    **{k: full[k] for k in ("schemaVersion", "runtimeVersion", "defaults")},
+    "targets": {"serverSettings": full["targets"]["serverSettings"]},
+    "operations": preference_ops,
+    "themes": {},
+    "migrations": [],
+}
+USER_PREFS = {"hiddenModels": ["user-hidden"], "modelOrder": []}
+DECLARED = {tuple(op["path"]): op["value"] for op in preference_ops}
+
+
+def reconcile_preferences(initial, manifest):
+    with tempfile.TemporaryDirectory() as scratch:
+        state = Path(scratch, "userdata")
+        state.mkdir(mode=0o700)
+        settings = state / "settings.json"
+        if initial is not None:
+            settings.write_text(json.dumps(initial), encoding="utf-8")
+            settings.chmod(0o600)
+        manifest_path = Path(scratch, "manifest.json")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        apply_manifest(state, manifest_path)
+        first = json.loads(settings.read_text(encoding="utf-8"))
+        retired = {**manifest, "operations": [op for op in manifest["operations"] if op["path"][1] != "codex"]}
+        manifest_path.write_text(json.dumps(retired), encoding="utf-8")
+        apply_manifest(state, manifest_path)
+        return first, json.loads(settings.read_text(encoding="utf-8"))
+
+
+check(
+    "full: T3's providerModelPreferences default is null",
+    full["defaults"]["providerModelPreferences"] == {"hasDefault": True, "value": None},
+)
+for label, initial in [
+    ("absent settings.json", None),
+    ("providerModelPreferences: null", {"providerModelPreferences": None}),
+    ("sibling user entry", {"providerModelPreferences": {"claudeWork": USER_PREFS}}),
+]:
+    first, retired = reconcile_preferences(initial, preference_manifest)
+    siblings = {"claudeWork": USER_PREFS} if "sibling" in label else {}
+    expected = {**siblings, **{path[1]: value for path, value in DECLARED.items()}}
+    check(
+        f"full: preferences apply per instance from {label}",
+        first == {"providerModelPreferences": expected},
+        json.dumps(first),
+    )
+    expected.pop("codex")
+    check(
+        f"full: retiring codex preferences from {label} keeps the other entries",
+        retired == {"providerModelPreferences": expected},
+        json.dumps(retired),
+    )
 
 wrapper = Path(full_plan["wrapper"]).read_text(encoding="utf-8")
 manifest_path = full_plan["compiled"]

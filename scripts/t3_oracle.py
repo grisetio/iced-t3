@@ -852,9 +852,19 @@ def validate_config(config, where):
             require(isinstance(value, bool), f"{field}: expected boolean")
         elif key == "autoCompactWindow":
             require(
-                value is None or (type(value) is int and value > 0),
-                f"{field}: expected a positive integer or null",
+                valid_auto_compact_window(value),
+                f"{field}: expected an empty string, an integer in 100000..1000000 "
+                "(as a digit string without leading zeros or number), or null",
             )
+
+
+def valid_auto_compact_window(value):
+    """T3 stores the window as a digit string; "" means the provider default."""
+    if value is None or value == "":
+        return True
+    if isinstance(value, str):
+        return bool(re.fullmatch(r"[1-9][0-9]*", value)) and 100_000 <= int(value) <= 1_000_000
+    return type(value) is int and 100_000 <= value <= 1_000_000
 
 
 def provider_policy_value(name, instance, contributors):
@@ -889,23 +899,35 @@ def provider_policy_value(name, instance, contributors):
     return instance
 
 
-def validate_preferences(op):
-    where = describe(op)
-    value = op["value"]
+def validate_model_preferences(key, prefs, where):
+    fields(prefs, where, ["hiddenModels", "modelOrder"])
     require(
-        len(op["path"]) == 1,
-        f"{where}: manage nullable providerModelPreferences as a whole",
+        nonempty(key) and all(map(string_list, prefs.values())),
+        f"{where}: invalid model preferences",
+    )
+
+
+def validate_preferences(op):
+    """Whole nullable object (atomic) or one instance entry (recordEntry)."""
+    where = describe(op)
+    path, value = op["path"], op["value"]
+    if len(path) == 2:
+        require(
+            op["strategy"] == "recordEntry",
+            f"{where}: manage providerModelPreferences.<id> with recordEntry",
+        )
+        validate_model_preferences(path[1], value, where)
+        return
+    require(
+        len(path) == 1,
+        f"{where}: manage providerModelPreferences as a whole or per instance",
     )
     if value is not None:
         require(
             isinstance(value, dict), f"{where}: expected a preferences object or null"
         )
         for key, prefs in value.items():
-            fields(prefs, where, ["hiddenModels", "modelOrder"])
-            require(
-                nonempty(key) and all(map(string_list, prefs.values())),
-                f"{where}: invalid model preferences",
-            )
+            validate_model_preferences(key, prefs, where)
 
 
 def model_selections(path, value):
@@ -1021,6 +1043,7 @@ def policy_groups(operations):
     groups = []
     owners = {}
     whole_providers = None
+    preference_entries = []
     for op in operations:
         path, value = op["path"], op["value"]
         insert(settings, path, value)
@@ -1037,7 +1060,10 @@ def policy_groups(operations):
                 owners.setdefault(path[1], []).append(op)
         elif path[0] == "providerModelPreferences":
             validate_preferences(op)
-            groups.append(PolicyGroup(path, value, [op]))
+            if len(path) == 1:
+                groups.append(PolicyGroup(path, value, [op]))
+            else:
+                preference_entries.append(op)
         elif op["strategy"] == "leaves":
             groups.extend(PolicyGroup(p, v, [op]) for p, v in leaves(path, value))
         else:
@@ -1051,6 +1077,15 @@ def policy_groups(operations):
             groups.append(PolicyGroup(["providerInstances", name], value, contributors))
     if whole_providers is not None:
         groups.append(PolicyGroup(["providerInstances"], providers, [whole_providers]))
+    if preference_entries:
+        # T3 locks the nullable record as a whole, so check the assembled entries.
+        groups.append(
+            PolicyGroup(
+                ["providerModelPreferences"],
+                settings["providerModelPreferences"],
+                preference_entries,
+            )
+        )
     for op in operations:
         if op["path"][0] == "textGenerators":
             require(

@@ -228,12 +228,12 @@ let
         hiddenModels = mkOption {
           type = types.listOf types.str;
           default = [ ];
-          description = "Models hidden in the picker (compiled into `providerModelPreferences`).";
+          description = "Models hidden in the picker (compiled into `providerModelPreferences.${name}`).";
         };
         modelOrder = mkOption {
           type = types.listOf types.str;
           default = [ ];
-          description = "Model order in the picker (compiled into `providerModelPreferences`).";
+          description = "Model order in the picker (compiled into `providerModelPreferences.${name}`).";
         };
         environment = mkOption {
           type = types.listOf envEntrySubmodule;
@@ -779,7 +779,7 @@ in
     providerModelPreferencesMode = mkOption {
       type = modeType;
       default = "default";
-      description = "Ownership mode for the aggregated `providerModelPreferences` setting.";
+      description = "Ownership mode for each managed `providerModelPreferences.<id>` entry.";
     };
 
     mcpServers = mkOption {

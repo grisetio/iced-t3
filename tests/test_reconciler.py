@@ -893,6 +893,172 @@ class NullableAndOmittedTests(ReconcilerTestCase):
         self.assertForms(prof, self.TEM, [None, ABSENT_JSON])
 
 
+class ProviderModelPreferenceEntryTests(ReconcilerTestCase):
+    """Per-instance entries in a record whose runtime default is ``null``."""
+
+    PMP = "providerModelPreferences"
+    NULL_DEFAULT = {PMP: {"hasDefault": True, "value": None}}
+    CODEX = {"hiddenModels": ["gpt-old"], "modelOrder": ["gpt-6-luna"]}
+    WORK = {"hiddenModels": [], "modelOrder": ["opus"]}
+    USER = {"hiddenModels": ["user-hidden"], "modelOrder": []}
+
+    def entry(self, name: str, value: dict, **kwargs: Any) -> dict:
+        return op(name, [self.PMP, name], value, strategy="recordEntry", **kwargs)
+
+    def prefs(self, *ops: dict, defaults: dict | None = None, **kwargs: Any) -> dict:
+        data = manifest(*ops, targets=[SERVER], **kwargs)
+        data["defaults"] = self.NULL_DEFAULT if defaults is None else defaults
+        return data
+
+    def test_entry_preserves_sibling_user_entries(self):
+        prof = self.profile()
+        prof.write("settings.json", {self.PMP: {"claudeWork": self.USER}, "keep": 1})
+        result = prof.apply(self.prefs(self.entry("codex", self.CODEX)))
+        self.assertEqual(action(result, "codex"), APPLIED)
+        self.assertEqual(
+            prof.read(), {self.PMP: {"claudeWork": self.USER, "codex": self.CODEX}, "keep": 1}
+        )
+        self.assertIdempotent(prof, self.prefs(self.entry("codex", self.CODEX)))
+
+    def test_entry_promotes_null_record(self):
+        for mode in ("default", "enforce", "seedOnce"):
+            with self.subTest(mode=mode):
+                prof = self.profile()
+                prof.write("settings.json", {self.PMP: None, "keep": 1})
+                result = prof.apply(self.prefs(self.entry("codex", self.CODEX, mode=mode)))
+                self.assertEqual(action(result, "codex"), APPLIED)
+                self.assertEqual(prof.read(), {self.PMP: {"codex": self.CODEX}, "keep": 1})
+
+    def test_entry_creates_absent_record(self):
+        prof = self.profile()
+        prof.apply(self.prefs(self.entry("codex", self.CODEX), self.entry("work", self.WORK)))
+        self.assertEqual(prof.read(), {self.PMP: {"codex": self.CODEX, "work": self.WORK}})
+
+    def test_retire_removes_only_the_owned_entry(self):
+        prof = self.profile()
+        prof.write("settings.json", {self.PMP: None})
+        prof.apply(self.prefs(self.entry("codex", self.CODEX), self.entry("work", self.WORK)))
+        prof.set("settings.json", [self.PMP, "claudeWork"], self.USER)
+        result = prof.apply(self.prefs(self.entry("work", self.WORK)))
+        self.assertEqual(action(result, "codex"), RETIRED)
+        self.assertEqual(prof.read(), {self.PMP: {"claudeWork": self.USER, "work": self.WORK}})
+        result = prof.apply(self.prefs())
+        self.assertEqual(action(result, "work"), RETIRED)
+        self.assertEqual(prof.read(), {self.PMP: {"claudeWork": self.USER}})
+
+    def test_retire_after_user_reset_to_null(self):
+        for mode, expected in (("default", PRESERVED_USER_EDIT), ("enforce", RETIRED)):
+            with self.subTest(mode=mode):
+                prof = self.profile()
+                prof.apply(self.prefs(self.entry("codex", self.CODEX, mode=mode)))
+                prof.write("settings.json", {self.PMP: None})
+                result = prof.apply(self.prefs())
+                self.assertEqual(action(result, "codex"), expected)
+                self.assertEqual(prof.read(), {self.PMP: None})
+
+    def test_default_mode_respects_user_reset_to_null(self):
+        prof = self.profile()
+        prof.apply(self.prefs(self.entry("codex", self.CODEX)))
+        prof.write("settings.json", {self.PMP: None})
+        result = prof.apply(self.prefs(self.entry("codex", self.CODEX)))
+        self.assertEqual(action(result, "codex"), PRESERVED_USER_EDIT)
+        self.assertEqual(prof.read(), {self.PMP: None})
+
+    def test_remove_record_entry_migration_on_null_record(self):
+        migrate = [migration("drop", "removeRecordEntry", {"path": [self.PMP, "codex"]})]
+        prof = self.profile()
+        prof.write("settings.json", {self.PMP: None})
+        result = prof.apply(self.prefs(migrations=migrate))
+        self.assertEqual(action(result, "drop", kind="migration"), UNCHANGED)
+        self.assertEqual(prof.read(), {self.PMP: None})
+
+        prof = self.profile()
+        prof.write("settings.json", {self.PMP: {"codex": self.CODEX, "claudeWork": self.USER}})
+        result = prof.apply(self.prefs(migrations=migrate))
+        self.assertEqual(action(result, "drop", kind="migration"), MIGRATED)
+        self.assertEqual(prof.read(), {self.PMP: {"claudeWork": self.USER}})
+
+    def test_whole_object_null_and_empty_still_work(self):
+        for value, disk in ((None, None), ({}, {})):
+            with self.subTest(value=value):
+                prof = self.profile()
+                prof.write("settings.json", {self.PMP: disk})
+                result = prof.apply(self.prefs(op("pmp", [self.PMP], value, default=None)))
+                self.assertEqual(action(result, "pmp"), UNCHANGED)
+                self.assertEqual(prof.read(), {self.PMP: disk})
+
+    def test_whole_object_owner_hands_over_to_entries(self):
+        prof = self.profile()
+        prof.apply(self.prefs(op("pmp", [self.PMP], {"codex": self.CODEX}, default=None)))
+        prof.set("settings.json", [self.PMP, "claudeWork"], self.USER)
+        result = prof.apply(self.prefs(self.entry("codex", self.CODEX)))
+        self.assertEqual(action(result, "codex"), UNCHANGED)
+        self.assertEqual(prof.read(), {self.PMP: {"claudeWork": self.USER, "codex": self.CODEX}})
+        self.assertIsNone(prof.unit(SERVER, [self.PMP]))
+
+    def test_whole_object_upgrade_preserves_clear_and_applies_untouched_change(self):
+        updated = {"hiddenModels": ["gpt-newer"], "modelOrder": ["gpt-6-luna"]}
+        for mode in ("default", "seedOnce"):
+            with self.subTest(cleared_mode=mode):
+                prof = self.profile()
+                prof.apply(self.prefs(op("pmp", [self.PMP], {"codex": self.CODEX}, mode=mode, default=None)))
+                prof.write("settings.json", {self.PMP: {}})
+                result = prof.apply(self.prefs(self.entry("codex", self.CODEX, mode=mode)))
+                self.assertEqual(action(result, "codex"), PRESERVED_USER_EDIT)
+                self.assertEqual(prof.read(), {self.PMP: {}})
+
+        prof = self.profile()
+        prof.apply(self.prefs(op("pmp", [self.PMP], {"codex": self.CODEX}, default=None)))
+        result = prof.apply(self.prefs(self.entry("codex", updated)))
+        self.assertEqual(action(result, "codex"), APPLIED)
+        self.assertEqual(prof.read(), {self.PMP: {"codex": updated}})
+
+        prof = self.profile()
+        prof.apply(self.prefs(op("pmp", [self.PMP], {"codex": self.CODEX}, default=None)))
+        prof.set("settings.json", [self.PMP, "work"], self.USER)
+        result = prof.apply(self.prefs(self.entry("codex", self.CODEX), self.entry("work", self.WORK)))
+        self.assertEqual(action(result, "work"), PRESERVED_USER_EDIT)
+        self.assertEqual(prof.get("settings.json", self.PMP, "work"), self.USER)
+        prof.delete("settings.json", [self.PMP, "work"])
+        result = prof.apply(self.prefs(self.entry("codex", self.CODEX), self.entry("work", self.WORK)))
+        self.assertEqual(action(result, "work"), PRESERVED_USER_EDIT)
+        self.assertIs(prof.get("settings.json", self.PMP, "work"), ABSENT)
+
+    def test_null_ancestor_without_a_null_default_conflicts(self):
+        for defaults in ({}, {self.PMP: {"hasDefault": True, "value": {}}}, {self.PMP: {"hasDefault": False}}):
+            with self.subTest(defaults=defaults):
+                prof = self.profile()
+                prof.write("settings.json", {self.PMP: None})
+                before = prof.raw("settings.json")
+                with self.assertRaises(ConflictError):
+                    prof.apply(self.prefs(self.entry("codex", self.CODEX), defaults=defaults))
+                self.assertEqual(prof.raw("settings.json"), before)
+
+    def test_null_defaults_only_apply_to_server_settings(self):
+        prof = self.profile()
+        prof.write("client-settings.json", {self.PMP: None})
+        data = self.prefs(self.entry("codex", self.CODEX, target=CLIENT))
+        data["targets"] = {CLIENT: TARGETS[CLIENT]}
+        with self.assertRaises(ConflictError):
+            prof.apply(data)
+
+    def test_leaves_under_promoted_null_prune_back_to_absent(self):
+        prof = self.profile()
+        prof.write("settings.json", {"nullableRecord": None, "keep": 1})
+        defaults = {"nullableRecord": {"hasDefault": True, "value": None}}
+        prof.apply(self.prefs(leaves_op("lv", ["nullableRecord", "a"], {"b": 1}), defaults=defaults))
+        self.assertEqual(prof.read(), {"nullableRecord": {"a": {"b": 1}}, "keep": 1})
+        result = prof.apply(self.prefs(defaults=defaults))
+        self.assertEqual(action(result, "lv"), RETIRED)
+        self.assertEqual(prof.read(), {"keep": 1})
+
+    def test_scalar_ancestor_still_conflicts(self):
+        prof = self.profile()
+        prof.write("settings.json", {self.PMP: "broken"})
+        with self.assertRaises(ConflictError):
+            prof.apply(self.prefs(self.entry("codex", self.CODEX)))
+
+
 # ---------------------------------------------------------------------------
 # 2. Modes
 

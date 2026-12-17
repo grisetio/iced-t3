@@ -13,6 +13,7 @@ from typing import Any
 
 from .canonical import (
     ABSENT,
+    ABSENT_JSON,
     canonical_json,
     canonical_keybinding_identity,
     canonical_shortcut,
@@ -131,10 +132,32 @@ def _sha(data: bytes | None) -> str | None:
     return None if data is None else sha256_bytes(data)
 
 
-def _get(root: Any, path: list[str] | tuple[str, ...]) -> Any:
-    for segment in path:
+def _null_defaults(manifest: dict, target: str) -> frozenset[str]:
+    """Settings whose runtime default is ``null``, such as a nullable record.
+
+    Only server settings carry runtime defaults (``t3 policy settings``).
+    """
+    if target != "serverSettings":
+        return frozenset()
+    return frozenset(
+        name
+        for name, entry in manifest["defaults"].items()
+        if entry.get("hasDefault") is True and entry["value"] is None
+    )
+
+
+def _get(
+    root: Any,
+    path: list[str] | tuple[str, ...],
+    nullable: frozenset[str] = frozenset(),
+) -> Any:
+    """A ``null`` ancestor in ``nullable`` holds its runtime default, which has
+    no children; any other non-object ancestor is a conflict."""
+    for depth, segment in enumerate(path):
         if root is ABSENT:
             break
+        if root is None and ".".join(path[:depth]) in nullable:
+            return ABSENT
         if not isinstance(root, dict):
             raise ConflictError("a managed path has a non-object ancestor")
         root = root.get(segment, ABSENT)
@@ -158,6 +181,7 @@ class _Document:
     root: Any
     parents: set[tuple[str, ...]]
     modified: bool = False
+    nullable: frozenset[str] = frozenset()
 
     @property
     def relative_path(self) -> str:
@@ -171,18 +195,24 @@ class _Document:
         parents: set[tuple[str, ...]],
         *,
         unwrap: bool,
+        nullable: frozenset[str] = frozenset(),
     ) -> _Document:
         path = spec["relativePath"]
         data = read_file_relative(fd, path) if fd is not None else None
         obj = spec["format"] == "json-object"
         if data is None:
-            return cls(spec, None, {} if obj else ABSENT, set())
+            return cls(spec, None, {} if obj else ABSENT, set(), nullable=nullable)
         root = parse_json_strict(data, path)
         if not isinstance(root, dict if obj else list):
             raise ConflictError(f"{path}: unexpected JSON root type")
         if obj and unwrap and "settings" in root:
-            return cls(spec, data, _unwrap_client_settings(root), parents, True)
-        return cls(spec, data, root, parents)
+            return cls(
+                spec, data, _unwrap_client_settings(root), parents, True, nullable
+            )
+        return cls(spec, data, root, parents, nullable=nullable)
+
+    def get(self, path: list[str] | tuple[str, ...]) -> Any:
+        return _get(self.root, path, self.nullable)
 
     def put(self, path: list[str], value: Any, *, leaves: bool = False) -> None:
         if not path:
@@ -192,7 +222,10 @@ class _Document:
         else:
             parent = self.root
             for index, key in enumerate(path[:-1], 1):
-                if key not in parent:
+                existing = parent.get(key, ABSENT)
+                if existing is ABSENT or (
+                    existing is None and ".".join(path[:index]) in self.nullable
+                ):
                     parent[key] = {}
                     if leaves:
                         self.parents.add(tuple(path[:index]))
@@ -203,19 +236,19 @@ class _Document:
         self.modified = True
 
     def delete(self, path: list[str], *, prune: bool = False) -> None:
-        if _get(self.root, path) is not ABSENT:
-            del _get(self.root, path[:-1])[path[-1]]
+        if self.get(path) is not ABSENT:
+            del self.get(path[:-1])[path[-1]]
             self.modified = True
         if prune:
             for depth in range(len(path) - 1, 0, -1):
                 parent = tuple(path[:depth])
                 if parent not in self.parents:
                     continue
-                value = _get(self.root, parent)
+                value = self.get(parent)
                 if value is not ABSENT:
                     if value != {}:
                         break
-                    del _get(self.root, parent[:-1])[parent[-1]]
+                    del self.get(parent[:-1])[parent[-1]]
                     self.modified = True
                 self.parents.discard(parent)
 
@@ -392,7 +425,7 @@ def _retire(doc: _Document, unit: dict) -> str:
     path, retire = unit["path"], unit["retire"]
     if retire == "none":
         return UNCHANGED
-    disk = _get(doc.root, path)
+    disk = doc.get(path)
     if retire == "removeOwnedMembers":
         if disk is ABSENT:
             return UNCHANGED
@@ -515,6 +548,7 @@ class _Plan:
                 spec,
                 created_parents(self.previous, target) if same else set(),
                 unwrap=target == "clientSettings" and unwrap,
+                nullable=_null_defaults(self.manifest, target),
             )
             if same:
                 self.historical[target] = self.current[target]
@@ -527,6 +561,7 @@ class _Plan:
                     old,
                     created_parents(self.previous, target),
                     unwrap=target == "clientSettings" and unwrap,
+                    nullable=_null_defaults(self.manifest, target),
                 )
 
     def _finalize_documents(self) -> None:
@@ -539,7 +574,7 @@ class _Plan:
             for depth in range(1, len(path)):
                 parent = tuple(path[:depth])
                 doc = self.current[target]
-                if parent in doc.parents and isinstance(_get(doc.root, parent), dict):
+                if parent in doc.parents and isinstance(doc.get(parent), dict):
                     parents.setdefault(target, set()).add(parent)
         self.ledger["createdParents"] = {
             target: [list(p) for p in sorted(paths)]
@@ -597,7 +632,7 @@ class _Plan:
                         )
                     action = MIGRATED
             else:
-                disk = _get(doc.root, path)
+                disk = doc.get(path)
                 if disk is not ABSENT and (
                     "onlyIfValueEquals" not in params
                     or json_equal(disk, params["onlyIfValueEquals"])
@@ -636,7 +671,7 @@ class _Plan:
                 if any(key[:depth] in active for depth in range(len(key), 0, -1)):
                     continue
                 if key in ancestors:
-                    current = _get(doc.root, old["path"])
+                    current = doc.get(old["path"])
                     if current is ABSENT or isinstance(current, dict):
                         continue
             action = _retire(doc, old)
@@ -653,6 +688,65 @@ class _Plan:
                 )
             )
 
+    def _project_ancestor_forms(
+        self, doc: _Document, ancestor_path: list[str], ancestor_forms: list[Any], rest: list[str]
+    ) -> list[Any]:
+        forms: list[Any] = []
+        seen: set[str] = set()
+        for form in ancestor_forms:
+            if json_equal(form, ABSENT_JSON):
+                projected: Any = ABSENT_JSON
+            else:
+                node: Any = form
+                for index, segment in enumerate(rest):
+                    if node is None and ".".join([*ancestor_path, *rest[:index]]) in doc.nullable:
+                        node = ABSENT
+                        break
+                    if not isinstance(node, dict) or segment not in node:
+                        node = ABSENT
+                        break
+                    node = node[segment]
+                projected = ABSENT_JSON if node is ABSENT else node
+            token = canonical_json(projected)
+            if token not in seen:
+                seen.add(token)
+                forms.append(projected)
+        return forms
+
+    def _inherited_previous(self, target: str, path: list[str]) -> dict | None:
+        doc = self.current[target]
+        if self.historical.get(target) is not doc:
+            return None
+        for depth in range(len(path) - 1, 0, -1):
+            ancestor_path = path[:depth]
+            ancestor = self.previous["units"].get(unit_key(target, ancestor_path))
+            if ancestor is None:
+                continue
+            forms = self._project_ancestor_forms(
+                doc, ancestor_path, ancestor["expectedPersistedForms"], path[depth:]
+            )
+            if any(not json_equal(form, ABSENT_JSON) for form in forms):
+                return {**ancestor, "path": path, "expectedPersistedForms": forms}
+        return None
+
+    def _ancestor_seeded(self, target: str, path: list[str]) -> bool:
+        doc = self.current[target]
+        if self.historical.get(target) is not doc:
+            return False
+        for depth in range(len(path) - 1, 0, -1):
+            ancestor_path = path[:depth]
+            if (target, tuple(ancestor_path)) in self.legacy:
+                return True
+            ancestor = self.previous["seededUnits"].get(unit_key(target, ancestor_path))
+            if ancestor is None:
+                continue
+            forms = self._project_ancestor_forms(
+                doc, ancestor_path, ancestor["expectedPersistedForms"], path[depth:]
+            )
+            if any(not json_equal(form, ABSENT_JSON) for form in forms):
+                return True
+        return False
+
     def _apply_unit(self, op: dict, unit: dict) -> None:
         target, path = op["target"], unit["path"]
         mode, strategy = op["mode"], op["strategy"]
@@ -663,7 +757,9 @@ class _Plan:
             if self.historical.get(target) is doc
             else None
         )
-        disk = _get(doc.root, path)
+        if previous is None:
+            previous = self._inherited_previous(target, path)
+        disk = doc.get(path)
         forms, value = unit["expectedPersistedForms"], unit["value"]
         record = {
             "target": target,
@@ -685,7 +781,16 @@ class _Plan:
         legacy = marker in self.legacy
         force = mode == "enforce" or op["id"] in self.selection.operations
         seeded = self.ledger["seededUnits"]
-        already_seeded = key in seeded or legacy or key in self.previous["units"]
+        inherited_non_absent = previous is not None and any(
+            not json_equal(form, ABSENT_JSON) for form in previous["expectedPersistedForms"]
+        )
+        already_seeded = (
+            key in seeded
+            or legacy
+            or key in self.previous["units"]
+            or inherited_non_absent
+            or self._ancestor_seeded(target, path)
+        )
         if mode == "seedOnce" and already_seeded:
             action = (
                 UNCHANGED

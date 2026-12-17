@@ -577,18 +577,31 @@ let
       preferenceIds = filter (
         id: cfg.providers.${id}.hiddenModels != [ ] || cfg.providers.${id}.modelOrder != [ ]
       ) (attrNames cfg.providers);
-      preferenceOps = lib.optional (preferenceIds != [ ]) (mkOp {
-        target = "serverSettings";
-        path = [ "providerModelPreferences" ];
-        mode = cfg.providerModelPreferencesMode;
-        strategy = "atomic";
-        value = lib.genAttrs preferenceIds (id: {
-          hiddenModels = lib.unique cfg.providers.${id}.hiddenModels;
-          inherit (cfg.providers.${id}) modelOrder;
-        });
-        retire = defaultRetire "atomic" cfg.providerModelPreferencesMode;
-        source = "programs.t3.providers.{${concatStringsSep "," preferenceIds}}.{hiddenModels,modelOrder}";
-      });
+      # One record entry per instance, so preferences T3 or the user saved
+      # for other instances survive activation and retirement.
+      preferenceOps = map (
+        id:
+        mkOp {
+          target = "serverSettings";
+          path = [
+            "providerModelPreferences"
+            id
+          ];
+          mode = cfg.providerModelPreferencesMode;
+          strategy = "recordEntry";
+          value = {
+            hiddenModels = lib.unique cfg.providers.${id}.hiddenModels;
+            inherit (cfg.providers.${id}) modelOrder;
+          };
+          retire = defaultRetire "recordEntry" cfg.providerModelPreferencesMode;
+          source = "${
+            showSource [
+              "providers"
+              id
+            ]
+          }.{hiddenModels,modelOrder}";
+        }
+      ) preferenceIds;
 
       # MCP servers.
       mcpResults = lib.mapAttrs compileMcpServer cfg.mcpServers;

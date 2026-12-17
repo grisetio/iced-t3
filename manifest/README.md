@@ -151,6 +151,17 @@ In `serverSettings` (`settings.json`), T3's built-in default for `providerModelP
 - `null` and `{}` are distinct values in `settings.json`.
 - When a manifest declares `providerModelPreferences: null`, `expectedPersistedForms` contains `[null, {"__iced_t3_absent__": true}]`.
 - When a manifest declares `providerModelPreferences: {}`, `expectedPersistedForms` contains `[{}]` only (without the absent sentinel).
+
+An operation manages `providerModelPreferences` in exactly one of two shapes:
+
+- **Whole object:** `path: ["providerModelPreferences"]` with `strategy: "atomic"` (for `null`, `{}`, or a full object) or `strategy: "leaves"` (for a non-empty object `{ "<id>": { "hiddenModels": string[], "modelOrder": string[] } }`). With `"atomic"`, it replaces every instance's preferences, including ones T3 saved for instances Nix does not declare.
+- **Per instance:** `path: ["providerModelPreferences", "<id>"]` with `strategy: "recordEntry"` and a value of `{ "hiddenModels": string[], "modelOrder": string[] }`. The Nix modules compile `programs.t3.providers.<id>.{hiddenModels,modelOrder}` this way, so entries for other instances survive activation and retirement. `retire: "removeEntryIfOwned"` removes only the owned entry.
+
+The two shapes overlap, so one manifest cannot use both. T3 rejects a policy that locks `providerModelPreferences.<id>` ("inside a setting that can be empty"), so `t3-oracle` assembles every per-instance entry into one `providerModelPreferences` value for `t3 policy check`.
+
+### Null ancestors
+
+The reconciler reads a `null` ancestor of a managed path as an empty object only when the manifest's `defaults` give that ancestor (by its dotted name) `{"hasDefault": true, "value": null}`. Only the `serverSettings` target has runtime defaults. Reads, retirement, and `removeRecordEntry` migrations then see the entry as absent, and the first write below it replaces `null` with an object. Every other non-object ancestor, including `null` where the runtime default is not `null`, is a conflict.
 - By contrast, client-side preference objects in `clientSettings` (`client-settings.json`) default to `{}` when unset. Do not conflate the two targets.
 
 ## 7. Keybindings Normalization and Conflict Semantics

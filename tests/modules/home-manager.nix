@@ -118,6 +118,7 @@ let
             binaryPath = "/usr/bin/claude";
             homePath = "~/.claude";
             customModels = [ "custom-a" ];
+            modelOrder = [ "custom-a" ];
             ownership = "leaves";
             mode = "default";
           };
@@ -323,13 +324,36 @@ let
           driver = "antigravity";
           enabled = false;
         };
-      "providerModelPreferences aggregates codex preferences" =
-        (op [ "providerModelPreferences" ]).value == {
-          codex = {
-            hiddenModels = [ "gpt-old" ];
-            modelOrder = [ "gpt-6-luna" ];
+      "providerModelPreferences is one recordEntry per instance" =
+        !(h.hasOp raw [ "providerModelPreferences" ])
+        &&
+          (op [
+            "providerModelPreferences"
+            "codex"
+          ]) == {
+            id = "server.providerModelPreferences.codex";
+            target = "serverSettings";
+            path = [
+              "providerModelPreferences"
+              "codex"
+            ];
+            mode = "default";
+            strategy = "recordEntry";
+            value = {
+              hiddenModels = [ "gpt-old" ];
+              modelOrder = [ "gpt-6-luna" ];
+            };
+            retire = "removeEntryIfOwned";
+            source = "programs.t3.providers.codex.{hiddenModels,modelOrder}";
+          }
+        &&
+          (op [
+            "providerModelPreferences"
+            "claudeAgent"
+          ]).value == {
+            hiddenModels = [ ];
+            modelOrder = [ "custom-a" ];
           };
-        };
 
       "roles.default skips disabled antigravity and resolves opus" =
         roles.default == {
@@ -643,7 +667,61 @@ let
         != fullNative.programs.t3.rawManifest.themes.nord-frost.contentHash;
   };
 
-  # -- 3. Fork feature guards ------------------------------------------------
+  # -- 3. Per-instance model preferences ------------------------------------
+
+  preferences = t3With {
+    providerModelPreferencesMode = "seedOnce";
+    providers = {
+      work = {
+        driver = "claudeAgent";
+        hiddenModels = [
+          "claude-old"
+          "claude-old"
+        ];
+      };
+      "my.codex" = {
+        driver = "codex";
+        modelOrder = [ "gpt-6-luna" ];
+      };
+      plain.driver = "codex";
+    };
+  };
+  preferenceOps = lib.filter (
+    o: builtins.head o.path == "providerModelPreferences"
+  ) preferences.programs.t3.rawManifest.operations;
+
+  preferenceChecks = {
+    "preferences: no failing assertions" = h.failingMessages preferences == [ ];
+    "preferences: only instances with preferences get an entry" =
+      map (o: o.path) preferenceOps == [
+        [
+          "providerModelPreferences"
+          "my.codex"
+        ]
+        [
+          "providerModelPreferences"
+          "work"
+        ]
+      ];
+    "preferences: entries follow providerModelPreferencesMode" = lib.all (
+      o: o.strategy == "recordEntry" && o.mode == "seedOnce" && o.retire == "none"
+    ) preferenceOps;
+    "preferences: hiddenModels are deduplicated" =
+      (h.findOp preferences.programs.t3.rawManifest [
+        "providerModelPreferences"
+        "work"
+      ]).value == {
+        hiddenModels = [ "claude-old" ];
+        modelOrder = [ ];
+      };
+    "preferences: dotted instance ids keep one path segment and a quoted source" =
+      (h.findOp preferences.programs.t3.rawManifest [
+        "providerModelPreferences"
+        "my.codex"
+      ]).source == ''programs.t3.providers."my.codex".{hiddenModels,modelOrder}'';
+  };
+
+  # -- 4. Fork feature guards ------------------------------------------------
 
   sensitive = t3With {
     providers.claudeWork = {
@@ -687,7 +765,7 @@ let
       == "programs.t3.settings.default.environmentTags";
   };
 
-  # -- 4. Invalid settings, secrets and assertions ---------------------------
+  # -- 5. Invalid settings, secrets and assertions ---------------------------
 
   deadKey = t3With { settings.enforce.codexAccountUsageEnabled = true; };
   badDriver = t3With {
@@ -969,6 +1047,7 @@ in
     // fullChecks "darwin" fullDarwin
     // serviceChecks
     // themeChecks
+    // preferenceChecks
     // forkChecks
     // secretChecks
     // assertionChecks
