@@ -18,8 +18,8 @@ The lexers also cover Rust, C, Objective-C, Lua, JavaScript, HCL, Emacs Lisp, Ka
 
 ### Exemptions
 
-- Non-code files: `*.md`, `*.txt`, `*.json`, `*.lock`, `*.patch`, `*.html`, images, `.gitignore`, `.gitattributes`, and `LICENSE*`.
-- Ignored directories: `.git`, `.work`, `.direnv`, `__pycache__`, `.venv`, `node_modules`, `target`, and any `fixtures` directory.
+- Non-code files: `*.md`, `*.txt`, `*.json`, `*.lock`, `*.patch`, `*.html`, images, `.gitignore`, `.gitattributes`, `LICENSE*`, and `COPYING*`.
+- Ignored directories: `.git`, `.work`, `.direnv`, `.agents`, `__pycache__`, `.venv`, `node_modules`, `target`, and any `fixtures` directory.
 
 ## Running
 
@@ -30,4 +30,4 @@ python3 -m unittest discover -s checks/no-comments
 nix build --no-link .#checks.<system>.no-comments
 ```
 
-`test.nix` takes `{ pkgs, src }` and builds `no-comments-check`. The build runs the unit tests, then scans `src`.
+`test.nix` takes `{ pkgs, src }` and builds `no-comments-check`. The build runs the unit tests and then scans `src`.
