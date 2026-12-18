@@ -7,4 +7,4 @@ Report security issues privately through [GitHub Security Advisories](https://gi
 ## Scope
 
 `iced-t3` rejects plaintext credentials, auth headers, and `user:password@` URLs during Nix evaluation so secrets never enter `/nix/store`.
-The reconciler (`t3-reconcile`) enforces `O_NOFOLLOW` and regular-file checks under the profile lock and writes profile files through atomic two-phase commits.
+Under the profile lock, `t3-reconcile` opens target files with `O_NOFOLLOW`, requires regular files, and commits updates in two phases.
