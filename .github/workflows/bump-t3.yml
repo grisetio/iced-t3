@@ -1,0 +1,81 @@
+name: Bump T3 Code
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: bump-t3
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  bump:
+    name: Bump pinned upstream T3 Code
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Bump upstream release pin
+        id: bump
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/t3_bump.py --output releases/upstream.json
+          if git diff --quiet releases/upstream.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            new_tag="$(python3 -c 'import json; print(json.load(open("releases/upstream.json", encoding="utf-8"))["tag"])')"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "new_tag=${new_tag}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Nix
+        if: steps.bump.outputs.changed == 'true'
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+
+      - name: Magic Nix Cache
+        if: steps.bump.outputs.changed == 'true'
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
+
+      - name: Regenerate compiled example manifests
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          t3_bin="$(nix build --no-link --print-out-paths .#t3-runtime)/bin/t3"
+          intro="${tmpdir}/introspection.json"
+          nix run .#t3-oracle -- introspect --t3-bin "$t3_bin" --output "$intro"
+          for name in minimal full; do
+            nix run .#t3-oracle -- compile \
+              --t3-bin "$t3_bin" \
+              --schema manifest/schema.json \
+              --introspection "$intro" \
+              --manifest "manifest/examples/${name}-raw.json" \
+              --output "manifest/examples/${name}-compiled.json"
+          done
+
+      - name: Run flake checks
+        if: steps.bump.outputs.changed == 'true'
+        run: nix flake check
+
+      - name: Create pull request
+        if: steps.bump.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
+        with:
+          branch: chore/bump-t3
+          delete-branch: true
+          commit-message: "chore: bump T3 Code to ${{ steps.bump.outputs.new_tag }}"
+          title: "chore: bump T3 Code to ${{ steps.bump.outputs.new_tag }}"
+          body: |
+            Automated update of `releases/upstream.json` and compiled example manifests to T3 Code `${{ steps.bump.outputs.new_tag }}`.
+
+            Verified with `nix flake check`.
