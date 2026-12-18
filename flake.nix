@@ -77,6 +77,70 @@
           !(type == "directory" && baseNameOf path == "__pycache__") && !(nixpkgs.lib.hasSuffix ".pyc" path);
       };
 
+      cliSource = builtins.path {
+        name = "iced-t3-cli";
+        path = ./cli;
+        filter =
+          path: type:
+          !(type == "directory" && baseNameOf path == "__pycache__") && !(nixpkgs.lib.hasSuffix ".pyc" path);
+      };
+
+      skillDir = ./skills/iced-t3;
+
+      mkCliPackage =
+        pkgs:
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "iced-t3";
+          version = "0.1.0";
+          dontUnpack = true;
+          dontConfigure = true;
+          dontBuild = true;
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          installPhase = ''
+            runHook preInstall
+            libexec="$out/libexec/iced-t3"
+            mkdir -p "$libexec/scripts" "$out/bin"
+            cp -R ${cliSource} "$libexec/cli"
+            cp -R ${reconcilerSource} "$libexec/reconciler"
+            cp ${./scripts/t3_oracle.py} "$libexec/scripts/t3_oracle.py"
+            touch "$libexec/scripts/__init__.py"
+            chmod -R u+w "$libexec"
+            cat > "$libexec/iced_t3_main.py" <<'PY'
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+            from cli.main import main
+
+            raise SystemExit(main())
+            PY
+            makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/iced-t3" \
+              --add-flags "-I" \
+              --add-flags "$libexec/iced_t3_main.py"
+            runHook postInstall
+          '';
+          meta = {
+            description = "Unified CLI for inspecting, freezing, diffing, and adopting iced-t3 profiles";
+            mainProgram = "iced-t3";
+            platforms = supportedSystems;
+          };
+        };
+
+      mkSkillPackage =
+        pkgs:
+        pkgs.runCommand "iced-t3-skill"
+          {
+            meta = {
+              description = "Compact coding-agent skill for managing T3 Code with iced-t3";
+              platforms = supportedSystems;
+            };
+          }
+          ''
+            mkdir -p "$out"
+            cp ${skillDir + "/SKILL.md"} "$out/SKILL.md"
+          '';
+
       mkReconcilerPackage =
         pkgs:
         pkgs.stdenvNoCC.mkDerivation {
@@ -129,6 +193,7 @@
           assertNoManifestSecrets
           ;
         manifestSchema = ./manifest/schema.json;
+        inherit skillDir;
       };
 
       homeManagerModules = rec {
@@ -172,6 +237,8 @@
             description = "Build-time introspection, validation, and compilation oracle for iced-t3 manifests";
           };
           t3-reconcile = mkReconcilerPackage pkgs;
+          iced-t3 = mkCliPackage pkgs;
+          skill = mkSkillPackage pkgs;
         in
         {
           inherit
@@ -179,6 +246,8 @@
             t3-bump
             t3-oracle
             t3-reconcile
+            iced-t3
+            skill
             ;
           default = t3-runtime;
         }
@@ -324,6 +393,57 @@
                     --state-dir "$standalone/state" \
                     --manifest "${self}/manifest/examples/minimal-compiled.json" \
                     -- python3 -c 'import os; assert os.environ.get("PYTHONPATH") == "/caller/sentinel", os.environ.get("PYTHONPATH")'
+                )
+                touch "$out"
+              '';
+
+          cli-tests =
+            pkgs.runCommand "iced-t3-cli-tests"
+              {
+                # nix-instantiate checks that rendered Nix parses and evaluates.
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.nix
+                ];
+                ICED_T3_BIN = "${self.packages.${system}.iced-t3}/bin/iced-t3";
+                T3_RECONCILE_BIN = "${self.packages.${system}.t3-reconcile}/bin/t3-reconcile";
+                SKILL_DIR = "${self.packages.${system}.skill}";
+              }
+              ''
+                # Pure evaluation needs a writable HOME and Nix state, never a daemon.
+                export HOME="$(mktemp -d)"
+                export NIX_STATE_DIR="$HOME/nix/state"
+                export NIX_LOG_DIR="$HOME/nix/log"
+                export NIX_CONF_DIR="$HOME/nix/etc"
+                export NIX_REMOTE="dummy://"
+                mkdir -p "$NIX_STATE_DIR" "$NIX_LOG_DIR" "$NIX_CONF_DIR"
+
+                cp -R ${self} ./src
+                chmod -R u+w ./src
+                (
+                  cd ./src
+                  python3 -m unittest discover -s tests -p 'test_iced_t3_cli.py' -v
+                )
+
+                # The skill package ships SKILL.md with name and description frontmatter.
+                test -f "$SKILL_DIR/SKILL.md"
+                test "$(head -n 1 "$SKILL_DIR/SKILL.md")" = "---"
+                frontmatter="$(sed -n '2,/^---$/p' "$SKILL_DIR/SKILL.md")"
+                grep -q '^name: iced-t3$' <<<"$frontmatter"
+                grep -q '^description: .' <<<"$frontmatter"
+
+                # The installed CLI must ignore modules planted in its working directory.
+                standalone="$(mktemp -d)"
+                for module in cli reconciler scripts; do
+                  mkdir -p "$standalone/$module"
+                  printf 'raise RuntimeError("shadowed by CWD")\n' > "$standalone/$module/__init__.py"
+                done
+                (
+                  cd "$standalone"
+                  "$ICED_T3_BIN" --help > help.txt
+                  test -s help.txt
+                  "$ICED_T3_BIN" settings --manifest "${self}/manifest/examples/minimal-compiled.json" > settings.txt
+                  test -s settings.txt
                 )
                 touch "$out"
               '';

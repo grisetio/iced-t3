@@ -25,6 +25,18 @@ let
   compiled = compiler.compile cfg;
 
   validManifest = secrets.assertNoManifestExtraSecrets compiled.rawManifest;
+  # Built once and shared by compileManifest and the iced-t3 command.
+  resolvedIntrospection =
+    if cfg.enable then
+      if cfg.runtime.introspection != null then
+        cfg.runtime.introspection
+      else
+        oracleLib.introspectRuntime {
+          inherit pkgs;
+          runtime = cfg.runtime.package;
+        }
+    else
+      null;
   compiledManifest =
     if cfg.enable then
       assert validManifest;
@@ -32,7 +44,7 @@ let
         inherit pkgs;
         runtime = cfg.runtime.package;
         manifest = compiled.rawManifest;
-        inherit (cfg.runtime) introspection;
+        introspection = resolvedIntrospection;
         inherit (compiled) requiredFeatures;
       }
     else
@@ -104,6 +116,14 @@ let
     pkgs.writeShellScriptBin "iced-t3-${command}" ''
       exec ${lib.escapeShellArgs (reconcileArgs command)} "$@"
     '';
+  cliPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.iced-t3;
+  cliHelper = pkgs.writeShellScriptBin "iced-t3" ''
+    export ICED_T3_STATE_DIR=${lib.escapeShellArg cfg.stateDir}
+    export ICED_T3_MANIFEST=${lib.escapeShellArg "${compiledManifest}"}
+    export ICED_T3_INTROSPECTION=${lib.escapeShellArg "${resolvedIntrospection}"}
+    export ICED_T3_RECONCILER=${lib.escapeShellArg reconcilerBin}
+    exec ${lib.escapeShellArg "${cliPackage}/bin/iced-t3"} "$@"
+  '';
 
   serverEnvironment =
     lib.optionalAttrs cfg.exportHomeEnv { T3CODE_HOME = cfg.baseDir; }
@@ -169,7 +189,7 @@ in
   options.programs.t3 = {
     helpers.enable = option types.bool (
       cfg.enable && hasReconciler
-    ) "Install the iced-t3-diff and iced-t3-adopt commands.";
+    ) "Install the iced-t3 command and its iced-t3-diff and iced-t3-adopt compatibility aliases.";
     activation.enable = option types.bool (
       cfg.enable
       && hasReconciler
@@ -283,6 +303,7 @@ in
       ];
 
       home.packages = lib.optionals (cfg.helpers.enable && hasReconciler) [
+        cliHelper
         (helper "diff")
         (helper "adopt")
       ];

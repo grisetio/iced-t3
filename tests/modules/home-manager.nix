@@ -4,6 +4,7 @@
 # (x86_64-linux systemd, aarch64-darwin launchd) are only inspected, never
 # built. `plan` holds native store paths that check.py validates live.
 {
+  self,
   pkgs,
   nixpkgs,
   runtimeLib,
@@ -566,8 +567,10 @@ let
         cfg.home.sessionVariables.T3CODE_HOME == t3.baseDir
         && t3.baseDir == "${cfg.home.homeDirectory}/.t3";
       "activation reconciles the profile" = cfg.home.activation ? iced-t3-reconcile;
-      "diff and adopt helpers are installed" =
-        builtins.elem "iced-t3-diff" helperNames && builtins.elem "iced-t3-adopt" helperNames;
+      "iced-t3 and its diff and adopt aliases are installed" =
+        builtins.elem "iced-t3" helperNames
+        && builtins.elem "iced-t3-diff" helperNames
+        && builtins.elem "iced-t3-adopt" helperNames;
       "serverSpec command wraps t3 serve" =
         let
           cmd = t3.serverSpec.command;
@@ -978,7 +981,9 @@ let
       && minimalT3.wrapperPackage == null
       && minimalT3.policyFile == null
       && !(minimal.home.activation ? iced-t3-reconcile)
-      && !(lib.any (p: lib.hasPrefix "iced-t3-" (p.name or "")) minimal.home.packages);
+      && !(lib.any (
+        p: (p.name or "") == "iced-t3" || lib.hasPrefix "iced-t3-" (p.name or "")
+      ) minimal.home.packages);
     "minimal: providerModelPreferences is not emitted" =
       !(h.hasOp minimalT3.rawManifest [ "providerModelPreferences" ]);
     "disabled: evaluates to empty outputs" =
@@ -1031,6 +1036,35 @@ let
         && !(themeAttrsOverride.programs.t3.themes.aurora.settings ? mode);
     };
 
+  # -- 3. iced-t3 command ----------------------------------------------------
+
+  cliSettings = {
+    settings.default.automaticGitFetchInterval = 30000;
+    settings.enforce.branchNamePrefix = "t3";
+  };
+  # The default reconcilerPackage: the flake's own t3-reconcile.
+  cliReal = t3With cliSettings;
+  # Records its arguments and exits with a caller-chosen status.
+  recordingReconciler = pkgs.writeShellScriptBin "t3-reconcile" ''
+    printf '%s\0' "$@" > "$ICED_T3_TEST_RECORD"
+    exit "''${ICED_T3_TEST_EXIT:-0}"
+  '';
+  cliRecording = t3With (cliSettings // { reconcilerPackage = recordingReconciler; });
+  noHelpers = t3With (cliSettings // { helpers.enable = false; });
+  packageNames = cfg: map (p: p.name or "") cfg.home.packages;
+
+  cliChecks = {
+    "cli: default configuration installs iced-t3 with the flake's t3-reconcile" =
+      h.failingMessages cliReal == [ ]
+      && builtins.elem "iced-t3" (packageNames cliReal)
+      &&
+        cliReal.programs.t3.reconcilerPackage
+        == self.packages.${pkgs.stdenv.hostPlatform.system}.t3-reconcile;
+    "cli: helpers.enable = false installs no iced-t3 command" =
+      h.failingMessages noHelpers == [ ]
+      && !(lib.any (n: n == "iced-t3" || lib.hasPrefix "iced-t3-" n) (packageNames noHelpers));
+  };
+
   findPackage =
     cfg: name:
     lib.findFirst (p: (p.name or "") == name) (throw "module-tests: missing ${name}") cfg.home.packages;
@@ -1051,7 +1085,8 @@ in
     // forkChecks
     // secretChecks
     // assertionChecks
-    // moduleMergeChecks;
+    // moduleMergeChecks
+    // cliChecks;
 
   plan = {
     minimal.compiled = minimalT3.compiledManifest;
@@ -1060,8 +1095,23 @@ in
       wrapper = "${fullNative.programs.t3.wrapperPackage}/bin/iced-t3-server";
       diff = "${findPackage fullNative "iced-t3-diff"}/bin/iced-t3-diff";
       adopt = "${findPackage fullNative "iced-t3-adopt"}/bin/iced-t3-adopt";
+      cli = "${findPackage fullNative "iced-t3"}/bin/iced-t3";
+      reconciler = "${fullNative.programs.t3.reconcilerPackage}/bin/t3-reconcile";
       inherit (fullNative.programs.t3) baseDir stateDir;
     };
+    cli =
+      let
+        fixture = cfg: {
+          cli = "${findPackage cfg "iced-t3"}/bin/iced-t3";
+          compiled = cfg.programs.t3.compiledManifest;
+          reconciler = "${cfg.programs.t3.reconcilerPackage}/bin/t3-reconcile";
+          inherit (cfg.programs.t3) stateDir;
+        };
+      in
+      {
+        real = fixture cliReal;
+        recording = fixture cliRecording;
+      };
     scannerFailures = [
       {
         name = "sensitiveProviderInstances";
