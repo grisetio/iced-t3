@@ -42,10 +42,6 @@ jobs:
         if: steps.bump.outputs.changed == 'true'
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
 
-      - name: Magic Nix Cache
-        if: steps.bump.outputs.changed == 'true'
-        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
-
       - name: Regenerate compiled example manifests
         if: steps.bump.outputs.changed == 'true'
         run: |
