@@ -22,6 +22,7 @@ let
   suites = {
     home-manager = import ./home-manager.nix {
       inherit
+        self
         pkgs
         nixpkgs
         runtimeLib

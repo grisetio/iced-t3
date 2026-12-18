@@ -8,6 +8,7 @@ run on this host.
 import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -252,6 +253,177 @@ for command in ["diff", "adopt"]:
         f"full: iced-t3-{command} runs t3-reconcile {command}",
         f"/bin/t3-reconcile {command} --state-dir {full_plan['stateDir']} --manifest {manifest_path} \"$@\"" in text,
         text,
+    )
+
+# -- iced-t3 command ---------------------------------------------------------
+
+CLI_ENV = ("ICED_T3_STATE_DIR", "ICED_T3_MANIFEST", "ICED_T3_INTROSPECTION", "ICED_T3_RECONCILER")
+
+
+def cli_wrapper(path):
+    """Exports and exec line of a Home Manager iced-t3 wrapper."""
+    exports, execs = {}, []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        words = shlex.split(line)
+        if words[:1] == ["export"] and len(words) == 2 and "=" in words[1]:
+            name, value = words[1].split("=", 1)
+            exports[name] = value
+        elif words[:1] == ["exec"]:
+            execs.append(words[1:])
+    return exports, execs
+
+
+def check_cli_wrapper(label, fixture):
+    path = fixture["cli"]
+    exports, execs = cli_wrapper(path)
+    check(f"{label}: iced-t3 wrapper is executable", os.access(path, os.X_OK))
+    check(
+        f"{label}: iced-t3 wrapper exports exactly the iced-t3 environment",
+        set(exports) == set(CLI_ENV),
+        json.dumps(exports),
+    )
+    check(
+        f"{label}: iced-t3 wrapper points at the profile, manifest, introspection and reconciler",
+        exports.get("ICED_T3_STATE_DIR") == fixture["stateDir"]
+        and exports.get("ICED_T3_MANIFEST") == fixture["compiled"]
+        # The same derivation compileManifest validated against.
+        and exports.get("ICED_T3_INTROSPECTION") == plan["introspection"]
+        and exports.get("ICED_T3_RECONCILER") == fixture["reconciler"],
+        json.dumps(exports),
+    )
+    check(
+        f"{label}: iced-t3 wrapper execs the packaged CLI with its arguments",
+        len(execs) == 1
+        and len(execs[0]) == 2
+        and execs[0][0].endswith("/bin/iced-t3")
+        and execs[0][0] != path
+        and execs[0][1] == "$@"
+        and Path(execs[0][0]).is_file(),
+        json.dumps(execs),
+    )
+
+
+def run_cli(fixture, args, scratch, **extra_env):
+    env = {"HOME": scratch, "PATH": "/usr/bin:/bin", "NO_COLOR": "1", **extra_env}
+    res = subprocess.run([fixture["cli"], *args], text=True, capture_output=True, env=env, cwd=scratch)
+    return res.returncode, res.stdout, res.stderr
+
+
+cli_plan = plan["cli"]
+check_cli_wrapper("full", full_plan)
+for label, fixture in cli_plan.items():
+    check_cli_wrapper(f"cli-{label}", fixture)
+
+real = cli_plan["real"]
+with tempfile.TemporaryDirectory() as scratch:
+    rc, out, err = run_cli(real, ["settings", "--json"], scratch)
+    try:
+        report = json.loads(out)
+    except ValueError:
+        report = None
+    check("cli: iced-t3 settings --json prints JSON", rc == 0 and isinstance(report, dict), out + err)
+    if isinstance(report, dict):
+        count = report.get("settingCount")
+        check(
+            "cli: iced-t3 settings reports the runtime's settings",
+            isinstance(count, int) and count >= 100 and count == introspection["settingCount"],
+            repr(count),
+        )
+        rows = {
+            row["name"]: row
+            for row in report.get("settings", [])
+            if isinstance(row, dict) and "name" in row
+        }
+        check(
+            "cli: iced-t3 settings shows automaticGitFetchInterval owned as default",
+            rows.get("automaticGitFetchInterval", {}).get("ownership") == "default",
+            json.dumps(rows.get("automaticGitFetchInterval")),
+        )
+        check(
+            "cli: iced-t3 settings shows branchNamePrefix owned as enforce",
+            rows.get("branchNamePrefix", {}).get("ownership") == "enforce",
+            json.dumps(rows.get("branchNamePrefix")),
+        )
+
+SECRET = "sk-iced-t3-module-canary-7f3a9c"
+TOKEN = "ghp_icedT3ModuleCanary0123456789abcdef"
+with tempfile.TemporaryDirectory() as scratch:
+    state = Path(scratch, "userdata")
+    state.mkdir(mode=0o700)
+    settings = state / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "automaticGitFetchInterval": 30000,
+                "branchNamePrefix": "t3",
+                # T3's default is 7.
+                "sidebarAutoSettleAfterDays": 3,
+                "providerInstances": {"work": {"driver": "codex", "config": {"apiKey": SECRET}}},
+                "sourceControlHosts": {"github": {"token": TOKEN}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    settings.chmod(0o600)
+    before = settings.read_bytes()
+    rc, out, err = run_cli(real, ["freeze", "--state-dir", str(state), "--format", "json"], scratch)
+    try:
+        frozen = json.loads(out)
+    except ValueError:
+        frozen = None
+    check("cli: iced-t3 freeze --format json prints JSON", rc == 0 and isinstance(frozen, dict), out + err)
+    unmanaged = frozen.get("unmanaged", []) if isinstance(frozen, dict) else []
+    sidebar_units = [
+        u for u in unmanaged if isinstance(u, dict) and u.get("target") == "serverSettings" and u.get("path") == ["sidebarAutoSettleAfterDays"]
+    ]
+    check(
+        "cli: iced-t3 freeze captures an unmanaged setting",
+        len(sidebar_units) == 1 and sidebar_units[0].get("value") == 3,
+        out,
+    )
+    check(
+        "cli: iced-t3 freeze never prints secrets",
+        SECRET not in out + err and TOKEN not in out + err,
+        out + err,
+    )
+    check("cli: iced-t3 freeze leaves settings.json untouched", settings.read_bytes() == before)
+
+
+def forwarded(argv):
+    """(command, --state-dir/--manifest values, other arguments) of a reconciler call."""
+    if not argv:
+        return None
+    options, rest, args = {}, [], iter(argv[1:])
+    for arg in args:
+        if arg in ("--state-dir", "--manifest"):
+            options[arg] = next(args, None)
+        else:
+            rest.append(arg)
+    return argv[0], options, sorted(rest)
+
+
+recording = cli_plan["recording"]
+for args, status in [(["diff", "--json"], 3), (["adopt", "--all"], 0), (["adopt", "--all"], 7)]:
+    with tempfile.TemporaryDirectory() as scratch:
+        record = Path(scratch, "argv")
+        rc, out, err = run_cli(
+            recording, args, scratch, ICED_T3_TEST_RECORD=str(record), ICED_T3_TEST_EXIT=str(status)
+        )
+        argv = record.read_bytes().decode().split("\0")[:-1] if record.exists() else None
+    expected = (
+        args[0],
+        {"--state-dir": recording["stateDir"], "--manifest": recording["compiled"]},
+        sorted(args[1:]),
+    )
+    check(
+        f"cli: iced-t3 {' '.join(args)} forwards exactly to t3-reconcile {args[0]}",
+        forwarded(argv) == expected,
+        f"argv={argv!r}\n{out}{err}",
+    )
+    check(
+        f"cli: iced-t3 {' '.join(args)} propagates exit status {status}",
+        rc == status,
+        f"rc={rc}\n{out}{err}",
     )
 
 # -- Fork features against upstream ------------------------------------------
