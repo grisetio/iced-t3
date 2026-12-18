@@ -2,11 +2,11 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png">
-    <img alt="iced-t3" src="assets/logo-light.png" width="200">
+    <img alt="iced-T3" src="assets/logo-light.png" width="200">
   </picture>
 </p>
 
-<h1 align="center">iced-t3</h1>
+<h1 align="center">iced-T3</h1>
 
 <p align="center">
   Put <a href="https://t3.codes">T3 Code</a> on ice with Nix.
