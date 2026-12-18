@@ -34,7 +34,6 @@ USER_AGENT = "iced-t3-t3-bump"
 HTTP_TIMEOUT_SECONDS = 60
 CHUNK_SIZE = 1 << 20
 
-# Nix system -> upstream asset platform suffix (``t3-<version>-<suffix>.tar.gz``).
 REQUIRED_PLATFORMS: tuple[tuple[str, str], ...] = (
     ("aarch64-darwin", "darwin-arm64"),
     ("aarch64-linux", "linux-arm64"),
@@ -51,10 +50,6 @@ EXIT_ERROR = 2
 
 class BumpError(Exception):
     """A user-facing failure; the message is printed without a traceback."""
-
-
-# --------------------------------------------------------------------------
-# HTTP
 
 
 class HttpClient:
@@ -103,10 +98,6 @@ class HttpClient:
             raise BumpError(f"download {url} failed: HTTP {exc.code} {exc.reason}") from None
         except urllib.error.URLError as exc:
             raise BumpError(f"download {url} failed: {exc.reason}") from None
-
-
-# --------------------------------------------------------------------------
-# Pure helpers
 
 
 def validate_repo(repo: str) -> str:
@@ -301,10 +292,6 @@ def read_existing(path: str) -> str | None:
             return handle.read()
     except FileNotFoundError:
         return None
-
-
-# --------------------------------------------------------------------------
-# CLI
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:

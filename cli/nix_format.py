@@ -135,9 +135,6 @@ def comment(text: str) -> str:
     return f"# {safe}" if safe else "#"
 
 
-# -- Document model -------------------------------------------------------------
-
-
 @dataclass
 class Assignment:
     """``<path> = <value>;`` with optional comment lines above it."""

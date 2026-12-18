@@ -14,7 +14,7 @@ let
   inherit (lib) mkIf mkOption types;
   inherit (pkgs.stdenv.hostPlatform) isDarwin;
   cfg = config.programs.t3;
-  server = cfg.server;
+  inherit (cfg) server;
   managedServer = server.enable && !server.packageOnly;
   hasReconciler = cfg.reconcilerPackage != null;
   needsReconciler =
@@ -25,7 +25,6 @@ let
   compiled = compiler.compile cfg;
 
   validManifest = secrets.assertNoManifestExtraSecrets compiled.rawManifest;
-  # Built once and shared by compileManifest and the iced-t3 command.
   resolvedIntrospection =
     if cfg.enable then
       if cfg.runtime.introspection != null then
@@ -148,7 +147,6 @@ let
         )
         "programs.t3.server: use environment or environmentFile instead of extraServiceConfig for environment variables.";
 
-  # systemd splits unquoted assignments on whitespace and expands % specifiers.
   systemdAssignment =
     name: value:
     let
@@ -159,7 +157,6 @@ let
     else
       builtins.toJSON (lib.replaceString "%" "%%" entry);
 
-  # launchd opens the log files before it starts the reconciler.
   prepareDirectories = ''
     umask 077
     for dir in ${
@@ -235,8 +232,6 @@ in
 
   config = lib.mkMerge [
     {
-      # The module system counts every definition of a read-only option,
-      # including `mkIf false` ones, so each output is defined exactly once.
       programs.t3 = {
         inherit compiledManifest wrapperPackage policyFile;
         policy.policyFile = policyFile;
@@ -302,28 +297,30 @@ in
         }
       ];
 
-      home.packages = lib.optionals (cfg.helpers.enable && hasReconciler) [
-        cliHelper
-        (helper "diff")
-        (helper "adopt")
-      ];
-      home.sessionVariables = mkIf cfg.exportHomeEnv { T3CODE_HOME = cfg.baseDir; };
-      home.activation = {
-        iced-t3-reconcile = mkIf (cfg.activation.enable && hasReconciler) (
-          lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-            (
-              ${prepareDirectories}
-              run ${lib.escapeShellArgs (reconcileArgs "apply")}
-            )
-          ''
-        );
-        iced-t3-launchd-directories = mkIf (isDarwin && managedServer && !cfg.activation.enable) (
-          lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-            (
-              ${prepareDirectories}
-            )
-          ''
-        );
+      home = {
+        packages = lib.optionals (cfg.helpers.enable && hasReconciler) [
+          cliHelper
+          (helper "diff")
+          (helper "adopt")
+        ];
+        sessionVariables = mkIf cfg.exportHomeEnv { T3CODE_HOME = cfg.baseDir; };
+        activation = {
+          iced-t3-reconcile = mkIf (cfg.activation.enable && hasReconciler) (
+            lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+              (
+                ${prepareDirectories}
+                run ${lib.escapeShellArgs (reconcileArgs "apply")}
+              )
+            ''
+          );
+          iced-t3-launchd-directories = mkIf (isDarwin && managedServer && !cfg.activation.enable) (
+            lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+              (
+                ${prepareDirectories}
+              )
+            ''
+          );
+        };
       };
     })
     (lib.optionalAttrs (options ? systemd.user.services) {

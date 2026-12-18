@@ -24,9 +24,6 @@ READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _NOCTTY | _CLOEXEC
 CREATE_FLAGS = (
     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | _NOCTTY | _CLOEXEC
 )
-# ELOOP is the POSIX result for O_NOFOLLOW on a symlink; FreeBSD uses EMLINK,
-# and O_DIRECTORY on a non-directory (including a symlink) gives ENOTDIR.
-# Opening a Unix socket fails with ENXIO (Linux) or EOPNOTSUPP (macOS).
 _UNSAFE_ERRNOS = frozenset(
     {errno.ELOOP, errno.EMLINK, errno.ENOTDIR, errno.ENXIO, errno.EOPNOTSUPP}
     | {getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}
@@ -95,7 +92,6 @@ def _fsync_fd(fd: int) -> None:
     try:
         os.fsync(fd)
     except OSError as error:
-        # Some filesystems refuse fsync on directories; data fsyncs still ran.
         if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EBADF):
             raise
 

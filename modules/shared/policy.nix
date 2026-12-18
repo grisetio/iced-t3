@@ -1,14 +1,5 @@
-# Native T3 Code managed policy: option declarations and a build-time
-# validated policy file.
-#
-# The policy file is checked twice at build time against the selected runtime:
-#   1. every setting root must appear in `t3 policy settings` (via the
-#      introspection cache), because `t3 policy check` silently accepts retired
-#      keys such as `linkedEnvironmentsEnabled`;
-#   2. `t3 policy check` must accept the document.
 { runtimeLib, oracleLib }:
 let
-  # A raw JSON value or `{ locked ? true; value; }` -> `{ locked; value; }`.
   normalizeSetting =
     key: v:
     if
@@ -81,14 +72,11 @@ let
     assert lib.assertMsg (organization != "") "iced-t3: policy.organization must be non-empty";
     assert lib.assertMsg (badKeys == [ ])
       "iced-t3: policy.settings has empty setting path segment(s) in: ${lib.concatStringsSep ", " badKeys}";
-    # Must run before writeText: a rejected secret never enters the store.
     assert secrets.assertNoPolicySecrets "policy.settings" normalizedSettings;
     pkgs.runCommand "iced-t3-policy.json"
       {
         nativeBuildInputs = [ pkgs.python3 ];
         preferLocalBuild = true;
-        # Bound as plain attributes (not buildInputs) and read in the build
-        # script, so Nix always builds both checks first.
         featureReport = runtimeLib.checkRuntimeFeatures {
           inherit pkgs runtime;
           requiredFeatures = [ "managedPolicy" ];
@@ -108,7 +96,6 @@ let
 
         scratch="$(mktemp -d)"
         mkdir "$scratch/home" "$scratch/config" "$scratch/data"
-        # `t3 policy check` echoes values even on success: never show stdout.
         if ! env -i \
           HOME="$scratch/home" \
           XDG_CONFIG_HOME="$scratch/config" \
@@ -183,7 +170,7 @@ let
       };
 
       limits = mkOption {
-        type = jsonFormat.type;
+        inherit (jsonFormat) type;
         default = { };
         description = "The policy document's `limits` object, passed through as-is.";
       };

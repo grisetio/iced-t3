@@ -1,9 +1,3 @@
-# nix-darwin module tests through `lib.evalModules` and a minimal stub of the
-# nix-darwin options the module writes to.
-#
-# Every host evaluates the module twice: with its native pkgs (the policy
-# builds and check.py replays the activation script) and with aarch64-darwin
-# pkgs (attributes only).
 {
   self,
   pkgs,
@@ -26,7 +20,6 @@ let
           type = lib.types.lines;
           default = "";
         };
-        # Home Manager users are given as already evaluated configurations.
         home-manager.users = lib.mkOption {
           type = lib.types.attrsOf lib.types.raw;
           default = { };

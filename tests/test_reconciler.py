@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from reconciler.canonical import (  # noqa: E402
+from reconciler.canonical import (
     ABSENT,
     ABSENT_JSON,
     ABSENT_KEY,
@@ -43,9 +43,9 @@ from reconciler.canonical import (  # noqa: E402
     normalize_sha256,
     normalize_when,
 )
-from reconciler.errors import ConflictError, UsageError, ValidationError  # noqa: E402
-from reconciler.ledger import LEDGER_FILENAME, unit_key  # noqa: E402
-from reconciler.reconcile import (  # noqa: E402
+from reconciler.errors import ConflictError, UsageError, ValidationError
+from reconciler.ledger import LEDGER_FILENAME, unit_key
+from reconciler.reconcile import (
     APPLIED,
     MIGRATED,
     PRESERVED_USER_EDIT,
@@ -55,7 +55,7 @@ from reconciler.reconcile import (  # noqa: E402
     apply_manifest,
     diff_manifest,
 )
-from reconciler.validation import (  # noqa: E402
+from reconciler.validation import (
     MAX_KEYBINDINGS,
     MAX_THEMES,
     RESERVED_THEMES,
@@ -98,10 +98,6 @@ DEFAULT_RETIRE = {
     "keybindingRules": "removeOwnedMembers",
 }
 NO_DEFAULT: Any = object()
-
-
-# ---------------------------------------------------------------------------
-# Manifest builders
 
 
 def forms(value: Any, default: Any = NO_DEFAULT) -> list[Any]:
@@ -209,10 +205,6 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-# ---------------------------------------------------------------------------
-# Profile harness
-
-
 class Profile:
     """A throwaway stateDir with helpers to edit files the way T3 or a user would."""
 
@@ -226,8 +218,6 @@ class Profile:
         self.manifest_path = self.root / "manifest.json"
         self.counter = 0
 
-    # Running ---------------------------------------------------------------
-
     def _write_manifest(self, data: dict) -> Path:
         self.manifest_path.write_text(json.dumps(data))
         return self.manifest_path
@@ -237,8 +227,6 @@ class Profile:
 
     def diff(self, data: dict):
         return diff_manifest(self.state, self._write_manifest(data))
-
-    # Files -----------------------------------------------------------------
 
     def path(self, rel: str) -> Path:
         return self.state / rel
@@ -286,8 +274,6 @@ class Profile:
         del node[path[-1]]
         self.write(rel, doc)
 
-    # Ledger ----------------------------------------------------------------
-
     def ledger(self) -> dict | None:
         data = self.raw(LEDGER_FILENAME)
         if data is None:
@@ -301,8 +287,6 @@ class Profile:
     def seeded(self, target: str, path: list[str]) -> dict | None:
         ledger = self.ledger()
         return None if ledger is None else ledger.get("seededUnits", {}).get(unit_key(target, path))
-
-    # Themes ----------------------------------------------------------------
 
     def theme_source(self, content: dict | bytes, name: str | None = None) -> tuple[str, str]:
         self.counter += 1
@@ -350,10 +334,6 @@ class ReconcilerTestCase(unittest.TestCase):
         for name in before:
             if name != ".iced-t3.lock":
                 self.assertEqual(before[name], after[name], f"{name} changed on re-apply")
-
-
-# ---------------------------------------------------------------------------
-# 0. Canonical helpers and keybinding identity
 
 
 class CanonicalJsonTests(ReconcilerTestCase):
@@ -483,12 +463,6 @@ class KeybindingNormalizationTests(ReconcilerTestCase):
                 canonical_shortcut_chords(bad)
 
 
-# ---------------------------------------------------------------------------
-# 1. Sparse-save three-way transition table (README section 4)
-
-# Each kind: built-in default, a managed non-default value ``a``, a second
-# declared value ``b`` (different from ``a``), and a user value that matches
-# neither declaration. Bool kinds use ints as user values: True != 1.
 KINDS: dict[str, dict[str, Any]] = {
     "int": {"default": 30000, "a": 60000, "b": 45000, "user": 12345},
     "boolFalseDefault": {"default": False, "a": True, "b": False, "user": 1},
@@ -604,7 +578,6 @@ class TransitionTableTests(ReconcilerTestCase):
             result = prof.apply(scalar_manifest(k["default"], k["default"]))
             self.assertEqual(action(result, "s"), PRESERVED_USER_EDIT)
             self.assertIs(prof.get("settings.json", *KEY), ABSENT)
-            # Ownership stays with the old forms so later declarations keep honoring the reset.
             self.assertForms(prof, KEY, forms(k["a"], k["default"]))
             result = prof.apply(scalar_manifest(k["b"], k["default"]))
             self.assertIs(prof.get("settings.json", *KEY), ABSENT)
@@ -666,7 +639,6 @@ class TransitionEdgeTests(ReconcilerTestCase):
         self.assertForms(prof, KEY, [45000])
 
     def test_case7_runtime_default_change_writes_old_value_explicitly(self):
-        # Runtime upgrade moves the built-in default to 45000; 30000 now needs writing.
         prof = self.profile()
         prof.apply(scalar_manifest(30000, 30000))
         result = prof.apply(manifest(op("s", KEY, 30000, default=45000), runtime="0.1.17"))
@@ -756,7 +728,7 @@ class TransitionEdgeTests(ReconcilerTestCase):
         value = {"enabled": False, "limit": 5}
         prof = self.profile()
         prof.apply(manifest(op("s", KEY, value, expected=[value, {"limit": 5}])))
-        prof.set("settings.json", KEY, {"limit": 5})  # T3 re-saved sparsely
+        prof.set("settings.json", KEY, {"limit": 5})
         new = {"enabled": True, "limit": 10}
         result = prof.apply(manifest(op("s", KEY, new, expected=[new])))
         self.assertEqual(action(result, "s"), APPLIED)
@@ -889,7 +861,6 @@ class NullableAndOmittedTests(ReconcilerTestCase):
         prof = self.profile()
         prof.apply(manifest(op("tem", self.TEM, "worktree")))
         prof.apply(manifest(op("tem", self.TEM, None, expected=[None, ABSENT_JSON])))
-        # The ledger now expects null-or-absent, so retiring deletes nothing that is not managed.
         self.assertForms(prof, self.TEM, [None, ABSENT_JSON])
 
 
@@ -1057,10 +1028,6 @@ class ProviderModelPreferenceEntryTests(ReconcilerTestCase):
         prof.write("settings.json", {self.PMP: "broken"})
         with self.assertRaises(ConflictError):
             prof.apply(self.prefs(self.entry("codex", self.CODEX)))
-
-
-# ---------------------------------------------------------------------------
-# 2. Modes
 
 
 class EnforceModeTests(ReconcilerTestCase):
@@ -1241,10 +1208,6 @@ class SeedOnceTests(ReconcilerTestCase):
         self.assertIdempotent(prof, self.seed())
 
 
-# ---------------------------------------------------------------------------
-# 3. Atomic ModelSelection
-
-
 class ModelSelectionTests(ReconcilerTestCase):
     A = {
         "instanceId": "codex",
@@ -1301,10 +1264,6 @@ class ModelSelectionTests(ReconcilerTestCase):
         result = prof.apply(self.sel("defaultModelSelection", None))
         self.assertEqual(action(result, "defaultModelSelection"), APPLIED)
         self.assertIsNone(prof.get("settings.json", "defaultModelSelection"))
-
-
-# ---------------------------------------------------------------------------
-# 4. Leaves
 
 
 STORAGE = ["storageCleanup"]
@@ -1502,10 +1461,6 @@ class NestedLeavesTests(ReconcilerTestCase):
         self.assertEqual(prof.read(), {"providerInstances": {"claudeAgent": "broken"}})
 
 
-# ---------------------------------------------------------------------------
-# 5. recordEntry
-
-
 GITHUB_MCP = {"command": "github-mcp", "args": ["--stdio"]}
 
 
@@ -1603,10 +1558,6 @@ class RecordEntryTests(ReconcilerTestCase):
     def test_record_entry_requires_two_segment_path(self):
         with self.assertRaises(ValidationError):
             self.profile().apply(manifest(op("bad", ["mcpServers"], {}, strategy="recordEntry")))
-
-
-# ---------------------------------------------------------------------------
-# 6. setMembers
 
 
 SKILLS = ["disabledSkills"]
@@ -1781,10 +1732,6 @@ class SetMembersTests(ReconcilerTestCase):
         prof.write("settings.json", {"disabledSkills": ["user"]})
         prof.apply(skills(["a"]))
         self.assertIdempotent(prof, skills(["a"]))
-
-
-# ---------------------------------------------------------------------------
-# 7. keybindingRules
 
 
 def rule(key: str, command: str, when: str | None = None) -> dict:
@@ -1983,10 +1930,6 @@ class KeybindingRulesTests(ReconcilerTestCase):
         prof.write(self.KB, {"not": "array"})
         with self.assertRaises(ConflictError):
             prof.apply(manifest(keys_op("kb", [rule("mod+k", "a")])))
-
-
-# ---------------------------------------------------------------------------
-# 8. Themes
 
 
 def theme_spec(source: str, digest: str, mode: str | None = None, retire: str | None = None) -> dict:
@@ -2229,10 +2172,6 @@ class ThemeTests(ReconcilerTestCase):
         self.assertIdempotent(prof, data)
 
 
-# ---------------------------------------------------------------------------
-# 9. Migrations
-
-
 AGFI = ["automaticGitFetchInterval"]
 
 
@@ -2389,7 +2328,6 @@ class LegacyImportTests(ReconcilerTestCase):
                 self.assertIsNone(prof.ledger())
 
     def test_ambiguous_dotted_key_conflicts(self):
-        # ["a.b", "c"] and ["a", "b.c"] both join to "a.b.c".
         prof = self.profile()
         prof.write(LEGACY, ["a.b.c"])
         data = legacy_manifest(op("left", ["a.b", "c"], 1), op("right", ["a", "b.c"], 2))
@@ -2517,10 +2455,6 @@ class RemoveMigrationTests(ReconcilerTestCase):
             prof.apply(self.rm(["a", "b"]))
 
 
-# ---------------------------------------------------------------------------
-# 10. Legacy wrapped client-settings.json
-
-
 class ClientSettingsTests(ReconcilerTestCase):
     CS = "client-settings.json"
 
@@ -2605,10 +2539,6 @@ class ClientSettingsTests(ReconcilerTestCase):
         data = self.client(self.sidebar())
         prof.apply(data)
         self.assertIdempotent(prof, data)
-
-
-# ---------------------------------------------------------------------------
-# 11. Target lifecycle and ownership transitions
 
 
 class TargetLifecycleTests(ReconcilerTestCase):
@@ -2702,8 +2632,6 @@ class TargetLifecycleTests(ReconcilerTestCase):
         self.assertIsNotNone(prof.unit(SERVER, LOGS))
 
     def test_atomic_child_under_new_leaves_root_is_retired(self):
-        # Replacing an atomic child with a leaves operation that omits that sibling
-        # retires the removed sibling instead of leaving it orphaned on disk.
         prof = self.profile()
         prof.apply(manifest(op("logs", LOGS, 14)))
         result = prof.apply(storage({"worktreeOnMerge": True}))
@@ -2762,7 +2690,6 @@ class TargetLifecycleTests(ReconcilerTestCase):
         self.assertEqual(prof.get("settings.json", "worktreeCleanup"), "user-scalar")
 
     def test_leaf_removed_between_leaves_declarations_is_retired(self):
-        # Contrast: between two leaves declarations, only expanded paths stay owned.
         prof = self.profile()
         prof.apply(storage({"logsAfterDays": 14, "worktreeOnMerge": True}))
         result = prof.apply(storage({"worktreeOnMerge": True}))
@@ -2905,10 +2832,6 @@ class AdoptTests(ReconcilerTestCase):
         self.assertEqual(json.loads(prof.path("themes/mine.json").read_bytes()), {"v": 1})
 
 
-# ---------------------------------------------------------------------------
-# 12. Deterministic seeded multi-step state machine
-
-
 USER_PREFIX = "user-"
 
 
@@ -2937,7 +2860,6 @@ class StateMachine:
         self.resets: set[tuple[str, ...]] = set()
         self.log: list[str] = []
 
-    # Paths tracked as independent scalar units with their mode.
     def scalar_paths(self) -> dict[tuple[str, ...], str]:
         paths = {(k,): m for k, m in self.modes.items()}
         paths.update({("group", leaf): self.leaves_mode for leaf in self.LEAVES})

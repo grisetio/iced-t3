@@ -167,8 +167,6 @@ def normalize_sha256(digest: str) -> str:
 
 
 def _split_chords(shortcut: str) -> list[str]:
-    # Whitespace separates chords, except whitespace right after "+", which is
-    # a literal space key ("mod+ " is mod plus space).
     chords: list[str] = []
     current = ""
     for char in shortcut:

@@ -1,10 +1,3 @@
-# Compile the evaluated `programs.t3` options into a raw reconciler manifest
-# (`#/$defs/rawManifest` in manifest/schema.json).
-#
-# `compile cfg` never throws on user mistakes it can describe: it returns
-# `assertions` and leaves the offending operation out, so the module system
-# reports every problem at once. Plaintext secrets are the exception: reading
-# `rawManifest` throws before the manifest can reach `toJSON` or the store.
 {
   lib,
   pkgs,
@@ -27,10 +20,8 @@ let
 
   secrets = import ./secrets.nix { inherit lib oracleLib; };
 
-  # Per-theme byte limit enforced by the T3 runtime (v0.1.16: 6 * 100000 + 16384).
   maxThemeBytes = 616384;
 
-  # Mirrors of scripts/t3_oracle.py enablement constants.
   defaultDisabledDrivers = [
     "cursor"
     "fx"
@@ -137,15 +128,10 @@ let
     }
     // lib.optionalAttrs allowExternalInstance { allowExternalInstance = true; };
 
-  # T3 setting names are dotted (as in `t3 policy settings`): split top-level
-  # keys into path segments. Literal dots below the top level stay inside one
-  # segment, for example `sourceControlHosts = { "github.com" = ...; }`.
   splitKey = lib.splitString ".";
   badKey = key: elem "" (splitKey key);
 
   isUnique = xs: length (lib.unique xs) == length xs;
-
-  # -- Freeform settings -----------------------------------------------------
 
   compileFreeform =
     {
@@ -282,8 +268,6 @@ let
       inherit assertions;
     };
 
-  # -- Providers -------------------------------------------------------------
-
   normalizeEntries =
     entries:
     if entries == null then
@@ -329,8 +313,6 @@ let
         if p.retire != null then
           p.retire
         else if p.ownership == "leaves" then
-          # Leaf retirement would strip `driver` while a user-edited sibling
-          # survives, leaving an invalid entry. Keep the entry instead.
           "none"
         else
           "removeEntryIfOwned";
@@ -367,20 +349,18 @@ let
       selfTextGeneration = active && p.fork.selfTextGeneration;
     };
 
-  # -- MCP servers -----------------------------------------------------------
-
   normalizeTransport =
     t:
     let
       inferredType =
-        if t ? type then
-          t.type
-        else if t ? command && !(t ? url) then
-          "stdio"
-        else if t ? url && !(t ? command) then
-          "http"
-        else
-          null;
+        t.type or (
+          if t ? command && !(t ? url) then
+            "stdio"
+          else if t ? url && !(t ? command) then
+            "http"
+          else
+            null
+        );
       base = t // lib.optionalAttrs (inferredType != null) { type = inferredType; };
     in
     base
@@ -473,8 +453,6 @@ let
       });
     };
 
-  # -- Themes ----------------------------------------------------------------
-
   compileTheme =
     id: t:
     let
@@ -533,8 +511,6 @@ let
       };
     };
 
-  # -- Provider enablement (mirror of scripts/t3_oracle.py) ------------------
-
   instanceDisabled =
     instance:
     isAttrs instance
@@ -561,12 +537,9 @@ let
     else
       !(elem (instance.driver or null) defaultDisabledDrivers);
 
-  # -- Compile ---------------------------------------------------------------
-
   compile =
     cfg:
     let
-      # Providers.
       providerResults = lib.mapAttrs compileProvider cfg.providers;
       providerOps = concatMap (r: r.operation) (lib.attrValues providerResults);
       sensitiveInstances = filter (id: providerResults.${id}.sensitive) (attrNames providerResults);
@@ -577,8 +550,6 @@ let
       preferenceIds = filter (
         id: cfg.providers.${id}.hiddenModels != [ ] || cfg.providers.${id}.modelOrder != [ ]
       ) (attrNames cfg.providers);
-      # One record entry per instance, so preferences T3 or the user saved
-      # for other instances survive activation and retirement.
       preferenceOps = map (
         id:
         mkOp {
@@ -603,11 +574,9 @@ let
         }
       ) preferenceIds;
 
-      # MCP servers.
       mcpResults = lib.mapAttrs compileMcpServer cfg.mcpServers;
       mcpOps = concatMap (r: r.operation) (lib.attrValues mcpResults);
 
-      # Themes.
       themeResults = lib.mapAttrs compileTheme cfg.themes;
       compiledThemes = lib.foldl' (acc: r: acc // r.theme) { } (lib.attrValues themeResults);
 
@@ -636,7 +605,6 @@ let
           (op "defaultThemeSetAt" "nix:${builtins.substring 0 16 (builtins.hashString "sha256" basis)}")
         ];
 
-      # Freeform settings.
       serverFreeform = compileFreeform {
         target = "serverSettings";
         section = cfg.settings;
@@ -653,7 +621,6 @@ let
         optionName = "clientSettings";
       };
 
-      # Keybindings.
       kb = cfg.keybindings;
       kbMode = if kb.enforce != [ ] then "enforce" else "default";
       kbRules = map (
@@ -670,7 +637,7 @@ let
         mode = kbMode;
         strategy = "keybindingRules";
         value = kbRules;
-        retire = kb.retire;
+        inherit (kb) retire;
         source = "programs.t3.keybindings.${kbMode}";
       };
 
@@ -685,8 +652,6 @@ let
         ++ keybindingOps
         ++ cfg.extraOperations;
 
-      # Roles. Enablement is judged against the same server settings the oracle
-      # assembles from every declared serverSettings operation.
       declaredServer = lib.foldl' (
         acc: op:
         if (op.target or null) == "serverSettings" && isList (op.path or null) && op.path != [ ] then
@@ -702,7 +667,6 @@ let
       declaredGenerators =
         if isAttrs (declaredServer.textGenerators or null) then declaredServer.textGenerators else { };
 
-      # Why an instance cannot back a selection in this slot, or null.
       instanceProblem =
         slot: allowExternal: id:
         let
@@ -874,8 +838,6 @@ let
           ;
       }) cfg.migrations;
 
-      # User-declared features plus the fork features the configuration uses;
-      # passed straight to the oracle's feature check.
       requiredFeatures = lib.unique (
         (cfg.runtime.requiredFeatures or [ ])
         ++ lib.optional (sensitiveInstances != [ ]) "sensitiveProviderInstances"
@@ -921,8 +883,6 @@ let
         compiledThemes != { } || lib.any (op: (op.target or null) != "serverSettings") operations;
     };
 
-  # Throws (naming the path, never the value) if the manifest carries a
-  # plaintext secret; otherwise returns it unchanged.
   assertManifestSafe =
     manifest: builtins.seq (secrets.assertNoManifestExtraSecrets manifest) manifest;
 in

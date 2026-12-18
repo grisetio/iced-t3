@@ -1,11 +1,3 @@
-# Shared `programs.t3` option tree for the Home Manager, NixOS, and
-# nix-darwin modules.
-#
-# Declarations only. The platform modules own every definition of the
-# read-only outputs (resolvedRoles, rawManifest, compiledManifest,
-# wrapperPackage, policyFile, policy.policyFile, serverSpec,
-# sensitiveInstances, selfTextGenerationInstances, effectiveRequiredFeatures)
-# and the compiler's assertions, using ./compiler.nix and ./policy.nix.
 {
   self,
   runtimeLib,
@@ -36,7 +28,6 @@ let
   jsonObject = types.attrsOf jsonValue;
 
   policyLib = import ./policy.nix { inherit runtimeLib oracleLib; };
-  # Only for the role slot -> setting key table; nothing is compiled here.
   compilerLib = import ./compiler.nix { inherit lib pkgs oracleLib; };
 
   modeType = types.enum [
@@ -45,8 +36,6 @@ let
     "seedOnce"
   ];
 
-  # A plain (non-coercing) option type used as the source side of
-  # `types.coercedTo`; only `check` and `description` are consulted.
   shorthandType =
     name: description: check:
     types.mkOptionType {
@@ -55,8 +44,6 @@ let
     };
 
   hasOnlyKeys = allowed: v: all (k: builtins.elem k allowed) (attrNames v);
-
-  # -- Freeform settings -----------------------------------------------------
 
   leafSubmodule = types.submodule {
     options = {
@@ -142,8 +129,6 @@ let
       };
     };
 
-  # -- Keybindings -----------------------------------------------------------
-
   keybindingRuleSubmodule = types.submodule {
     options = {
       key = mkOption {
@@ -161,8 +146,6 @@ let
       };
     };
   };
-
-  # -- Providers and MCP servers ---------------------------------------------
 
   envEntrySubmodule = types.submodule {
     options = {
@@ -344,8 +327,6 @@ let
     };
   };
 
-  # -- Themes ----------------------------------------------------------------
-
   themeSubmodule = types.submodule {
     options = {
       source = mkOption {
@@ -389,8 +370,6 @@ let
     && !(lib.isDerivation v)
     && (v ? source || v ? settings || (v != { } && hasOnlyKeys themeSubmoduleKeys v));
 
-  # path / string / package -> { source }; raw theme JSON -> { settings }.
-  # Attrsets with `source` or `settings` are already structured.
   themeEntryType =
     types.coercedTo
       (shorthandType "t3ThemeShorthand" "theme JSON path or raw theme attrset" (
@@ -398,8 +377,6 @@ let
       ))
       (v: if isAttrs v && !(lib.isDerivation v) then { settings = v; } else { source = v; })
       themeSubmodule;
-
-  # -- Models and roles ------------------------------------------------------
 
   modelOptionsType = types.attrsOf (types.either types.str types.bool);
 
@@ -479,13 +456,6 @@ let
     && hasOnlyKeys ([ "selection" ] ++ roleFlags) v
     && (isString v.selection || (isAttrs v.selection && !(v.selection ? _type)));
 
-  # Key-discriminated coercion into roleSpecSubmodule:
-  #   "name"                       -> { selection = [ "name" ]; }
-  #   [ "a" "b" ]                  -> { selection = [ "a" "b" ]; }
-  #   { instanceId; model; ... }   -> { rawSelection = { ... }; ... }
-  #   { selection = str|{instanceId; model; ...}; ... }
-  # Module wrappers (e.g. `lib.mkDefault`, `lib.mkIf`, which carry `_type`) and
-  # lists on `selection` pass straight through to `roleSpecSubmodule`.
   roleEntryType =
     types.coercedTo
       (shorthandType "t3RoleShorthand" "model name, list of model names, or selection attrset" (

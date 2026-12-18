@@ -106,7 +106,6 @@ class ProfileCase(unittest.TestCase):
         self.state = self.root / "profile"
         self.db = self.root / "server-owner.sqlite"
         self.manifest = FULL
-        # A packaged CLI must find its own modules, not import the source checkout.
         self.cwd = self.root if BIN else ROOT
 
     def save_manifest(self, manifest):
@@ -197,8 +196,6 @@ class TransactionCase(ProfileCase):
     def setUp(self):
         super().setUp()
         manifest = self.themed(mode="enforce")
-        # Give the first rename a known, nonempty before-state and leave several
-        # other targets pending. The golden example itself orders client first.
         targets = manifest["targets"]
         server = targets.pop("serverSettings")
         manifest["targets"] = {"serverSettings": server, **targets}
@@ -231,7 +228,6 @@ class TransactionCase(ProfileCase):
         journal = self.read(JOURNAL)
         result = self.apply()
         self.assertTrue(result.recovered)
-        # A fresh plan must not have to repair anything missed by recovery.
         self.assertFalse(result.has_changes)
         for entry in [*journal["replacements"], journal["ledger"]]:
             self.assert_published(entry)
@@ -340,7 +336,6 @@ class CrashRecoveryTests(TransactionCase):
     def test_after_ledger_post_commit_user_target_edit_recovers_cleanly(self):
         self.crash("after_ledger_before_journal_unlink")
         self.assert_published(self.read(JOURNAL)["ledger"])
-        # Simulate T3 writing a new user edit after ledger commit before journal unlink.
         edited = self.read(SERVER)
         edited["userPostCommitEdit"] = "kept"
         write_json(self.state / SERVER, edited)
@@ -524,7 +519,6 @@ class FailClosedTests(TransactionCase):
     def test_journal_destination_collision(self):
         self.crash("after_journal_write")
         journal = self.read(JOURNAL)
-        # Both originals are {}, so the before-hash cannot detect the collision.
         for item in journal["replacements"]:
             if item["relativePath"] == DESKTOP:
                 item["relativePath"] = CLIENT
@@ -649,7 +643,6 @@ class PathSafetyTests(ProfileCase):
         self.state.mkdir()
         path = self.state / name
         os.mkfifo(path)
-        # Keep a regression to a blocking open out of the unittest process.
         self.cli("apply", code=6, timeout=3)
         self.assertTrue(stat.S_ISFIFO(path.lstat().st_mode))
         self.assertFalse((self.state / DESKTOP).exists())
@@ -874,8 +867,6 @@ class ValueRedactionTests(ProfileCase):
         self.assertEqual(snapshot(self.state), before)
 
 
-# SQLite locks are process-wide. Always contend from a separate interpreter, and
-# signal readiness only after the requested lock is held, not on process start.
 HOLD_LOCK = """
 import fcntl, sqlite3, sys
 kind, path = sys.argv[1:]
@@ -994,7 +985,6 @@ class CoordinationTests(ProfileCase):
             self.held_by_child("database") as release,
             running(self.command("apply", "--server-owner-db", self.db), cwd=self.cwd) as proc,
         ):
-            # The CLI creates its profile lock just before attempting SQLite.
             deadline = time.monotonic() + 3
             while not (self.state / LOCK).exists():
                 self.assertLess(time.monotonic(), deadline, "CLI never started locking")
@@ -1068,8 +1058,6 @@ class CoordinationTests(ProfileCase):
         self.assertEqual(snapshot(self.state), before)
 
 
-# Independent golden objects. Sparse default values are deliberately absent;
-# enforced and first-use seed values are present even at the runtime default.
 FULL_SERVER = {
     "providerInstances": {
         "codex": {

@@ -60,7 +60,6 @@ let
     mv -f "$tmp" "$target"
     mv -f "$markerTmp" "$marker"
   '';
-  # A marker can outlive the policy if another manager takes over the file.
   removePolicy = ''
     if [ ! -L "$dir" ] && [ ! -L "$marker" ] && [ -f "$marker" ]; then
       if [ ! -L "$target" ] && [ -f "$target" ]; then

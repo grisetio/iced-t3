@@ -66,10 +66,6 @@ _OCTAL_RE = re.compile(r"0[0-7]{3}")
 _UNSAFE_PATH_CHARS_RE = re.compile(r"[\\\x00-\x1f]")
 
 
-# ---------------------------------------------------------------------------
-# Small helpers
-
-
 def _require(condition: Any, message: str) -> None:
     if not condition:
         raise ValidationError(message)
@@ -149,10 +145,6 @@ def _paths_overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return _is_prefix(fa, fb) or _is_prefix(fb, fa)
 
 
-# ---------------------------------------------------------------------------
-# Paths and permissions
-
-
 def is_reserved_internal_segment(segment: str) -> bool:
     folded = segment.casefold()
     return folded in RESERVED_INTERNAL_NAMES or folded.startswith(
@@ -202,10 +194,6 @@ def _reserved_path_segments(
         validate_relative_path(path, "reserved path", allow_reserved=True)
         for path in sorted(reserved_relative_paths or ())
     ]
-
-
-# ---------------------------------------------------------------------------
-# Targets
 
 
 def _validate_target_spec(target_id: Any, spec: Any, where: str) -> tuple[str, ...]:
@@ -259,10 +247,6 @@ def resolve_theme_target(manifest: dict[str, Any]) -> tuple[str, dict[str, Any]]
     return found[0] if found else None
 
 
-# ---------------------------------------------------------------------------
-# Operations
-
-
 def _validate_keybinding_rules(value: Any, where: str) -> None:
     _require(
         isinstance(value, list) and len(value) <= MAX_KEYBINDINGS,
@@ -272,8 +256,6 @@ def _validate_keybinding_rules(value: Any, where: str) -> None:
     for index, rule in enumerate(value):
         rwhere = f"{where} rule {index}"
         _fields(rule, rwhere, ("key", "command"), ("when",))
-        # A canonical key may be the literal space key " ", so the key only
-        # needs to be non-empty and parseable; command and when need content.
         _require(
             isinstance(rule["key"], str)
             and rule["key"] != ""
@@ -430,7 +412,6 @@ def _validate_operations(operations: Any, targets: dict[str, Any]) -> None:
         ids.add(op["id"])
         owned.extend((target, path, op["id"]) for path in paths)
 
-    # Shorter paths first, so every potential ancestor owner is already indexed.
     owners: dict[tuple[str, tuple[str, ...]], str] = {}
     for target, path, op_id in sorted(owned, key=lambda item: len(item[1])):
         for length in range(len(path) + 1):
@@ -440,10 +421,6 @@ def _validate_operations(operations: Any, targets: dict[str, Any]) -> None:
                 f"overlapping paths: operation {other} conflicts with operation {op_id}",
             )
         owners[(target, path)] = op_id
-
-
-# ---------------------------------------------------------------------------
-# Themes, migrations, defaults
 
 
 def effective_theme_mode(spec: dict[str, Any]) -> str:
@@ -565,10 +542,6 @@ def _validate_defaults(defaults: Any) -> None:
             _fields(entry, where, ("hasDefault",))
 
 
-# ---------------------------------------------------------------------------
-# Compiled manifest
-
-
 def validate_compiled_manifest(
     manifest: Any, *, reserved_relative_paths: set[str] | None = None
 ) -> dict[str, Any]:
@@ -620,25 +593,6 @@ def validate_theme_bytes(theme_id: str, data: bytes, expected_hash: str) -> str:
     _require(isinstance(document, dict), f"{where}: theme file must be a JSON object")
     return normalized
 
-
-# ---------------------------------------------------------------------------
-# Ledger
-#
-# Ledger document (``.iced-t3-ledger.json``), all keys exact:
-#   schemaVersion: 1
-#   runtimeVersion: non-empty string
-#   units: {unitKey: unit}
-#     unit = {target, path, operationId, mode, strategy, retire,
-#             expectedPersistedForms, ownedMembers?, declaredMembers?}
-#     member lists only for setMembers / keybindingRules units, and
-#     ownedMembers must be a subset of declaredMembers when both exist.
-#   themes: {themeId: {contentHash, mode, retire, seeded?}}
-#   completedMigrations: [{id, version}]
-#   targets?: {targetId: targetSpec}         (historical descriptors)
-#   themeTarget?: {targetId, relativePath, permissions, dirPermissions} | null
-#   seededUnits?: {unitKey: unit with only target and path required}
-#   legacySeeded?: [[targetId, [segment, ...]], ...]
-#   createdParents?: {targetId: [[segment, ...], ...]}
 
 LEDGER_REQUIRED = ("schemaVersion", "runtimeVersion", "units", "themes", "completedMigrations")
 LEDGER_OPTIONAL = ("targets", "themeTarget", "seededUnits", "legacySeeded", "createdParents")
@@ -863,7 +817,6 @@ def validate_ledger(data: Any) -> dict[str, Any]:
                 "ledger.createdParents: invalid target key",
             )
             _require(isinstance(prefixes, list), f"{where} must be an array")
-            # Setting-object paths inside the target document, not file paths.
             unique = {_segments(prefix, where, 1) for prefix in prefixes}
             _require(len(unique) == len(prefixes), f"{where}: duplicate parent path")
     return data

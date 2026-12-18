@@ -33,8 +33,6 @@ t3_bump = _load_module()
 
 API = "https://api.github.com"
 
-# Real pingdotgg/t3code v0.1.16 digests, and their SRI forms as computed
-# independently by `nix hash convert --hash-algo sha256 --to sri <hex>`.
 REAL_V0116 = {
     "darwin-arm64": (
         "a9cb55a39c98e7d135e966edccc222a08c7ddba23c950e6730a3e045efd714b1",
@@ -94,7 +92,6 @@ def make_release(
     version = tag[1:] if tag.startswith("v") else tag
     downloads: dict[str, bytes] = {}
     assets: list[dict[str, Any]] = [
-        # Unrelated assets that must be ignored.
         {"name": "SHA256SUMS", "state": "uploaded", "browser_download_url": download_url(repo, tag, "SHA256SUMS"), "digest": "sha256:" + "0" * 64},
         {"name": f"t3-{version}-win32-x64.zip", "state": "uploaded", "browser_download_url": download_url(repo, tag, "w.zip"), "digest": "sha256:" + "1" * 64},
         {"name": f"T3-Code-{version}-arm64.dmg", "state": "uploaded", "browser_download_url": download_url(repo, tag, "d.dmg"), "digest": "sha256:" + "2" * 64},

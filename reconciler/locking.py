@@ -50,7 +50,6 @@ class ProfileLock:
             if not stat.S_ISREG(st.st_mode):
                 raise PathSafetyError(f"{self.lock_name}: expected a regular file")
             if st.st_nlink != 1:
-                # fchmod on a hard link would change another file's permissions.
                 raise PathSafetyError(f"{self.lock_name}: unexpected hard link")
             os.fchmod(fd, 0o600)
             self._acquire(fd)
@@ -135,8 +134,6 @@ class ServerOwnerDbGuard:
                     raise
                 conn.close()
                 conn = self._connect(path, "ro")
-                # A shared read lock detects an active exclusive writer and, in
-                # rollback-journal mode, keeps T3 from committing until release.
                 self._retry(conn, "BEGIN", deadline)
                 self._retry(conn, "SELECT name FROM sqlite_schema LIMIT 1", deadline)
             self._verify(path, identity)
@@ -164,8 +161,6 @@ class ServerOwnerDbGuard:
         try:
             st = os.fstat(fd)
         finally:
-            # Close before SQLite opens the file: closing any descriptor of a
-            # file drops every POSIX fcntl lock this process holds on it.
             os.close(fd)
         if not stat.S_ISREG(st.st_mode):
             raise PathSafetyError("server database: expected a regular file")

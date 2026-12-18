@@ -99,7 +99,6 @@ def fields(value, where, required, optional=()):
 
 
 def canonical(value):
-    # JSON comparison, not Python equality (True and 1 are distinct).
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
@@ -152,7 +151,6 @@ def run_t3(binary, *args, policy=None):
             "NO_COLOR": "1",
             "PATH": "/usr/bin:/bin",
         }
-        # policy check echoes values even on success. Never inherit its stdout.
         return subprocess.run(
             [binary, *args],
             check=False,
@@ -715,7 +713,6 @@ def validate_operations(operations, targets):
         if op["strategy"] == "leaves":
             owned.extend((path, op) for path, _ in leaves(op["path"], op["value"]))
 
-    # Process shorter paths first so each possible owner is already indexed.
     owners = {}
     for path, op in sorted(owned, key=lambda pair: len(pair[0])):
         for length in range(len(path) + 1):
@@ -1078,7 +1075,6 @@ def policy_groups(operations):
     if whole_providers is not None:
         groups.append(PolicyGroup(["providerInstances"], providers, [whole_providers]))
     if preference_entries:
-        # T3 locks the nullable record as a whole, so check the assembled entries.
         groups.append(
             PolicyGroup(
                 ["providerModelPreferences"],
@@ -1099,8 +1095,6 @@ def policy_groups(operations):
 
 
 def policy_document(groups, companion):
-    # If one literal key has dots, its siblings must share the same enclosing
-    # value in the bulk document. T3 cannot lock a parent and a child together.
     folded = {
         g.path[0] for g in groups if any("." in segment for segment in g.path[1:])
     }
@@ -1176,8 +1170,6 @@ def matches_default(defaults, path, value, composite):
         return entry["hasDefault"] and canonical(entry["value"]) == canonical(value)
     if not composite or not isinstance(value, dict):
         return False
-    # Do not infer a sparse form from only the children with known defaults.
-    # A missing override or ambiguous parent/child pair invalidates the whole.
     prefix = key + "."
     children = {}
     for name, entry in defaults.items():
