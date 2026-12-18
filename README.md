@@ -1,8 +1,20 @@
-# iced-t3
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png">
+    <img alt="iced-t3" src="assets/logo-light.png" width="200">
+  </picture>
+</p>
 
-[![CI](https://github.com/grisetio/iced-t3/actions/workflows/ci.yml/badge.svg)](https://github.com/grisetio/iced-t3/actions/workflows/ci.yml)
+<h1 align="center">iced-t3</h1>
 
-Put [T3 Code](https://t3.codes) on ice with Nix.
+<p align="center">
+  Put <a href="https://t3.codes">T3 Code</a> on ice with Nix.
+</p>
+
+<p align="center">
+  <a href="https://github.com/grisetio/iced-t3/actions/workflows/ci.yml"><img src="https://github.com/grisetio/iced-t3/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
 
 `iced-t3` is a declarative Nix adapter for T3 Code across Home Manager, NixOS, and nix-darwin. It requires zero patches to T3 Code. At build time, it validates every declared setting against the pinned `t3` binary. At runtime, it reconciles profile files on disk without overwriting user tweaks or breaking model selections.
 
