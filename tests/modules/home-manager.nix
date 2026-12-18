@@ -1,8 +1,3 @@
-# Home Manager module tests.
-#
-# `checks` are evaluated purely in Nix. Configurations for other platforms
-# (x86_64-linux systemd, aarch64-darwin launchd) are only inspected, never
-# built. `plan` holds native store paths that check.py validates live.
 {
   self,
   pkgs,
@@ -18,13 +13,10 @@ let
   enabled = modules: h.mkHome pkgs ([ { programs.t3.enable = true; } ] ++ modules);
   t3With = settings: enabled [ { programs.t3 = settings; } ];
 
-  # -- 1. Minimal configuration ---------------------------------------------
-
   minimal = h.mkHome pkgs [
     {
       programs.t3 = {
         enable = true;
-        # Explicit: a policy-only configuration must not need a reconciler.
         reconcilerPackage = null;
         settings.default.automaticGitFetchInterval = 30000;
         settings.enforce.branchNamePrefix = "t3";
@@ -35,8 +27,6 @@ let
 
   disabled = h.mkHome pkgs [ { programs.t3.enable = false; } ];
   disabledT3 = disabled.programs.t3;
-
-  # -- 2. Full configuration -------------------------------------------------
 
   nordFrost = ./fixtures/nord-frost.json;
   auroraTheme = {
@@ -61,7 +51,6 @@ let
       t3 = {
         instanceId = "claudeAgent";
         model = "claude-opus-4-6";
-        # Declared out of order: t3Options must come out sorted by id.
         options = {
           thinking = true;
           effort = "high";
@@ -230,7 +219,6 @@ let
           tailscaleServe = true;
           tailscaleServePort = 8443;
           environment.T3_LOG_LEVEL = "info";
-          # launchd cannot read environment files.
           environmentFile = lib.mkIf (!isDarwin) "/run/secrets/t3.env";
         };
       };
@@ -263,7 +251,6 @@ let
 
   setAt = cfg: (h.findOp cfg.programs.t3.rawManifest [ "defaultThemeSetAt" ]).value;
 
-  # Structural checks on a full configuration evaluated for any platform.
   fullChecks =
     label: cfg:
     let
@@ -670,8 +657,6 @@ let
         != fullNative.programs.t3.rawManifest.themes.nord-frost.contentHash;
   };
 
-  # -- 3. Per-instance model preferences ------------------------------------
-
   preferences = t3With {
     providerModelPreferencesMode = "seedOnce";
     providers = {
@@ -724,8 +709,6 @@ let
       ]).source == ''programs.t3.providers."my.codex".{hiddenModels,modelOrder}'';
   };
 
-  # -- 4. Fork feature guards ------------------------------------------------
-
   sensitive = t3With {
     providers.claudeWork = {
       driver = "claudeAgent";
@@ -768,8 +751,6 @@ let
       == "programs.t3.settings.default.environmentTags";
   };
 
-  # -- 5. Invalid settings, secrets and assertions ---------------------------
-
   deadKey = t3With { settings.enforce.codexAccountUsageEnabled = true; };
   badDriver = t3With {
     providers.bad = {
@@ -789,8 +770,6 @@ let
       };
     }).programs.t3.policyFile;
 
-  # Each rejected value is paired with a control that differs only in the
-  # secret, so a failure cannot come from an unrelated evaluation error.
   secretCases = {
     "mcp Authorization header" = {
       rejected = rawOf {
@@ -1006,9 +985,11 @@ let
             providers.codex.driver = "codex";
             providers.claudeAgent.driver = "claudeAgent";
             inherit models;
-            roles.default.selection = lib.mkDefault [ "opus" ];
-            roles.fallback.selection = lib.mkDefault "astra";
-            roles.textGeneration.selection = lib.mkIf true [ "astra" ];
+            roles = {
+              default.selection = lib.mkDefault [ "opus" ];
+              fallback.selection = lib.mkDefault "astra";
+              textGeneration.selection = lib.mkIf true [ "astra" ];
+            };
           };
         }
       ];
@@ -1036,15 +1017,11 @@ let
         && !(themeAttrsOverride.programs.t3.themes.aurora.settings ? mode);
     };
 
-  # -- 3. iced-t3 command ----------------------------------------------------
-
   cliSettings = {
     settings.default.automaticGitFetchInterval = 30000;
     settings.enforce.branchNamePrefix = "t3";
   };
-  # The default reconcilerPackage: the flake's own t3-reconcile.
   cliReal = t3With cliSettings;
-  # Records its arguments and exits with a caller-chosen status.
   recordingReconciler = pkgs.writeShellScriptBin "t3-reconcile" ''
     printf '%s\0' "$@" > "$ICED_T3_TEST_RECORD"
     exit "''${ICED_T3_TEST_EXIT:-0}"

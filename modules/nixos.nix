@@ -27,7 +27,7 @@ let
       config.home-manager.users.${user}.programs.t3 or null
     else
       null;
-  policy = cfg.policy;
+  inherit (cfg) policy;
   policyFile =
     if !policy.enable then
       null
@@ -48,7 +48,6 @@ let
 
   hm = homeT3 cfg.fromHomeManagerUser;
   hmSpec = if hm.enable or false then hm.serverSpec or null else null;
-  # Inherit the profile's launch settings, not the user's storage paths or identity.
   inheritedOptions = [
     "runtimePackage"
     "reconcilerPackage"
@@ -68,7 +67,6 @@ let
       lib.assertMsg (!(cfg.extraServiceConfig ? Environment || cfg.extraServiceConfig ? EnvironmentFile))
         "services.t3: use environment or environmentFile instead of extraServiceConfig for environment variables.";
 
-  # systemd splits unquoted assignments on whitespace and expands % specifiers.
   systemdAssignment =
     name: value:
     let
@@ -79,7 +77,6 @@ let
     else
       builtins.toJSON (lib.replaceString "%" "%%" entry);
 
-  # tmpfiles.d(5) uses C-style double quotes and expands % specifiers.
   tmpfilesPath =
     dir:
     let
@@ -87,7 +84,6 @@ let
     in
     if builtins.match "[[:alnum:]_./-]+" dir != null then dir else "\"${escaped}\"";
 
-  # Quoting alone does not disable systemd's specifier or variable expansion.
   systemdArgument = lib.replaceStrings [ "%" "$" "\\" "\n" "\r" ] [ "%%" "$$" "\\\\" "\\n" "\\r" ];
 
   reconcileExecArgs = [
@@ -126,8 +122,6 @@ let
     mkOption { inherit type default description; };
 in
 {
-  # Forward each input with its original priority. A read-only output must
-  # have just one definition, so mirror it instead of forwarding definitions.
   imports = map (
     name: lib.mkAliasOptionModule [ "programs" "t3" "policy" name ] [ "services" "t3" "policy" name ]
   ) (lib.remove "policyFile" (builtins.attrNames policyOptions));

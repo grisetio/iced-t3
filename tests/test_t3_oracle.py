@@ -334,7 +334,6 @@ class FakeOracleTests(OracleCLI):
         self.info.write_text(json.dumps(info))
         self.rejected(manifest(), "settingCount", args=args)
 
-        # S7: stale introspection cache version rejected against selected binary
         stale = json.loads(self.info.read_text())
         stale["settingCount"] -= 1
         stale["runtimeVersion"] = "0.0.1"
@@ -342,7 +341,6 @@ class FakeOracleTests(OracleCLI):
         self.rejected(manifest(), "0.0.1", "0.1.16", args=args)
 
     def test_atomic_composite_sparse_persisted_forms_and_retired_roots(self):
-        # S4: atomic composite setting includes T3's sparse form while keeping ModelSelection atomic
         atomic_storage = op(
             "storageCleanup",
             {"worktreeOnMerge": False, "logsAfterDays": 14},
@@ -369,7 +367,6 @@ class FakeOracleTests(OracleCLI):
             result["operations"][1]["expectedPersistedForms"],
             [non_default_model],
         )
-        # S5: retired root absent from introspection rejected even when policy check exits 0
         self.rejected(
             manifest(op("linkedEnvironmentsEnabled", True, source="nix.retired")),
             "linkedEnvironmentsEnabled",
@@ -470,7 +467,6 @@ class FakeOracleTests(OracleCLI):
         )
         result = self.compiled(data)
         self.assertEqual(result["operations"][3]["value"]["driver"], "claudeAgent")
-        # S3: missing explicit driver on built-in provider name must fail closed
         self.rejected(
             manifest(op(["providerInstances", "codex", "config", "binaryPath"], "codex")),
             "driver",
@@ -684,7 +680,6 @@ class FakeOracleTests(OracleCLI):
                 driver_op = op(["providerInstances", "codex", "driver"], "codex")
                 self.rejected(manifest(record), "config." + key, record["source"])
                 self.rejected(manifest(driver_op, leaf), "config." + key, leaf["source"])
-        # S10 + S13: invalid IPv6 URL, bad port, empty host, and URL userinfo rejected
         for bad_url in (
             "https://",
             "http://[::1",
@@ -776,8 +771,6 @@ class FakeOracleTests(OracleCLI):
             provider = op(["providerInstances", "codex"], disabled, strategy="leaves")
             for candidate in (selection, external):
                 self.rejected(manifest(candidate, provider), "disabled", "codex")
-        # S6: driver disabled by default (cursor) requires explicit enabled=true;
-        # acpRegistry is enabled by default; legacy grok is always disabled even with enabled=true.
         cursor_sel = op("defaultModelSelection", {"instanceId": "cursor", "model": "grok-1"})
         cursor_implicit = op(["providerInstances", "cursor"], {"driver": "cursor"}, strategy="recordEntry")
         self.rejected(manifest(cursor_sel, cursor_implicit), "disabled", "cursor")
@@ -1303,7 +1296,6 @@ class LiveOracleTests(OracleCLI):
         )
         self.assertNotIn("storageCleanup", error)
         self.assertNotIn("file://", error)
-        # S5 live: retired key that t3 policy check silently ignores is still rejected
         self.rejected(
             manifest(op("linkedEnvironmentsEnabled", True, source="nix.linked")),
             "linkedEnvironmentsEnabled",

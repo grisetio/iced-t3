@@ -67,7 +67,6 @@ STANDARD_TARGETS = {
     KEYBINDINGS: ("keybindings.json", "json-array"),
 }
 NIX_SECTION = {SERVER: "settings", DESKTOP: "desktopSettings", CLIENT: "clientSettings"}
-# T3 settings keyed by user-chosen entry IDs; each entry is frozen whole.
 RECORD_ROOTS = frozenset(
     {
         "providerInstances",
@@ -84,13 +83,12 @@ DIVERGED = "diverged"
 MANAGED = "managed"
 STATUSES = (UNMANAGED, DIVERGED, MANAGED)
 
-# Unit kinds.
-VALUE = "value"  # one JSON value replacing whatever is at the path
-LEAF = "leaf"  # one leaf inside an existing `leaves` declaration
-MEMBERS = "members"  # array members of an existing `setMembers` declaration
-RULES = "rules"  # keybinding rules
-REMOVED = "removed"  # a declared value the user deleted; nothing to emit
-REMOVED_MEMBERS = "removedMembers"  # declared members or rules the user deleted
+VALUE = "value"
+LEAF = "leaf"
+MEMBERS = "members"
+RULES = "rules"
+REMOVED = "removed"
+REMOVED_MEMBERS = "removedMembers"
 
 
 @dataclass
@@ -143,9 +141,6 @@ class FreezeResult:
         return [unit for unit in self.units if unit.status == status]
 
 
-# -- Defaults -------------------------------------------------------------------
-
-
 class Defaults:
     """Built-in server defaults keyed by dotted T3 setting name."""
 
@@ -158,8 +153,6 @@ class Defaults:
 
     @staticmethod
     def name(path: tuple[str, ...]) -> str | None:
-        # A segment with a dot (an entry ID such as "github.com") has no
-        # unambiguous dotted setting name.
         return None if any("." in part for part in path) else ".".join(path)
 
     def has_children(self, path: tuple[str, ...]) -> bool:
@@ -199,9 +192,6 @@ class Defaults:
     def is_default(self, path: tuple[str, ...], value: Any) -> bool:
         found, default = self.lookup(path)
         return found and json_equal(value, default)
-
-
-# -- Helpers ----------------------------------------------------------------------
 
 
 def _get(root: Any, path: tuple[str, ...]) -> Any:
@@ -250,9 +240,6 @@ class _TargetOps:
                     self.children.setdefault(item[:depth], set()).add(item[depth])
 
 
-# -- Object targets -----------------------------------------------------------------
-
-
 class _ObjectFreezer:
     def __init__(
         self,
@@ -277,7 +264,6 @@ class _ObjectFreezer:
         self.dropped = set(dropped)
         self.dropped_ancestors = {path[:depth] for path in dropped for depth in range(len(path))}
 
-    # Dropped-location bookkeeping.
     def _dropped(self, path: tuple[str, ...]) -> bool:
         return any(path[:depth] in self.dropped for depth in range(1, len(path) + 1))
 
@@ -314,7 +300,7 @@ class _ObjectFreezer:
     def _natural_units(self, path: tuple[str, ...], value: Any):
         """Split unmanaged territory at T3's own boundaries."""
         if path[-1].endswith("ModelSelection"):
-            yield path, value  # always atomic
+            yield path, value
             return
         if len(path) == 1 and path[0] in self.record_roots and isinstance(value, dict) and value:
             for key in sorted(value):
@@ -344,7 +330,6 @@ class _ObjectFreezer:
         if self._dropped(path) or self.defaults.is_default(path, value):
             return
         if not _valid_path(path):
-            # No declaration can name a blank segment.
             self.scrubber.count("unsupported-path")
             return
         self._add(Unit(self.target, path, UNMANAGED, kind, value, op=op, group=group))
@@ -362,8 +347,6 @@ class _ObjectFreezer:
         if action == PRESERVED_USER_EDIT:
             value, unit_kind = live, kind
             if live is ABSENT:
-                # A sparse-save reset: T3 dropped the key, so the live state is
-                # the built-in default (when the runtime has one).
                 found, default = self.defaults.lookup(path)
                 value, unit_kind = (default, kind) if found else (None, REMOVED)
             self._add(Unit(self.target, path, DIVERGED, unit_kind, value, op, group))
@@ -392,9 +375,9 @@ class _ObjectFreezer:
         for leaf_path, value in flat:
             leaf = tuple(leaf_path)
             if any(_is_prefix(d, leaf) for d in declared):
-                continue  # the declared leaf, or below one, is reported above
+                continue
             if value == {} and any(_is_prefix(leaf, d) for d in declared):
-                continue  # an empty parent of a declared leaf carries nothing
+                continue
             self._unmanaged(leaf, value, kind=LEAF, group=path, op=op)
 
     def _members(self, op: dict, path: tuple[str, ...], live: Any) -> None:
@@ -416,9 +399,6 @@ class _ObjectFreezer:
             missing = len(declared - seen)
             if missing:
                 self._add(Unit(self.target, path, DIVERGED, REMOVED_MEMBERS, missing, op, path))
-
-
-# -- Keybindings ------------------------------------------------------------------
 
 
 def _rule_identity(rule: Any) -> Any:
@@ -456,8 +436,6 @@ def _freeze_keybindings(
             continue
         seen.add(identity)
         (managed if identity in declared else unmanaged).append(rule)
-    # Unmanaged identities are disjoint from declared ones, so this is the size
-    # of the merged rule set after the frozen rules join the declaration.
     if len(unmanaged) + len(declared) > MAX_KEYBINDINGS or len(seen) > MAX_KEYBINDINGS:
         raise CliError(
             f"keybindings: frozen and declared rules would exceed the {MAX_KEYBINDINGS}-rule limit"
@@ -472,9 +450,6 @@ def _freeze_keybindings(
         missing = sum(1 for rule in op["value"] if _rule_identity(rule) not in seen)
         if missing:
             result.units.append(Unit(KEYBINDINGS, (), DIVERGED, REMOVED_MEMBERS, missing, op))
-
-
-# -- Entry point ----------------------------------------------------------------------
 
 
 def _target_spec(manifest: dict | None, target: str) -> tuple[str, str]:
@@ -555,7 +530,6 @@ def freeze(
         if fd is not None:
             os.close(fd)
 
-    # Defense in depth, and drop units that enforce would turn destructive.
     kept = []
     for unit in result.units:
         if unit.kind in (REMOVED, REMOVED_MEMBERS):
@@ -566,8 +540,6 @@ def freeze(
             continue
         effective_mode = unit.op["mode"] if unit.kind == LEAF and unit.op is not None else mode
         if unit.scrubbed and effective_mode == "enforce" and unit.kind in (VALUE, LEAF):
-            # Enforce replaces the whole value and would delete the live
-            # secrets that scrubbing withheld from this output.
             scrubber.count(INCOMPLETE)
             continue
         kept.append(unit)
@@ -651,8 +623,6 @@ def _verified(scrubber: Scrubber, unit: Unit) -> bool:
         )
     return scrubber.verify(unit.target, unit.path, unit.value)
 
-
-# -- Rendering ------------------------------------------------------------------------
 
 STATUS_TITLES = {
     UNMANAGED: "Unmanaged: present in T3 but not declared in Nix",
@@ -818,8 +788,6 @@ def render_nix(result: FreezeResult) -> str:
                 path = ("programs", "t3", NIX_SECTION[unit.target], mode, ".".join(unit.path))
                 lines.append(Assignment(path, unit.value, comments))
             else:
-                # Dotted segments (entry IDs such as "github.com") cannot
-                # round-trip through a dotted settings key.
                 extra_ops.add([*ops_title, *comments], [_extra_operation(unit, mode)])
                 ops_title = []
         if lines:

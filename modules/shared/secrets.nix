@@ -1,8 +1,3 @@
-# Evaluation-time secret guards for the Nix modules.
-#
-# Every check here runs before `builtins.toJSON`, `pkgs.writeText`, or a
-# service definition can copy a value into the Nix store. Error messages name
-# the location and key only; they never include the rejected value.
 { lib, oracleLib }:
 let
   inherit (builtins)
@@ -31,12 +26,8 @@ let
     && isString v.reference
     && v.reference != "";
 
-  # Values that carry no secret: unset, empty, or a reference T3 resolves at
-  # runtime from its secret store.
   isEmptyOrRef = v: v == null || v == "" || v == [ ] || v == { } || isSecretProviderRef v;
 
-  # Environment variable names that are known not to hold secrets even though
-  # they end in a secret-looking suffix.
   nonSecretEnvNames = [
     "T3_CLAUDE_LATCH_CAP"
     "LATCH_AGENT_SOCKET"
@@ -55,7 +46,6 @@ let
     "OPENAI_API_KEY"
     "ANTHROPIC_API_KEY"
   ];
-  # A bare `TOKEN` or `API_KEY` also matches (the prefix is optional).
   secretEnvPattern = "(.*_)?(API_KEY|APIKEY|SECRET|SECRET_KEY|PASSWORD|PASSWD|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|BEARER_TOKEN|TOKEN)";
 
   isSecretEnvName =
@@ -67,7 +57,6 @@ let
     && !(builtins.any (p: match p upper != null) nonSecretEnvPatterns)
     && (builtins.elem upper secretEnvNames || match secretEnvPattern upper != null);
 
-  # Header names that carry credentials (compared trimmed and lowercased).
   secretHeaderNames = [
     "authorization"
     "proxy-authorization"
@@ -79,8 +68,6 @@ let
   ];
   isSecretHeaderName = name: builtins.elem (lib.toLower (lib.trim name)) secretHeaderNames;
 
-  # `scheme://user:password@` for any scheme, or any userinfo on http(s),
-  # anywhere in the string (oracle rejects http(s) userinfo too).
   hasUrlCredentials =
     v:
     isString v
@@ -115,7 +102,6 @@ let
   assertSafeEnvironmentFile =
     where: pathOrNull:
     let
-      # systemd accepts a leading "-" to mark the file optional.
       stripped = if isString pathOrNull then lib.removePrefix "-" pathOrNull else "";
     in
     if pathOrNull == null then
@@ -133,8 +119,6 @@ let
     else
       true;
 
-  # A single environment or header entry: list element `{ name; value; ... }`
-  # or an attrset entry `name = value`.
   checkEntry =
     kind: where: name: value:
     let
@@ -148,7 +132,6 @@ let
     else
       true;
 
-  # Classify the container holding env/header entries by its logical path.
   containerKind =
     segs:
     let
@@ -167,14 +150,11 @@ let
     else
       null;
 
-  # Walk every node, so the check covers whole records, partial operations
-  # (for example `mcpServers.gh.transport.env`), and single entries alike.
   walk =
     segs: value:
     let
       path = lib.concatStringsSep "." segs;
       n = length segs;
-      # `segs` ends at an entry inside a container: `[..., "env", "<k>"]`.
       entryKind = if n >= 1 then containerKind (lib.sublist 0 (n - 1) segs) else null;
       urlCredsOk =
         if isString value && hasUrlCredentials value then
@@ -220,8 +200,6 @@ let
     && all checkOperation (manifest.operations or [ ])
     && all checkMigration (manifest.migrations or [ ]);
 
-  # Policy settings are keyed by dotted T3 setting names. Each entry is
-  # `{ locked; value; }` or a raw value.
   assertNoPolicySecrets =
     where: settingsAttrs:
     let
@@ -237,8 +215,6 @@ let
         value = unwrap settingsAttrs.${key};
       }) (attrNames settingsAttrs);
     in
-    # Failures name the logical setting path (the dotted policy key plus the
-    # nested location), never the value.
     assertNoManifestExtraSecrets { inherit operations; };
 in
 {

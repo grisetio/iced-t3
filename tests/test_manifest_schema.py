@@ -469,7 +469,6 @@ class TestGoldenRawExamples(unittest.TestCase):
     def test_minimal_raw_example_validates_as_raw_only(self) -> None:
         doc = json.loads(MINIMAL_RAW_PATH.read_text(encoding="utf-8"))
         self.assertEqual(self.validator.validate(doc, self.raw_schema), [])
-        # Must fail top-level compiled manifest validation (missing runtimeVersion/defaults/etc.)
         self.assertNotEqual(self.validator.validate(doc, self.schema), [])
 
         op_paths = [op["path"] for op in doc["operations"]]
@@ -481,13 +480,11 @@ class TestGoldenRawExamples(unittest.TestCase):
         self.assertEqual(self.validator.validate(doc, self.raw_schema), [])
         self.assertNotEqual(self.validator.validate(doc, self.schema), [])
 
-        # All five standard targets
         self.assertEqual(
             set(doc["targets"].keys()),
             {"serverSettings", "desktopSettings", "clientSettings", "keybindings", "themes"},
         )
 
-        # All modes, strategies, and retire variants exercised
         modes = {op["mode"] for op in doc["operations"]}
         strategies = {op["strategy"] for op in doc["operations"]}
         retires = {op["retire"] for op in doc["operations"]}
@@ -501,11 +498,9 @@ class TestGoldenRawExamples(unittest.TestCase):
             {"none", "removeKey", "removeEntryIfOwned", "removeOwnedMembers"},
         )
 
-        # Unique operation IDs
         op_ids = [op["id"] for op in doc["operations"]]
         self.assertEqual(len(op_ids), len(set(op_ids)))
 
-        # Specific golden scenarios present
         paths = [op["path"] for op in doc["operations"]]
         self.assertIn(["sourceControlHosts", "github.com"], paths)
         self.assertIn(["providerModelPreferences"], paths)
@@ -612,29 +607,24 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
         self.assert_invalid(doc, msg="bad target format accepted")
 
     def test_compiled_expected_persisted_forms_and_leaf_units(self) -> None:
-        # Missing expectedPersistedForms
         doc = _make_compiled_manifest()
         del doc["operations"][0]["expectedPersistedForms"]
         self.assert_invalid(doc)
 
-        # Empty expectedPersistedForms
         doc = _make_compiled_manifest()
         doc["operations"][0]["expectedPersistedForms"] = []
         self.assert_invalid(doc)
 
-        # Compiled leaves missing leafUnits
         doc = _make_compiled_manifest()
         del doc["operations"][1]["leafUnits"]
         self.assert_invalid(doc)
 
-        # Compiled non-leaves carrying leafUnits
         doc = _make_compiled_manifest()
         doc["operations"][0]["leafUnits"] = [
             {"path": ["automaticGitFetchInterval"], "value": 30000, "expectedPersistedForms": [30000]}
         ]
         self.assert_invalid(doc)
 
-        # Raw non-leaves carrying leafUnits also rejected
         raw = json.loads(MINIMAL_RAW_PATH.read_text(encoding="utf-8"))
         raw["operations"][0]["leafUnits"] = [
             {"path": ["automaticGitFetchInterval"], "value": 30000, "expectedPersistedForms": [30000]}
@@ -642,17 +632,14 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
         self.assert_invalid(raw, raw=True)
 
     def test_operation_modes_strategies_paths_and_retire_rules(self) -> None:
-        # Dotted string path instead of segment array
         doc = _make_compiled_manifest()
         doc["operations"][0]["path"] = "storageCleanup.logsAfterDays"
         self.assert_invalid(doc)
 
-        # Empty segment inside path
         doc = _make_compiled_manifest()
         doc["operations"][0]["path"] = ["storageCleanup", ""]
         self.assert_invalid(doc)
 
-        # Invalid mode / strategy / retire
         for field, bad_val in (
             ("mode", "overwrite"),
             ("strategy", "merge"),
@@ -662,7 +649,6 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
             doc["operations"][0][field] = bad_val
             self.assert_invalid(doc, msg=f"invalid {field}={bad_val!r} accepted")
 
-        # seedOnce must use retire: "none"
         for bad_retire in ("removeKey", "removeEntryIfOwned", "removeOwnedMembers"):
             doc = _make_compiled_manifest()
             doc["operations"][0]["mode"] = "seedOnce"
@@ -674,13 +660,11 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
         doc["operations"][0]["retire"] = "none"
         self.assert_valid(doc)
 
-        # atomic cannot use removeEntryIfOwned or removeOwnedMembers
         for bad_retire in ("removeEntryIfOwned", "removeOwnedMembers"):
             doc = _make_compiled_manifest()
             doc["operations"][0]["retire"] = bad_retire
             self.assert_invalid(doc)
 
-        # leaves requires non-empty object value and path.length >= 1
         doc = _make_compiled_manifest()
         doc["operations"][1]["value"] = {}
         self.assert_invalid(doc, msg="empty leaves object accepted")
@@ -693,7 +677,6 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
         doc["operations"][1]["path"] = []
         self.assert_invalid(doc, msg="leaves with empty path accepted")
 
-        # recordEntry requires path.length >= 2 and object value
         raw = json.loads(FULL_RAW_PATH.read_text(encoding="utf-8"))
         rec_op = next(op for op in raw["operations"] if op["strategy"] == "recordEntry")
         bad_raw = copy.deepcopy(raw)
@@ -706,7 +689,6 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
         bad_op["value"] = "not-an-object"
         self.assert_invalid(bad_raw, raw=True, msg="recordEntry with non-object value accepted")
 
-        # setMembers requires array value with unique items
         set_op = next(op for op in raw["operations"] if op["strategy"] == "setMembers")
         bad_raw = copy.deepcopy(raw)
         bad_op = next(op for op in bad_raw["operations"] if op["id"] == set_op["id"])
@@ -718,7 +700,6 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
         bad_op["value"] = {"not": "array"}
         self.assert_invalid(bad_raw, raw=True, msg="setMembers with object accepted")
 
-        # keybindingRules requires path == [], <= 256 valid rules, unique, allowed retire
         doc = _make_compiled_manifest()
         kb_op = doc["operations"][2]
         kb_op["path"] = ["bindings"]
@@ -745,22 +726,18 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
     def test_absent_sentinel_rejected_in_values(self) -> None:
         sentinel = {"__iced_t3_absent__": True}
 
-        # Direct operation value
         doc = _make_compiled_manifest()
         doc["operations"][0]["value"] = sentinel
         self.assert_invalid(doc, msg="sentinel accepted directly in operation value")
 
-        # Nested inside object value
         doc = _make_compiled_manifest()
         doc["operations"][1]["value"]["logsAfterDays"] = sentinel
         self.assert_invalid(doc, msg="sentinel accepted nested in object value")
 
-        # Nested inside array value
         doc = _make_compiled_manifest()
         doc["operations"][0]["value"] = [1, sentinel]
         self.assert_invalid(doc, msg="sentinel accepted inside array value")
 
-        # Inside leafUnit value
         doc = _make_compiled_manifest()
         doc["operations"][1]["leafUnits"][0]["value"] = sentinel
         self.assert_invalid(doc, msg="sentinel accepted inside leafUnit value")
@@ -776,7 +753,6 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
             }
             self.assert_invalid(doc, msg=f"bad theme ID {bad_id!r} accepted")
 
-        # Every single one of the 14 reserved T3 built-in theme IDs must be rejected
         for reserved_id in sorted(RESERVED_THEME_IDS):
             doc = _make_compiled_manifest()
             doc["themes"] = {
@@ -787,7 +763,6 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
             }
             self.assert_invalid(doc, msg=f"reserved theme ID {reserved_id!r} accepted")
 
-        # > 32 custom themes rejected
         doc = _make_compiled_manifest()
         doc["themes"] = {
             f"custom-{i}": {
@@ -798,7 +773,6 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
         }
         self.assert_invalid(doc, msg="> 32 themes accepted")
 
-        # Bad sourcePath and bad contentHash
         for bad_source in ("relative/theme.json", "/", ""):
             doc = _make_compiled_manifest()
             doc["themes"]["nord-frost"]["sourcePath"] = bad_source
@@ -809,61 +783,50 @@ class TestCompiledAndNegativeCases(unittest.TestCase):
             doc["themes"]["nord-frost"]["contentHash"] = bad_hash
             self.assert_invalid(doc, msg=f"bad theme contentHash {bad_hash!r} accepted")
 
-        # seedOnce theme with retire: removeFile rejected
         doc = _make_compiled_manifest()
         doc["themes"]["nord-frost"]["mode"] = "seedOnce"
         doc["themes"]["nord-frost"]["retire"] = "removeFile"
         self.assert_invalid(doc, msg="seedOnce theme with retire=removeFile accepted")
 
     def test_migration_validation(self) -> None:
-        # Bad version values
         for bad_ver in (0, -1, True, "1"):
             doc = _make_compiled_manifest()
             doc["migrations"][0]["version"] = bad_ver
             self.assert_invalid(doc, msg=f"bad migration version {bad_ver!r} accepted")
 
-        # Unknown kind
         doc = _make_compiled_manifest()
         doc["migrations"][0]["kind"] = "rewriteEverything"
         self.assert_invalid(doc)
 
-        # Traversal in importLegacySeedLedger.params.legacyRelativePath
         doc = _make_compiled_manifest()
         doc["migrations"][0]["params"]["legacyRelativePath"] = "../escape.json"
         self.assert_invalid(doc)
 
-        # Extra param on importLegacySeedLedger
         doc = _make_compiled_manifest()
         doc["migrations"][0]["params"]["extra"] = 1
         self.assert_invalid(doc)
 
-        # removeKey empty path
         doc = _make_compiled_manifest()
         doc["migrations"][1]["params"]["path"] = []
         self.assert_invalid(doc)
 
-        # removeRecordEntry path < 2 segments
         doc = _make_compiled_manifest()
         doc["migrations"][2]["params"]["path"] = ["mcpServers"]
         self.assert_invalid(doc)
 
-        # Cross-kind params mismatch
         doc = _make_compiled_manifest()
         doc["migrations"][1]["params"] = {"legacyRelativePath": ".legacy.json"}
         self.assert_invalid(doc)
 
     def test_defaults_validation(self) -> None:
-        # hasDefault: true without value
         doc = _make_compiled_manifest()
         doc["defaults"]["foo"] = {"hasDefault": True}
         self.assert_invalid(doc)
 
-        # hasDefault: false with value
         doc = _make_compiled_manifest()
         doc["defaults"]["foo"] = {"hasDefault": False, "value": 123}
         self.assert_invalid(doc)
 
-        # Empty setting path key
         doc = _make_compiled_manifest()
         doc["defaults"][""] = {"hasDefault": False}
         self.assert_invalid(doc)

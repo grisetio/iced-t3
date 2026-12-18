@@ -1,9 +1,3 @@
-# checks.<system>.module-tests: Home Manager, NixOS and nix-darwin module
-# tests.
-#
-# Evaluation checks run in Nix, including Linux and macOS configurations
-# evaluated from any host. Everything check.py touches is built with the
-# host's own pkgs and runtime, so no remote builder is needed.
 {
   self,
   pkgs,
@@ -74,7 +68,6 @@ let
 in
 pkgs.runCommand "iced-t3-module-tests"
   {
-    # shasum for the nix-darwin activation script.
     nativeBuildInputs = [
       pkgs.python3
       pkgs.perl

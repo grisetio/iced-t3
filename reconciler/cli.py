@@ -31,7 +31,6 @@ from .reconcile import (
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
-        # argparse's default diagnostic includes unrecognized arguments verbatim.
         raise UsageError(f"invalid arguments; see {self.prog} --help")
 
 
@@ -115,7 +114,6 @@ def _dispatch(argv: list[str]) -> int:
             if args.verbose:
                 _report(result, verbose=True, stream=sys.stderr)
                 sys.stderr.flush()
-            # Both guards and all profile descriptors have already been released.
             os.execvp(child[0], child)
         else:
             _report(result, verbose=args.verbose, stream=sys.stdout)
@@ -126,8 +124,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _dispatch(sys.argv[1:] if argv is None else argv)
     except ReconcileError as exc:
-        # Invalid documents may contain arbitrary keys, including in validator
-        # diagnostics. Do not expose them or raw OS exceptions to logs.
         if isinstance(exc, ValidationError):
             message = "invalid manifest, ledger, or profile data"
         elif isinstance(exc, PathSafetyError):
@@ -142,6 +138,6 @@ def main(argv: list[str] | None = None) -> int:
             message = "operation failed"
         print(f"t3-reconcile: {message}", file=sys.stderr)
         return exc.exit_code
-    except Exception:  # noqa: BLE001 - never emit a traceback containing profile data
+    except Exception:
         print("t3-reconcile: operation failed", file=sys.stderr)
         return EXIT_ERROR

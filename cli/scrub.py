@@ -20,8 +20,8 @@ from reconciler.canonical import canonical_json
 
 try:
     from scripts import t3_oracle
-except ImportError:  # pragma: no cover - flat layout without the scripts package
-    import t3_oracle  # type: ignore[no-redef]
+except ImportError:
+    import t3_oracle
 
 CREDENTIALS = "credentials"
 RUNTIME_AUTH = "runtime-auth"
@@ -31,8 +31,6 @@ INVALID_PROVIDER = "invalid-provider"
 INCOMPLETE = "incomplete-after-scrub"
 
 DROP = object()
-
-# -- Top-level roots that are never frozen ----------------------------------
 
 ROOT_CATEGORIES: dict[str, str] = {
     "cloudSpeechCredentials": CREDENTIALS,
@@ -59,8 +57,6 @@ def _norm(key: str) -> str:
 def _names(*names: str) -> frozenset[str]:
     return frozenset(_norm(name) for name in names)
 
-
-# -- Key names that hold credentials or runtime auth state -------------------
 
 GENERIC_CREDENTIAL_KEYS = _names(
     "apiKey",
@@ -92,7 +88,6 @@ GENERIC_RUNTIME_KEYS = _names(
     "cookie",
 )
 
-# Extra keys dropped anywhere inside one record root (credential, runtime).
 ROOT_KEYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "sourceControlHosts": (
         _names(
@@ -157,11 +152,7 @@ ROOT_KEYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         ),
     ),
 }
-# Record roots whose entries are dropped once scrubbing leaves them empty.
 DROP_EMPTY_ENTRY_ROOTS = frozenset({"sourceControlHosts", "easDeviceHosts", "simlockDeviceHosts"})
-# Any other key ending like this holds a credential when its value is a
-# non-empty string ("githubToken", "dbPassword"); plurals such as "maxTokens"
-# and non-string values such as booleans are left alone.
 CREDENTIAL_SUFFIXES = (
     "token",
     "secret",
@@ -177,8 +168,6 @@ CREDENTIAL_SUFFIXES = (
 ARG_KEYS = _names("args", "launchArgs")
 ENV_KEYS = _names("env", "environment")
 HEADER_KEYS = _names("headers")
-
-# -- Mirror of modules/shared/secrets.nix -------------------------------------
 
 NON_SECRET_ENV_NAMES = frozenset(
     {"T3_CLAUDE_LATCH_CAP", "LATCH_AGENT_SOCKET", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"}
@@ -248,8 +237,6 @@ def has_url_credentials(value: Any) -> bool:
         _URL_CREDS_ANY.fullmatch(value) is not None or _URL_CREDS_HTTP.fullmatch(value) is not None
     )
 
-
-# -- Secret-looking strings ---------------------------------------------------
 
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
 SECRET_QUERY_NAMES = frozenset(
@@ -326,9 +313,6 @@ def _populated(value: Any) -> bool:
     return value not in (None, "", [], {}) and not t3_oracle.is_secret_provider_ref(value)
 
 
-# -- Scrubber -----------------------------------------------------------------
-
-
 class Scrubber:
     """Remove secrets from live documents and remember where values were dropped.
 
@@ -347,8 +331,6 @@ class Scrubber:
         self.skipped[category] += 1
         self.dropped.add((target, path))
         return DROP
-
-    # Documents ---------------------------------------------------------------
 
     def scrub_document(self, target: str, root: Any) -> Any:
         if isinstance(root, dict):
@@ -412,7 +394,7 @@ class Scrubber:
             if name in extra[1]:
                 return RUNTIME_AUTH
         if root == "mcpServers" and name == "oauth":
-            return None  # scrubbed field by field below
+            return None
         if name in GENERIC_CREDENTIAL_KEYS:
             return CREDENTIALS
         if name in GENERIC_RUNTIME_KEYS:
@@ -429,8 +411,6 @@ class Scrubber:
             child_path = (*path, key)
             category = self._key_category(path, key, child)
             if category is not None:
-                # Runtime auth state goes regardless of content; credential
-                # keys only when they hold a plaintext value.
                 if category == RUNTIME_AUTH or _populated(child):
                     self._drop(target, child_path, category)
                     continue
@@ -442,7 +422,7 @@ class Scrubber:
             if child is DROP:
                 continue
             if path[:1] == ("mcpServers",) and name == "oauth" and child == {} and value[key] != {}:
-                continue  # every oauth field was secret
+                continue
             result[key] = child
         return self._finish_entry(target, path, value, result)
 
@@ -496,8 +476,6 @@ class Scrubber:
             return result_map
         return self.scrub(target, path, value)
 
-    # Defense in depth ----------------------------------------------------------
-
     def verify(self, target: str, path: tuple[str, ...], value: Any) -> bool:
         """Re-check a candidate value with every independent guard.
 
@@ -511,7 +489,7 @@ class Scrubber:
                 return False
         try:
             t3_oracle.check_secrets(list(path), value, "freeze")
-        except Exception:  # noqa: BLE001 - OracleError or malformed input
+        except Exception:
             return False
         try:
             if not nix_secret_walk_ok(list(path), value):
@@ -524,11 +502,8 @@ class Scrubber:
             else:
                 again = probe.scrub(target, tuple(path), value)
             return again is not DROP and canonical_json(again) == canonical_json(value)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return False
-
-
-# -- Mirror of the secrets.nix `walk` -----------------------------------------
 
 
 def _container_kind(segs: list[str]) -> str | None:

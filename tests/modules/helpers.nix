@@ -1,4 +1,3 @@
-# Evaluation helpers shared by the module test suites.
 {
   self,
   lib,
@@ -8,9 +7,6 @@ rec {
   homeDirectory =
     evalPkgs: if evalPkgs.stdenv.hostPlatform.isDarwin then "/Users/alice" else "/home/alice";
 
-  # Evaluated Home Manager configuration (`config`) for user alice. This
-  # mirrors home-manager/modules/default.nix without its assertion gate, which
-  # would throw before a test can inspect `config.assertions`.
   mkHome =
     evalPkgs: modules:
     let
@@ -39,17 +35,14 @@ rec {
 
   failingMessages = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
 
-  # True when some failing assertion mentions every substring.
   assertionFails =
     cfg: substrings: lib.any (m: lib.all (s: lib.hasInfix s m) substrings) (failingMessages cfg);
 
-  # True when no failing assertion mentions `prefix`.
   noFailures = prefix: cfg: !(lib.any (lib.hasInfix prefix) (failingMessages cfg));
 
   throws = value: !(builtins.tryEval (builtins.seq value true)).success;
   evaluates = value: (builtins.tryEval (builtins.seq value true)).success;
 
-  # Compares characters only: `lib.hasInfix` rejects store-path context.
   hasAll =
     text: substrings:
     let
@@ -69,7 +62,6 @@ rec {
 
   hasOp = manifest: path: lib.any (op: op.path == path) manifest.operations;
 
-  # Feature names -> `{ name; markers; }`, the shape the feature scanner reads.
   normalizeFeatures =
     runtimeLib: features:
     map (

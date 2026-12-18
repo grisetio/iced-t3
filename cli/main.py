@@ -127,8 +127,6 @@ def resolve_config(options: Mapping[str, str], environ: Mapping[str, str]) -> Co
     if "introspection" in options:
         introspection = options["introspection"]
     elif "manifest" in options:
-        # An explicit manifest must not be checked against the wrapper's
-        # introspection, which belongs to the wrapper's own manifest.
         introspection = None
     else:
         introspection = environ.get(ENVIRONMENT["introspection"]) or None
@@ -139,9 +137,6 @@ def resolve_config(options: Mapping[str, str], environ: Mapping[str, str]) -> Co
         introspection=Path(introspection) if introspection else None,
         reconciler=pick("reconciler"),
     )
-
-
-# -- Inputs ---------------------------------------------------------------------------
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
@@ -198,9 +193,6 @@ def load_inputs(config: Config) -> Inputs:
     if manifest is not None:
         return Inputs(manifest, manifest["defaults"], manifest["runtimeVersion"])
     return Inputs(None, None, None)
-
-
-# -- Commands -------------------------------------------------------------------------
 
 
 def _settings(args: list[str], config: Config) -> int:
@@ -320,7 +312,7 @@ def _message(error: ReconcileError) -> str:
 def main(argv: list[str] | None = None) -> int:
     try:
         return _dispatch(sys.argv[1:] if argv is None else list(argv), os.environ)
-    except SystemExit as exit_:  # argparse --help
+    except SystemExit as exit_:
         code = exit_.code
         return code if isinstance(code, int) else (EXIT_OK if code is None else EXIT_ERROR)
     except ReconcileError as error:
@@ -329,10 +321,10 @@ def main(argv: list[str] | None = None) -> int:
     except NixFormatError as error:
         print(f"{PROG}: cannot render Nix: {error}; use --format json", file=sys.stderr)
         return EXIT_ERROR
-    except Exception:  # noqa: BLE001 - never emit a traceback containing profile data
+    except Exception:
         print(f"{PROG}: operation failed", file=sys.stderr)
         return EXIT_ERROR
 
 
-if __name__ == "__main__":  # pragma: no cover
+if __name__ == "__main__":
     raise SystemExit(main())

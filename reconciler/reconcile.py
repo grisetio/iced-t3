@@ -331,7 +331,6 @@ def _scalar_action(
 def _identity(member: Any, rules: bool) -> Hashable:
     if not rules:
         return canonical_json(member)
-    # Unknown user rules stay in the array, but cannot own a declared identity.
     if not isinstance(member, dict) or not all(
         isinstance(member.get(k), str) for k in ("key", "command")
     ):
@@ -351,8 +350,6 @@ def _canonical_rule(rule: dict) -> dict:
     }
     if "when" in rule:
         result["when"] = normalize_when(rule["when"])
-    # A bare space chord cannot be round-tripped through a whitespace-delimited
-    # shortcut string. Preserve its named spelling in persisted identities.
     if not result["key"].strip() or _identity(result, True) != _identity(rule, True):
         result["key"] = rule["key"]
     return result
@@ -390,7 +387,6 @@ def _merge_members(
     wanted = {_identity(m, rules): m for m in value}
     removed = owned - wanted.keys()
     merged = _without_owned(current, removed, rules)
-    # Relinquish deleted members, even when they are later re-added by the user.
     owned.intersection_update(present, wanted)
     sparse = disk is ABSENT and not force
     reset = (
@@ -565,7 +561,6 @@ class _Plan:
                 )
 
     def _finalize_documents(self) -> None:
-        # Keep a parent marker only while a managed leaf can still retire it.
         parents: dict[str, set[tuple[str, ...]]] = {}
         for record in self.ledger["units"].values():
             if record["strategy"] != "leaves":
@@ -1016,7 +1011,6 @@ def _run(
         if fd is not None:
             stack.callback(os.close, fd)
         if read_only:
-            # Partial targets and the old ledger are not a coherent snapshot.
             if fd is not None and has_pending_journal(fd):
                 return _result([], True, pending=True)
             plan = _Plan(fd, manifest, selection, reserved)

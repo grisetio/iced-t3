@@ -1,41 +1,20 @@
-# T3 runtime pinning and binary feature checks.
-#
-#   runtime = import ./lib/runtime.nix;
-#   t3 = runtime.mkT3Runtime { inherit pkgs; release = ../releases/upstream.json; };
-#   check = runtime.checkRuntimeFeatures {
-#     inherit pkgs;
-#     runtime = t3;
-#     requiredFeatures = [ "managedPolicy" { name = "custom"; markers = [ "someMarker" ]; } ];
-#   };
-#
-# Plain attrset: every function takes `pkgs` explicitly, so importing this file
-# needs no arguments.
 let
-  # Byte strings whose presence in a T3 runtime proves a feature exists.
-  # Fork-only markers are verified ABSENT from stock pingdotgg/t3code v0.1.16.
   defaultFeatureMarkers = {
-    # Stock T3 Code.
     managedPolicy = [ "ManagedPolicyFileError" ];
     providerInstances = [ "providerInstances" ];
     mcpServers = [ "mcpServers" ];
     keybindings = [ "keybindings.json" ];
     themes = [ "t3-chat-dark" ];
 
-    # Fork-only.
-    # Verified present in grisetio/t3code v0.1.16-fork.42. Option and type
-    # names are minified away in the SEA bundle, so the markers are the
-    # environment variables, socket names, and settings keys that survive.
     environmentTags = [ "environmentTags" ];
     sensitiveProviderInstances = [ "T3CODE_SENSITIVE_PROVIDER_INSTANCES" ];
     selfTextGeneration = [ "T3CODE_SELF_TEXT_GENERATION_PROVIDER_INSTANCES" ];
-    # Not bare "elevation": that string appears in SVG attributes of stock builds.
     elevation = [
       "elevation.sock"
       "t3-elevation"
     ];
   };
 
-  # Features every stock runtime built by mkT3Runtime advertises (and verifies).
   stockFeatures = [
     "managedPolicy"
     "providerInstances"
@@ -44,21 +23,12 @@ let
     "themes"
   ];
 
-  # Path to the T3 executable of any package: mkT3Runtime outputs, external
-  # packages such as numtide/llm-agents.nix `t3code`, or custom forks.
   resolveT3Binary =
-    runtime:
-    if runtime ? passthru.binary then
-      runtime.passthru.binary
-    else if runtime ? meta.mainProgram then
-      "${runtime}/bin/${runtime.meta.mainProgram}"
-    else
-      "${runtime}/bin/t3";
+    runtime: runtime.passthru.binary or "${runtime}/bin/${runtime.meta.mainProgram or "t3"}";
 
   isNonEmptyStringList =
     xs: builtins.isList xs && xs != [ ] && builtins.all (x: builtins.isString x && x != "") xs;
 
-  # Feature entry (name string or { name; markers; }) -> { name; markers; }.
   normalizeFeature =
     featureMarkers: feature:
     if builtins.isString feature then
@@ -88,7 +58,6 @@ let
 
   uniqueList = builtins.foldl' (acc: x: if builtins.elem x acc then acc else acc ++ [ x ]) [ ];
 
-  # Release pin: attrset, or path to JSON in the releases/upstream.json format.
   loadRelease =
     release:
     let
@@ -132,8 +101,6 @@ let
     else
       platform;
 
-  # Streams files in chunks with overlap, so markers crossing a chunk boundary
-  # are found and a 160 MiB SEA binary is scanned in constant memory.
   featureScannerSource = ''
     import argparse
     import json
@@ -174,8 +141,6 @@ let
 
 
     def iter_files(root, visited_dirs):
-        # Follows directory symlinks (symlinkJoin-style wrapper packages link
-        # whole trees), visiting each real directory once to stay cycle-free.
         if os.path.isfile(root):
             yield root
             return
@@ -239,7 +204,6 @@ let
 
         roots = [e["resolved"] for e in executables]
         if any(e["size"] < SMALL_EXECUTABLE_BYTES for e in executables):
-            # A wrapper: the program lives beside it in the package tree.
             package_roots = list(args.package)
             for e in executables:
                 for path in (e["path"], e["resolved"]):
@@ -330,7 +294,6 @@ let
       pin = loadRelease release;
       platform = selectPlatform pin stdenv.hostPlatform.system;
       extra = map (normalizeFeature featureMarkers) extraFeatures;
-      # Every advertised feature is verified against the installed runtime.
       verifiedFeatures = uniqueList (map (normalizeFeature featureMarkers) stockFeatures ++ extra);
       features = uniqueList (stockFeatures ++ map (f: f.name) extra);
       source = {
@@ -354,12 +317,7 @@ let
       dontConfigure = true;
       dontBuild = true;
       dontStrip = true;
-      # Darwin: fixup would rewrite the Mach-O binary and invalidate both its
-      # hardened-runtime code signature and the injected NODE_SEA segment.
       dontFixup = stdenv.hostPlatform.isDarwin;
-      # Linux fixup only needs autoPatchelf. patchShebangs would rewrite bundled
-      # node_modules scripts (e.g. koffi/cnoke.cjs) to a node that is not in the
-      # closure; the self-contained SEA runtime never executes them via PATH.
       dontPatchShebangs = true;
 
       installPhase = ''
@@ -371,8 +329,6 @@ let
         ln -s ../libexec/t3/t3 "$out/bin/t3"
       ''
       + lib.optionalString stdenv.hostPlatform.isLinux ''
-        # musl prebuilds (e.g. ffi-rs-linux-x64-musl, koffi musl_x64) cannot load
-        # on glibc and would leave autoPatchelf with unsatisfiable libc.musl deps.
         if [ -d "$out/libexec/t3/node_modules" ]; then
           find "$out/libexec/t3/node_modules" -type d -name '*musl*' -prune -exec rm -rf {} +
         fi

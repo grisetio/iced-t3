@@ -4,8 +4,6 @@
   oracleScript ? ../scripts/t3_oracle.py,
 }:
 let
-  # Inspect the logical setting path, not just the operation's root. This must
-  # run before toJSON or writeText: a rejected manifest must not enter the store.
   isSecretProviderRef =
     v:
     builtins.isAttrs v
@@ -22,9 +20,6 @@ let
   checkValue =
     path: value:
     let
-      # Match ASCII and Unicode whitespace sequences (UTF-8 alternation, not
-      # byte bracket classes) matching Python's str.strip(), plus U+FEFF BOM
-      # as an intentional stricter guard.
       ws =
         "("
         + builtins.concatStringsSep "|" (
@@ -114,8 +109,6 @@ let
       || checkValue (builtins.concatStringsSep "." migration.params.path) migration.params.onlyIfValueEquals
     ) (manifest.migrations or [ ]);
 
-  # The oracle atomically replaces a sibling temporary file. Stage it in the
-  # build directory: a sandbox may permit only $out itself in the store.
   introspectRuntime =
     { pkgs, runtime }:
     pkgs.runCommand "iced-t3-introspection.json"
@@ -144,16 +137,11 @@ let
       fromPath = builtins.isPath manifest;
       compile = command == "compile";
     in
-    # Check both Nix attrsets and local JSON file paths before anything can be
-    # copied into the Nix store. Already-store-backed derivations/strings must
-    # be secret-free before they are passed here (and Python still rejects them).
     assert !fromAttrs || assertNoManifestSecrets manifest;
     assert !fromPath || assertNoManifestSecrets (builtins.fromJSON (builtins.readFile manifest));
     pkgs.runCommand "iced-t3-${if compile then "manifest" else "validation"}.json"
       {
         nativeBuildInputs = [ pkgs.python3 ];
-        # A file in buildInputs is sourced as a shell hook. Bind the report
-        # directly so Nix builds the check without trying to execute its JSON.
         featureReport =
           if requiredFeatures == [ ] then
             null

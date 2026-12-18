@@ -15,5 +15,6 @@ Core layers:
 - Never hardcode T3 setting names or schemas in the reconciler; the reconciler must be driven purely by the versioned manifest compiled by Nix.
 - Never symlink immutable Nix store files over writable T3 JSON files (`settings.json`, `desktop-settings.json`, `client-settings.json`, `keybindings.json`).
 - Keep credentials and auth tokens strictly out of Nix store outputs, manifests, ledgers, and logs.
-- Run formatting and `nix flake check` before committing; make clean atomic commits.
+- Write zero comments in code files (`.nix`, `.py`, `.sh`, `.yml`, `.yaml`, `Justfile`); line-1 `#!` shebangs and test fixtures under `fixtures/` are exempt. Enforced by `just no-comments` and `checks.<system>.no-comments`.
+- Run `just fmt`, `just no-comments`, `just test`, and `nix flake check` before committing; make clean atomic commits.
 - Keep task-scoped scratch files in `.work/<task>/` (gitignored).

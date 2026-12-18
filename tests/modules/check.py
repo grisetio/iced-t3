@@ -19,7 +19,7 @@ ABSENT = {"__iced_t3_absent__": True}
 
 plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 sys.path.insert(0, os.path.join(plan["src"], "tests"))
-from test_manifest_schema import Draft202012Validator  # noqa: E402
+from test_manifest_schema import Draft202012Validator
 
 validator = Draft202012Validator(json.loads(Path(plan["schema"]).read_text(encoding="utf-8")))
 introspection = json.loads(Path(plan["introspection"]).read_text(encoding="utf-8"))
@@ -73,8 +73,6 @@ def sha256_file(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-# -- Minimal Home Manager configuration --------------------------------------
-
 minimal = load(plan["minimal"]["compiled"])
 errors = validator.validate(minimal)
 check("minimal: compiled manifest matches the schema", not errors, "\n".join(errors))
@@ -96,8 +94,6 @@ check(
     json.dumps(fetch),
 )
 check("minimal: branchNamePrefix is enforced", ops[("branchNamePrefix",)]["mode"] == "enforce")
-
-# -- Full Home Manager configuration -----------------------------------------
 
 full_plan = plan["full"]
 full = load(full_plan["compiled"])
@@ -148,7 +144,6 @@ check(
 )
 storage = ops[("storageCleanup",)]
 leaf_forms = {u["path"][-1]: u["expectedPersistedForms"] for u in storage["leafUnits"]}
-# T3 drops a leaf equal to its default, so only that leaf may be absent.
 check(
     "full: storageCleanup leaves accept absence only at T3's default",
     leaf_forms == {"logsAfterDays": [14], "worktreeOnMerge": [False, ABSENT]},
@@ -172,10 +167,8 @@ check(
 )
 check("full: migrations survive compilation", [m["kind"] for m in full["migrations"]] == ["importLegacySeedLedger", "removeKey"])
 
-# -- Per-instance providerModelPreferences through the reconciler ------------
-
 sys.path.insert(0, plan["src"])
-from reconciler.reconcile import apply_manifest  # noqa: E402
+from reconciler.reconcile import apply_manifest
 
 preference_ops = [op for op in full["operations"] if op["path"][:1] == ["providerModelPreferences"]]
 preference_manifest = {
@@ -255,8 +248,6 @@ for command in ["diff", "adopt"]:
         text,
     )
 
-# -- iced-t3 command ---------------------------------------------------------
-
 CLI_ENV = ("ICED_T3_STATE_DIR", "ICED_T3_MANIFEST", "ICED_T3_INTROSPECTION", "ICED_T3_RECONCILER")
 
 
@@ -286,7 +277,6 @@ def check_cli_wrapper(label, fixture):
         f"{label}: iced-t3 wrapper points at the profile, manifest, introspection and reconciler",
         exports.get("ICED_T3_STATE_DIR") == fixture["stateDir"]
         and exports.get("ICED_T3_MANIFEST") == fixture["compiled"]
-        # The same derivation compileManifest validated against.
         and exports.get("ICED_T3_INTROSPECTION") == plan["introspection"]
         and exports.get("ICED_T3_RECONCILER") == fixture["reconciler"],
         json.dumps(exports),
@@ -356,7 +346,6 @@ with tempfile.TemporaryDirectory() as scratch:
             {
                 "automaticGitFetchInterval": 30000,
                 "branchNamePrefix": "t3",
-                # T3's default is 7.
                 "sidebarAutoSettleAfterDays": 3,
                 "providerInstances": {"work": {"driver": "codex", "config": {"apiKey": SECRET}}},
                 "sourceControlHosts": {"github": {"token": TOKEN}},
@@ -426,8 +415,6 @@ for args, status in [(["diff", "--json"], 3), (["adopt", "--all"], 0), (["adopt"
         f"rc={rc}\n{out}{err}",
     )
 
-# -- Fork features against upstream ------------------------------------------
-
 with tempfile.TemporaryDirectory() as scratch:
     for case in plan["scannerFailures"]:
         rc, out = run(
@@ -473,8 +460,6 @@ for case in plan["oracleFailures"]:
         out,
     )
 
-# -- Managed policy ----------------------------------------------------------
-
 policy = plan["policy"]
 for path in policy["files"]:
     check(f"policy: {path} has the expected document", load(path) == policy["expected"], Path(path).read_text())
@@ -509,8 +494,6 @@ check(
 rc, out = run_t3_policy_check(policy["retired"]["policySrc"])
 check("policy: t3 policy check alone accepts the retired key silently", rc == 0, out)
 
-# -- nix-darwin activation ---------------------------------------------------
-
 darwin = plan["darwin"]
 for key in ["policyFile", "homePolicyFile"]:
     check(f"darwin: {key} has a valid policy document", load(darwin[key])["organization"] == "Iced Test Corp")
@@ -522,7 +505,6 @@ def localize(script, root):
     original = 'dir="/Library/Application Support/T3Code"'
     assert script.count(original) == 1, script
     script = script.replace(original, f'dir="{root}"')
-    # The sandbox has no root:wheel; ownership is the only skipped step.
     return (
         script.replace('chown root:wheel "$dir"', ":")
         .replace('chown root:wheel "$tmp" "$markerTmp"', ":")

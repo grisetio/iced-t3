@@ -28,14 +28,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from cli import scrub as scrub_module  # noqa: E402
-from cli.main import main  # noqa: E402
-from cli.nix_format import NixFormatError, nix_attr_name, nix_string, nix_value  # noqa: E402
-from cli.scrub import Scrubber  # noqa: E402
-from reconciler.canonical import ABSENT_JSON, json_equal  # noqa: E402
-from reconciler.commit import JOURNAL_FILENAME  # noqa: E402
-from reconciler.errors import EXIT_CONFLICT, EXIT_SECURITY  # noqa: E402
-from reconciler.reconcile import apply_manifest, diff_manifest  # noqa: E402
+from cli import scrub as scrub_module
+from cli.main import main
+from cli.nix_format import NixFormatError, nix_attr_name, nix_string, nix_value
+from cli.scrub import Scrubber
+from reconciler.canonical import ABSENT_JSON, json_equal
+from reconciler.commit import JOURNAL_FILENAME
+from reconciler.errors import EXIT_CONFLICT, EXIT_SECURITY
+from reconciler.reconcile import apply_manifest, diff_manifest
 
 RUNTIME = "0.1.16"
 SERVER = "serverSettings"
@@ -91,7 +91,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "sidebarAutoSettleAfterDays": d(7),
     "simlockDeviceHosts": d([]),
     "sourceControlHosts": d({}),
-    "sourceControlHosts.github.com": d(None),  # synthetic: must not match a dotted record ID
+    "sourceControlHosts.github.com": d(None),
     "storageCleanup.logsAfterDays": d(None),
     "storageCleanup.worktreeKeepWhen": d("uncommitted-changes"),
     "storageCleanup.worktreeOnMerge": d(False),
@@ -376,10 +376,6 @@ def entry_for(entries: list[dict], path: list[str], target: str = SERVER) -> dic
     return matches[0]
 
 
-# ---------------------------------------------------------------------------
-# settings
-
-
 class SettingsTests(Fixture):
     def settings_json(self, *args: str, env: dict[str, str] | None = None) -> dict:
         code, out, err = run_cli(["settings", "--json", *args], env)
@@ -423,7 +419,6 @@ class SettingsTests(Fixture):
         check("automaticGitFetchInterval", "default", ["server.automaticGitFetchInterval"])
         check("branchNamePrefix", "enforce", ["server.branchNamePrefix"])
         check("sidebarAutoSettleAfterDays", "seedOnce", ["server.sidebarAutoSettleAfterDays"])
-        # Children with different modes, and children sharing one mode.
         check(
             "providerInstances",
             "mixed",
@@ -435,19 +430,15 @@ class SettingsTests(Fixture):
             "enforce",
             ["server.usageLimitSources.a", "server.usageLimitSources.b"],
         )
-        # An atomic ancestor owns dotted children.
         for child in ("instanceId", "model", "options"):
             check(
                 f"textGenerationModelSelection.{child}",
                 "default",
                 ["server.textGenerationModelSelection"],
             )
-        # A leaves operation owns only its expanded leaf units.
         check("storageCleanup.logsAfterDays", "default", ["server.storageCleanup"])
         check("storageCleanup.worktreeOnMerge", "default", ["server.storageCleanup"])
         check("storageCleanup.worktreeKeepWhen", "unmanaged", [])
-        # A dotted record ID is one segment: the record root is owned, but the
-        # unrelated three-segment name "sourceControlHosts.github.com" is not.
         check("sourceControlHosts", "default", ["server.sourceControlHosts.github"])
         check("sourceControlHosts.github.com", "unmanaged", [])
         check("mcpServers", "unmanaged", [])
@@ -466,8 +457,6 @@ class SettingsTests(Fixture):
                 strategy="leaves",
             )
         ]
-        # ModelSelection keys must stay atomic in real manifests; this only
-        # checks that leaf matching follows leafUnits paths.
         self.write_manifest(ops)
         rows = self.by_name(self.settings_json("--manifest", str(self.manifest_path)))
         self.assertEqual(rows["textGenerationModelSelection.model"]["ownership"], "default")
@@ -538,7 +527,6 @@ class SettingsTests(Fixture):
         self.assertEqual(out, "")
         self.assertIn("runtime version mismatch", err)
         self.assertIn("0.1.17", err)
-        # Both from the wrapper environment fail the same way.
         env = {
             "ICED_T3_MANIFEST": str(self.manifest_path),
             "ICED_T3_INTROSPECTION": str(self.intro_path),
@@ -604,10 +592,6 @@ class SettingsTests(Fixture):
         self.assertNotEqual(code, 0)
         code, _, err = run_cli(["settings", "--manifest", "a", "--manifest", "b"])
         self.assertNotEqual(code, 0)
-
-
-# ---------------------------------------------------------------------------
-# freeze: secrets
 
 
 def secret_profile() -> dict[str, Any]:
@@ -812,7 +796,6 @@ class FreezeSecretTests(Fixture):
             },
         )
         self.assertEqual(unmanaged[("someTool",)]["value"], {"nested": {"keep": 1}})
-        # A { provider; reference; } secret reference is not a secret.
         self.assertEqual(
             unmanaged[("secretRefTool",)]["value"],
             {"apiKey": {"provider": "latch", "reference": "openai"}},
@@ -861,15 +844,12 @@ class FreezeSecretTests(Fixture):
 
     def test_verify_layers(self) -> None:
         scrubber = Scrubber()
-        # Caught by t3_oracle.check_secrets only (path-based rule).
         self.assertFalse(
             scrubber.verify(SERVER, ("providerInstances", "x", "config", "token"), "abc")
         )
-        # Caught by the secrets.nix env-container rule only.
         self.assertFalse(
             scrubber.verify(SERVER, ("textGenerators", "x", "env", "GITHUB_TOKEN"), "abc")
         )
-        # Caught by the freeze scrubber (generic credential key).
         self.assertFalse(scrubber.verify(SERVER, ("tool",), {"refreshToken": "abc"}))
         self.assertTrue(
             scrubber.verify(SERVER, ("tool",), {"name": "ok", "url": "https://a.example"})
@@ -1050,20 +1030,16 @@ class FreezeSecretTests(Fixture):
         self.assertGreaterEqual(doc["skipped"].get("incomplete-after-scrub", 0), 1)
 
 
-# ---------------------------------------------------------------------------
-# freeze: classification
-
-
 class FreezeClassificationTests(Fixture):
     def test_unmanaged_diverged_and_managed(self) -> None:
         self.write_manifest()
         self.apply()
 
         def change(doc: dict) -> None:
-            doc["automaticGitFetchInterval"] = 45000  # user edit of a default
-            doc["autoResumeLimitedThreads"] = True  # unmanaged
-            doc["branchNamePrefix"] = "kg"  # enforce, unchanged
-            doc["sidebarAutoSettleAfterDays"] = 3  # user edit of a seedOnce
+            doc["automaticGitFetchInterval"] = 45000
+            doc["autoResumeLimitedThreads"] = True
+            doc["branchNamePrefix"] = "kg"
+            doc["sidebarAutoSettleAfterDays"] = 3
 
         self.edit("settings.json", change)
         doc = self.freeze_json()
@@ -1101,18 +1077,15 @@ class FreezeClassificationTests(Fixture):
         self.assertEqual(entry["kind"], "value")
 
     def test_upgrade_is_not_divergence(self) -> None:
-        # Declared value equals the built-in default, so T3 keeps it absent.
         self.write_manifest([op("server.interval", ["automaticGitFetchInterval"], 30000)])
         self.apply()
         self.write("settings.json", {"autoResumeLimitedThreads": False})
         self.assertEqual(diff_manifest(self.state, self.manifest_path).summary["unchanged"], 1)
-        # The declaration changes; absence still matches the previous forms.
         self.write_manifest([op("server.interval", ["automaticGitFetchInterval"], 45000)])
         doc = self.freeze_json()
         self.assertEqual(doc["diverged"], [])
         self.assertEqual(doc["unmanaged"], [])
         self.assertEqual(doc["pendingApply"], 1)
-        # A user reset of a non-default value is divergence.
         self.apply()
         self.edit("settings.json", lambda d: d.pop("automaticGitFetchInterval"))
         doc = self.freeze_json()
@@ -1179,7 +1152,6 @@ class FreezeClassificationTests(Fixture):
         code, _, err = run_cli(["freeze", "--state-dir", str(self.state)])
         self.assertNotEqual(code, 0)
         self.assertIn("defaults", err)
-        # Non-server targets need no defaults.
         code, out, err = run_cli(["freeze", "--state-dir", str(self.state), "--target", "client"])
         self.assertEqual(code, 0, err)
         code, _, _ = run_cli(["freeze", "--state-dir", str(self.state), "--target", "nope"])
@@ -1205,25 +1177,18 @@ class FreezeClassificationTests(Fixture):
         code, out, err = run_cli(["freeze", "--format", "json"], env)
         self.assertEqual(code, 0, err)
         self.assertEqual(paths(json.loads(out)["unmanaged"]), [["autoResumeLimitedThreads"]])
-        # A CLI state dir overrides the environment.
         code, out, err = run_cli(
             ["freeze", "--format", "json", "--state-dir", str(self.tmp / "none")], env
         )
         self.assertEqual(json.loads(out)["unmanaged"], [])
 
 
-# ---------------------------------------------------------------------------
-# freeze: atomic, leaves, records, members, keybindings
-
-
 class FreezeStructureTests(Fixture):
     def test_model_selection_is_atomic(self) -> None:
         self.write_manifest([])
         self.write("settings.json", {"textGenerationModelSelection": TEXTGEN_DEFAULT})
-        self.assertEqual(self.freeze_json()["unmanaged"], [])  # equals the rebuilt default
+        self.assertEqual(self.freeze_json()["unmanaged"], [])
         changed = {**TEXTGEN_DEFAULT, "model": "gpt-x"}
-        # S7: When the referenced provider instance is not declared, flag the prerequisite
-        # instead of emitting a declaration that fails referential validation.
         self.write(
             "settings.json",
             {"textGenerationModelSelection": changed, "defaultModelSelection": None},
@@ -1236,7 +1201,6 @@ class FreezeStructureTests(Fixture):
         self.assertNotIn("programs.t3.settings.default.textGenerationModelSelection", out)
         self.assertIn("Needs manual edits:", out)
         self.assertIn("programs.t3.providers.codex", out)
-        # When the referenced provider IS frozen alongside (or declared), emit atomically.
         self.write(
             "settings.json",
             {
@@ -1251,7 +1215,6 @@ class FreezeStructureTests(Fixture):
         code, out, _ = self.freeze()
         self.assertIn("programs.t3.settings.default.textGenerationModelSelection = {", out)
         self.assertNotIn("textGenerationModelSelection.model", out)
-        # Divergence from a declared selection is also whole-object (manifest declares codex).
         self.write_manifest()
         self.apply()
         self.edit(
@@ -1282,7 +1245,6 @@ class FreezeStructureTests(Fixture):
             self.assertEqual(len(extra_ops), 1)
             self.assertEqual(extra_ops[0]["strategy"], "recordEntry")
             self.assertEqual(extra_ops[0]["path"], ["providerModelPreferences", "codex"])
-            # Validate the emitted operation directly with t3_oracle.
             from scripts import t3_oracle
 
             t3_oracle.validate_operations(
@@ -1368,7 +1330,6 @@ class FreezeStructureTests(Fixture):
         self.assertNotIn("programs.t3.keybindings.", out)
         self.assertIn("raw.storageCleanup", out)
         self.assertIn("raw.kb.seed", out)
-        # Raw extraOperations keybindings with mode="default" (no typed source) also emits manual note.
         raw_kb_default = op(
             "raw.kb.default",
             [],
@@ -1410,7 +1371,6 @@ class FreezeStructureTests(Fixture):
         self.assertIn("Needs manual edits:", out)
         self.assertIn("programs.t3.providers.codex", out)
 
-        # Disabled provider must not be masked by an enabled generator with the same ID.
         disabled_provider = op(
             "server.providerInstances.shared",
             ["providerInstances", "shared"],
@@ -1438,7 +1398,6 @@ class FreezeStructureTests(Fixture):
         self.assertNotIn("declare programs.t3.providers.shared", out)
         self.assertIn("failed validation", out)
 
-        # Disabled generator must not be masked by an enabled provider with the same ID.
         enabled_provider = op(
             "server.providerInstances.shared",
             ["providerInstances", "shared"],
@@ -1481,7 +1440,6 @@ class FreezeStructureTests(Fixture):
             [["storageCleanup", "extra"], ["storageCleanup", "worktreeKeepWhen"]],
         )
         code, out, _ = self.freeze()
-        # Without a leaves declaration, dotted keys do not clobber siblings.
         self.assertIn(
             'programs.t3.settings.default."storageCleanup.worktreeKeepWhen" = "always";', out
         )
@@ -1529,7 +1487,6 @@ class FreezeStructureTests(Fixture):
         self.assertEqual(entry_for(doc["unmanaged"], ["providerModelPreferences"])["value"], {})
         code, out, _ = self.freeze()
         self.assertIn("programs.t3.settings.default.providerModelPreferences = { };", out)
-        # With per-instance declarations, never emit the whole object.
         prefs = {"hiddenModels": [], "modelOrder": ["a"]}
         self.write_manifest(
             [
@@ -1602,7 +1559,6 @@ class FreezeStructureTests(Fixture):
         )
         code, out, _ = self.freeze()
         self.assertIn("programs.t3.settings.setMembers.disabledSkills.value = [", out)
-        # Removing a declared member is divergence that Nix cannot express by adding.
         self.write("settings.json", {**self.read("settings.json"), "disabledSkills": ["b-skill"]})
         doc = self.freeze_json()
         removed = entry_for(doc["diverged"], ["disabledSkills"])
@@ -1633,14 +1589,12 @@ class FreezeStructureTests(Fixture):
         )
         self.assertEqual(len(entry_for(doc["managed"], [], KEYS)["value"]), 2)
         self.assertEqual(doc["skipped"]["unsupported-keybinding"], 1)
-        # Deleting a declared rule is divergence.
         self.write("keybindings.json", [{"key": "mod+space", "command": "palette.open"}])
         doc = self.freeze_json()
         self.assertEqual(entry_for(doc["diverged"], [], KEYS)["removedCount"], 1)
 
     def test_keybinding_cap(self) -> None:
         rules = [{"key": f"mod+f{i}", "command": f"c{i}"} for i in range(257)]
-        # Without a manifest, the live file alone is over the limit.
         self.write("keybindings.json", rules)
         code, out, err = run_cli(
             ["freeze", "--state-dir", str(self.state), "--target", "keybindings"]
@@ -1648,7 +1602,6 @@ class FreezeStructureTests(Fixture):
         self.assertNotEqual(code, 0)
         self.assertEqual(out, "")
         self.assertIn("256-rule limit", err)
-        # With two declared rules, 255 live rules would merge past the limit.
         self.write_manifest()
         self.write("keybindings.json", rules[:255])
         code, out, err = self.freeze("--target", "keybindings")
@@ -1681,10 +1634,6 @@ class FreezeStructureTests(Fixture):
         self.assertNotEqual(code, 0)
         self.assertIn("malformed legacy settings wrapper", err)
         self.assertNotIn(SENTINEL, out + err)
-
-
-# ---------------------------------------------------------------------------
-# freeze: file safety
 
 
 class FreezeFileSafetyTests(Fixture):
@@ -1745,10 +1694,6 @@ class FreezeFileSafetyTests(Fixture):
         self.assertNotEqual(rc, 0)
         self.assertIn("unexpected JSON root type", err)
         self.assertNotIn(SENTINEL, out + err)
-
-
-# ---------------------------------------------------------------------------
-# Nix rendering
 
 
 TRICKY = {
@@ -1850,8 +1795,6 @@ class FreezeNixRoundTripTests(Fixture):
                 t3["settings"]["setMembers"]["disabledSkills"]["value"],
                 ["é-skill", "a-skill", {"a": 2, "b": 1}],
             )
-            # Existing manifest declares keybindings in default mode, so frozen
-            # keybindings keep default mode to avoid conflicting enforce+default.
             self.assertIn(
                 {"key": "mod+shift+${x}", "command": 'a"b', "when": "x\ny"},
                 t3["keybindings"]["default"],
@@ -1861,7 +1804,7 @@ class FreezeNixRoundTripTests(Fixture):
                 ops[("sourceControlHosts", "gitlab.example.com")]["value"], {"kind": "${gitlab}"}
             )
             self.assertEqual(ops[("sourceControlHosts", "gitlab.example.com")]["mode"], mode)
-            self.assertIn(("sourceControlHosts", "github.com"), ops)  # managed, dotted ID
+            self.assertIn(("sourceControlHosts", "github.com"), ops)
             self.assertIn("é", out)
             self.assertNotIn("\\u00e9", out)
 
@@ -1893,10 +1836,6 @@ class FreezeNixRoundTripTests(Fixture):
         self.assertNotEqual(code, 0)
         self.assertEqual(out, "")
         self.assertIn("subnormal", err)
-
-
-# ---------------------------------------------------------------------------
-# diff and adopt
 
 
 class DelegationTests(Fixture):
@@ -2050,10 +1989,6 @@ class DelegationTests(Fixture):
         )
         self.assertNotEqual(code, 0)
         self.assertIn("cannot run the configured reconciler", err)
-
-
-# ---------------------------------------------------------------------------
-# Packaging
 
 
 class IsolationTests(Fixture):

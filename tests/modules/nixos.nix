@@ -1,7 +1,3 @@
-# NixOS module tests through `nixpkgs.lib.nixosSystem`.
-#
-# Linux hosts evaluate their own system, so policy files build natively.
-# Other hosts evaluate x86_64-linux and only inspect attributes.
 {
   self,
   pkgs,
@@ -81,8 +77,6 @@ let
     };
   };
 
-  # -- Policy ----------------------------------------------------------------
-
   policyOff = mkNixos [ { services.t3.policy.enable = false; } ];
   policyDirect = mkNixos [
     {
@@ -161,7 +155,6 @@ let
     && cfg.programs.t3.policy.policyFile == cfg.services.t3.policy.policyFile
     && h.noFailures "services.t3" cfg;
 
-  # Native builds, so check.py can run the live `t3 policy check`.
   nativePolicy = policyLib.buildPolicyFile (
     policy
     // {
@@ -182,7 +175,6 @@ let
       ;
     settings.linkedEnvironmentsEnabled = true;
   };
-  # Enough of the derivation to replay its build script outside Nix.
   replay = drv: {
     inherit (drv)
       buildCommand
@@ -193,8 +185,6 @@ let
       rootCheck
       ;
   };
-
-  # -- System service --------------------------------------------------------
 
   standalone = mkNixos [
     (

@@ -185,8 +185,6 @@ def _preflight(
         after = (False, None) if removing else (True, entry["afterSha256"])
         if recovery and current == after:
             if entry["role"] == "ledger":
-                # Post-ledger removals can destroy the last copy of an import.
-                # A matching hash is not sufficient if the journal itself is bad.
                 data = read_file_relative(fd, path)
                 if data is None or sha256_bytes(data) != entry["afterSha256"]:
                     raise RecoveryError("concurrent ledger edit")
@@ -212,9 +210,6 @@ def _preflight(
     if recovery and ledger_before != ledger_after:
         ledger_path = ledger["relativePath"]
         if stat_regular_relative(fd, ledger_path)[:2] == ledger_after:
-            # The ledger is published only after all replacements and beforeLedger
-            # removals finish, so a committed new ledger means post-commit target
-            # edits are normal activity rather than a torn-commit conflict.
             data = read_file_relative(fd, ledger_path)
             if data is None or sha256_bytes(data) != ledger["afterSha256"]:
                 raise RecoveryError("concurrent ledger edit")
@@ -297,8 +292,6 @@ def recover_pending_commit(
     except (ReconcileError, OSError, TypeError, ValueError, RecursionError) as exc:
         raise RecoveryError("cannot validate pending commit") from exc
     _finish(state_dir_fd, *pending, recovery=True, crash_hook=crash_hook)
-    # A before and after fingerprint may coincide. The stage in that case was
-    # not consumed. Only remove paths validated against this transaction's ID.
     for item in [*journal["replacements"], journal["ledger"]]:
         unlink_relative(state_dir_fd, item["stagedRelativePath"], missing_ok=True)
     return True
@@ -317,7 +310,6 @@ def cleanup_orphaned_staging(
                 continue
             path = "/".join((*directory, name))
             try:
-                # The filesystem layer rejects non-regular entries without following them.
                 unlink_relative(state_dir_fd, path, missing_ok=True)
             except PathSafetyError:
                 continue
@@ -368,8 +360,6 @@ def commit_two_phase(
         for path in stages:
             unlink_relative(state_dir_fd, path, missing_ok=True)
         raise
-    # From the first attempt at publishing, even an fsync failure may mean
-    # the journal is visible. Its stages belong to recovery, not to cleanup.
     replace_relative(state_dir_fd, temp, JOURNAL_FILENAME, mode=JOURNAL_MODE)
     fsync_dir_relative(state_dir_fd, ())
     if crash_hook:
