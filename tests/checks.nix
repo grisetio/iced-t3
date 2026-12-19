@@ -45,8 +45,12 @@ let
     ];
   };
   t3Bin = runtimeLib.resolveT3Binary runtime;
+  reconcilerTests = "test_reconciler_crash_security_cli.py";
+  cliTests = "test_iced_t3_cli.py";
 in
 {
+  packages = pkgs.linkFarm "iced-t3-packages" self.packages.${system};
+
   module-tests = import ./modules {
     inherit
       self
@@ -92,7 +96,9 @@ in
         ];
       }
       ''
-        actionlint ${self}/.github/workflows/*.yml
+        mkdir .git
+        ln -s ${self}/.github .github
+        actionlint
         zizmor --offline --no-progress ${self}/.github/workflows
         touch "$out"
       '';
@@ -129,7 +135,15 @@ in
         cp -R ${self} ./src
         chmod -R u+w ./src
         cd ./src
-        python3 -m unittest discover -s tests -v
+        python3 - <<'PY'
+        from tests.run import run
+
+        raise SystemExit(run(exclude=(
+            "tests/${reconcilerTests}",
+            "tests/${cliTests}",
+            "checks/no-comments/test_no_comments.py",
+        )))
+        PY
         touch "$out"
       '';
 
@@ -144,7 +158,7 @@ in
         chmod -R u+w ./src
         (
           cd ./src
-          python3 -m unittest discover -s tests -p 'test_reconciler*.py' -v
+          python3 -m unittest tests/${reconcilerTests}
         )
 
         standalone="$(mktemp -d)"
@@ -185,7 +199,7 @@ in
         chmod -R u+w ./src
         (
           cd ./src
-          python3 -m unittest discover -s tests -p 'test_iced_t3_cli.py' -v
+          python3 -m unittest tests/${cliTests}
         )
 
         test -f "$SKILL_DIR/SKILL.md"
@@ -267,7 +281,7 @@ in
         assert feat.get("ok") is True or "checked" in feat or len(feat) > 0
         PY
 
-        ICED_T3_BIN="$t3Bin" python3 -m unittest discover -s tests -p 'test_t3_oracle.py' -v
+        ICED_T3_BIN="$t3Bin" python3 -m unittest tests.test_t3_oracle.LiveOracleTests
         touch "$out"
       '';
 

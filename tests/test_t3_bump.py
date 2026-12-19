@@ -200,7 +200,7 @@ class LatestReleaseTests(BumpTestCase):
 
 class TagAndRepoTests(BumpTestCase):
     def test_specific_tag_on_custom_fork_repo(self) -> None:
-        repo, tag = "someone/t3code-fork", "v0.1.16-fork.42"
+        repo, tag = "someone/t3code-fork", "v1.2.3-fork.1"
         release, _ = make_release(repo=repo, tag=tag)
         url = f"{API}/repos/{repo}/releases/tags/{tag}"
         http = FakeHttp({url: release})
@@ -210,8 +210,8 @@ class TagAndRepoTests(BumpTestCase):
         pin = self.read_output()
         self.assertEqual(pin["repo"], repo)
         self.assertEqual(pin["tag"], tag)
-        self.assertEqual(pin["version"], "0.1.16-fork.42")
-        self.assertEqual(pin["platforms"]["x86_64-linux"]["asset"], "t3-0.1.16-fork.42-linux-x64.tar.gz")
+        self.assertEqual(pin["version"], "1.2.3-fork.1")
+        self.assertEqual(pin["platforms"]["x86_64-linux"]["asset"], "t3-1.2.3-fork.1-linux-x64.tar.gz")
         self.assertTrue(pin["platforms"]["x86_64-linux"]["url"].startswith(f"https://github.com/{repo}/"))
 
     def test_tag_without_v_prefix(self) -> None:
@@ -244,7 +244,7 @@ class TagAndRepoTests(BumpTestCase):
     def test_parse_version(self) -> None:
         self.assertEqual(t3_bump.parse_version("v0.1.16"), "0.1.16")
         self.assertEqual(t3_bump.parse_version("0.1.16"), "0.1.16")
-        self.assertEqual(t3_bump.parse_version("v0.1.16-fork.42"), "0.1.16-fork.42")
+        self.assertEqual(t3_bump.parse_version("v1.2.3-fork.1"), "1.2.3-fork.1")
         for bad in ("", "v", None, 7, "v/../x"):
             with self.subTest(tag=bad):
                 with self.assertRaises(t3_bump.BumpError):

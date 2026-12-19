@@ -1,6 +1,6 @@
 ---
 name: iced-t3
-description: Use when configuring T3 Code settings, models, effort or thinking levels, providers, MCP servers, keybindings, themes, or managed policy, or diagnosing settings drift on machines managed by iced-t3.
+description: Use when configuring T3 Code settings, models, effort or thinking levels, providers, MCP servers, keybindings, themes, or managed policy on machines managed by iced-t3, or when diagnosing settings drift.
 ---
 
 # iced-t3
@@ -13,7 +13,7 @@ Manage T3 Code declaratively through Nix (`programs.t3.*`, or `services.t3.*` on
 - `iced-t3 freeze [--target server|desktop|client|keybindings|all] [--mode default|enforce] [--format nix|json] [--include-managed]`: Capture live UI edits from disk as scrubbed Nix attrsets ready to paste.
 - `iced-t3 diff [--json]`: Compare the compiled manifest against the profile files and ledger on disk without modifying them.
 - `iced-t3 adopt (--operation-id <id> ... | --all) [--verbose]`: Apply Nix declarations back onto disk over diverged UI edits. `--all` resets diverged `default` units and never overwrites `seedOnce`.
-- `t3-bump [--repo OWNER/NAME] [--tag TAG] [--output PATH] [--github-token-env VAR] [--check] [--verify-downloads]`: Pin a T3 Code GitHub release in `releases/upstream.json` or a custom path.
+- `nix run .#t3-bump -- [--repo OWNER/NAME] [--tag TAG] [--output PATH] [--github-token-env VAR] [--check] [--verify-downloads]` (or `nix run --inputs-from . iced-t3#t3-bump -- ...` from a downstream flake): Pin a T3 Code release from GitHub in `releases/upstream.json` or a custom path. Home Manager does not install `t3-bump` on `PATH`.
 
 Global options (`--state-dir`, `--manifest`, `--introspection`, `--reconciler`) work before or after any `iced-t3` subcommand. Compatibility wrappers `iced-t3-diff` and `iced-t3-adopt` invoke the same `diff` and `adopt` actions.
 
@@ -23,10 +23,10 @@ Keep `freeze` and `adopt` distinct: `freeze` captures live edits from disk into 
 
 1. **Edit Nix, never live profile JSON.** Declare changes under `programs.t3.*`, `services.t3.*`, or `programs.t3.policy.*`. Never hand-edit `settings.json`, `desktop-settings.json`, `client-settings.json`, or `keybindings.json`, and never symlink `/nix/store` files over them.
 2. **Choose the right ownership mode.**
-   - `default`: Apply Nix updates while disk matches the last applied form. Preserve user UI edits and UI resets back to built-in defaults across restarts.
-   - `enforce`: Converge disk to the Nix value on every activation and server restart. Retire the setting unconditionally when it is removed from Nix.
+   - `default`: Apply Nix updates while disk matches the last applied form. Preserve UI edits by the user and UI resets back to built-in defaults across restarts.
+   - `enforce`: Converge disk to the Nix value on every activation and server restart. Retire the setting unconditionally when you remove it from Nix.
    - `seedOnce`: Write once on a fresh profile, never overwrite, and never retire (`retire = "none"`).
-3. **Keep plaintext secrets out of Nix.** Never put API keys, bearer tokens, `T3CODE_AUTH_TOKEN`, or `user:password@` URLs in manifests, policy settings, or `server.environment`. Use `{ provider; reference; }` secret references, a runtime path string in `environmentFile` outside `/nix/store` (Linux/systemd only), or a runtime credential broker.
+3. **Keep plaintext secrets out of Nix.** Never put API keys, bearer tokens, `T3CODE_AUTH_TOKEN`, or `user:password@` URLs in manifests, policy settings, or `server.environment`. Use `{ provider; reference; }` secret references, a path string outside `/nix/store` in `environmentFile` (Linux/systemd only), or a credential broker at runtime.
 4. **Validate every edit with `nix flake check`.** Nix evaluation rejects plaintext secrets before anything enters `/nix/store`. At build time, `t3-oracle` checks `t3 policy settings`, `t3 policy check`, and provider and role references against the pinned `t3` binary.
 5. **Keep `ModelSelection` atomic and guard fork features.**
    - Configure model and thinking or effort choices with `programs.t3.models` and `programs.t3.roles` (or `settings.<mode>.*ModelSelection`), never with `settings.leaves`.

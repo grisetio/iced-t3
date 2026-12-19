@@ -337,6 +337,25 @@ class TestExemptionsAndWalk(unittest.TestCase):
                 [("config.winget", 1), ("dirty.py", 1)],
             )
 
+    def test_shell_files_without_shebangs(self) -> None:
+        names = (".envrc", "profile.bash", "profile.zsh")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in names:
+                (root / name).write_text('echo "# literal" ${value#prefix}\n', encoding="utf-8")
+            self.assertEqual(cnc.check_files(root=root, explicit_paths=[]), (len(names), []))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in names:
+                (root / name).write_text("echo ok\necho hi # comment\n", encoding="utf-8")
+            checked, hits = cnc.check_files(root=root, explicit_paths=[])
+            self.assertEqual(checked, len(names))
+            self.assertEqual(
+                [(h.path, h.line, h.col, h.preview) for h in hits],
+                [(name, 2, 9, "# comment") for name in names],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

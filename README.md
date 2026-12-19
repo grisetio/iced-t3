@@ -23,8 +23,8 @@
 - **Build-time validation against the pinned binary.** During Nix evaluation, `iced-t3` rejects plaintext secrets before any manifest can enter `/nix/store`. During the Nix build, `t3-oracle` runs `t3 policy settings` and `t3 policy check` against the pinned `t3` binary and confirms that every `*ModelSelection` points to an enabled provider instance.
 - **Three-way reconciliation for sparse saves.** T3 writes `settings.json`, `desktop-settings.json`, `client-settings.json`, and `keybindings.json` at runtime, and omits keys that match built-in defaults. `iced-t3` never symlinks store paths over those files. Instead, `t3-reconcile` locks the profile, records previously applied forms in a ledger, and commits changes in two phases with `O_NOFOLLOW` and regular-file checks.
 - **Atomic `ModelSelection` updates.** Every `*ModelSelection` object couples `instanceId`, `model`, and `options`. `iced-t3` replaces the whole object at once so a Nix update never mixes a provider from disk with a model slug or option list from another provider.
-- **Cross-platform server management.** The same module configures a `launchd` agent on macOS, a `systemd` user service on Linux, or an isolated system service on NixOS. It also writes native managed policies on NixOS and nix-darwin.
-- **Upstream-first with explicit fork guards.** Stock `pingdotgg/t3code` releases and external packages such as `numtide/llm-agents.nix` work out of the box. Fork-only options stay opt-in behind build-time checks for binary feature markers (`runtime.requiredFeatures` and `providers.<id>.fork.*`).
+- **Cross-platform server management.** The modules configure a `launchd` agent on macOS, a `systemd` user service on Linux, or an isolated system service on NixOS. They also write native managed policies on NixOS and nix-darwin.
+- **Upstream-first with explicit fork guards.** Stock `pingdotgg/t3code` releases and external packages that provide a `t3` binary, such as `numtide/llm-agents.nix`, work by default. Fork-only options stay opt-in behind build-time checks for feature markers in the binary (`runtime.requiredFeatures` and `providers.<id>.fork.*`).
 
 Supported systems: `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux`.
 
@@ -32,11 +32,11 @@ Supported systems: `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux`.
 
 | Capability | `iced-t3` | Home Manager `programs.t3code` | `caniko/nix-t3code` |
 | --- | --- | --- | --- |
-| Build-time validation | Validates settings against pinned `t3` (`t3 policy check`) and rejects plaintext secrets during Nix evaluation | None (freeform JSON) | None |
-| Settings reconciliation | Three-way reconciler for sparse saves with `default`, `enforce`, and `seedOnce` modes and two-phase commits | Static file or symlink over profile JSON | Static file or wrapper |
-| Models and shared roles | Atomic `*ModelSelection` updates plus a shared `models`, `roles`, and `resolvedRoles` table | Raw JSON keys | Raw config |
-| Platforms and managed policy | Home Manager, NixOS (`services.t3` and `/etc/t3code/policy.json`), and nix-darwin (`/Library/Application Support/T3Code/policy.json`) | Home Manager only | Package / Home Manager |
-| CLI for drift and capture | `iced-t3` (`settings`, `freeze`, `diff`, `adopt`) plus an agent skill | None | None |
+| Build-time validation | Validates settings against pinned `t3` (`t3 policy check`) and rejects plaintext secrets during Nix evaluation | None (freeform JSON; no `t3 policy check`) | None (no `t3 policy check`) |
+| Settings reconciliation | Reconciles sparse saves three ways (`default`, `enforce`, `seedOnce`) with two-phase commits | Defaults to mutable JSON (`mutableUserSettings`, `mutableKeybindings`, `mutableClientSettings`) and merges Nix values over live JSON on activation (`jq`, Nix wins; no three-way tracking for sparse saves) | Home Manager module with enforced keys and seeded defaults on writable settings files (no three-way updates for sparse saves or two-phase commits) |
+| Models and shared roles | Updates `*ModelSelection` atomically with shared `models`, `roles`, and `resolvedRoles` | Raw JSON keys | Raw config |
+| Platforms and managed policy | Supports Home Manager, NixOS (`services.t3` and `/etc/t3code/policy.json`), and nix-darwin (`/Library/Application Support/T3Code/policy.json`) | Home Manager only (includes `server` for `systemd` or `launchd` and themes with checks for reserved IDs; no managed policy on NixOS or nix-darwin) | Home Manager only (no managed policy on NixOS or nix-darwin) |
+| CLI for drift and capture | Ships the `iced-t3` CLI (`settings`, `freeze`, `diff`, `adopt`) and an agent skill | None | None |
 
 ## Quickstarts
 
@@ -59,9 +59,11 @@ Scaffold a starter flake with `nix flake init -t github:grisetio/iced-t3`, or ad
 }
 ```
 
+The module snippets below assume you pass `iced-t3` through `extraSpecialArgs` (Home Manager) or `specialArgs` (NixOS and nix-darwin), or import it directly from your flake outputs as in `templates/default`.
+
 ### Home Manager (macOS and Linux)
 
-Import `iced-t3.homeManagerModules.default` in your Home Manager configuration. It reconciles the profile on activation, installs the `iced-t3` CLI, and runs the T3 server as a `launchd` agent on macOS or a `systemd` user service on Linux.
+Import `iced-t3.homeManagerModules.default` in your Home Manager configuration. It installs the `iced-t3` CLI, runs the T3 server as a `launchd` agent on macOS or a `systemd` user service on Linux, and reconciles the profile before server startup (or during activation when you declare non-server targets or disable the server).
 
 ```nix
 { iced-t3, pkgs, ... }:
@@ -120,7 +122,7 @@ Import `iced-t3.homeManagerModules.default` in your Home Manager configuration. 
         automaticGitFetchInterval = 60000;
       };
       enforce = {
-        branchNamePrefix = "t3";
+        branchNamePrefix = "feat";
       };
       leaves.storageCleanup = {
         mode = "default";
@@ -145,7 +147,7 @@ Import `iced-t3.homeManagerModules.default` in your Home Manager configuration. 
 On NixOS you can run T3 in either of two modes:
 
 1. **User service via Home Manager.** Use the Home Manager snippet above with `programs.t3.server.enable = true`. Home Manager creates `systemd.user.services.t3`, reconciles `~/.t3/userdata`, and installs the `iced-t3` CLI.
-2. **Isolated system service via `nixosModules.default`.** Run `services.t3` as a dedicated system user with `/var/lib/t3` and a runtime `environmentFile` outside `/nix/store`. To reuse a Home Manager user's compiled manifest and server flags, set `programs.t3.server.packageOnly = true` in Home Manager and `services.t3.fromHomeManagerUser` in NixOS.
+2. **Isolated system service via `nixosModules.default`.** Run `services.t3` as a dedicated system user with `/var/lib/t3` and an `environmentFile` path outside `/nix/store`. To reuse a Home Manager user's compiled manifest and server flags, set `programs.t3.server.packageOnly = true` in Home Manager and `services.t3.fromHomeManagerUser` in NixOS.
 
 ```nix
 { iced-t3, pkgs, ... }:
@@ -208,25 +210,25 @@ To declare policy settings directly in nix-darwin instead of reusing a Home Mana
 
 ## Day-to-day workflow
 
-When `programs.t3.helpers.enable = true` (the default when `programs.t3.enable = true` and `reconcilerPackage != null`), Home Manager installs `iced-t3` along with compatibility wrappers `iced-t3-diff` and `iced-t3-adopt`.
+By default, Home Manager installs `iced-t3` along with compatibility wrappers `iced-t3-diff` and `iced-t3-adopt` (controlled by `programs.t3.helpers.enable`).
 
 - **`iced-t3 settings [FILTER] [--json]`**: List every manageable T3 server setting from the pinned runtime with its Nix ownership (`enforce`, `default`, `seedOnce`, `mixed`, or `unmanaged`) and built-in default. Pass a case-insensitive substring or glob as `FILTER`, or pass `--json`.
 - **`iced-t3 freeze [--target server|desktop|client|keybindings|all] [--mode default|enforce] [--format nix|json] [--include-managed]`**: Read profile files on disk and scrub credentials, tokens, bookkeeping, and ephemeral keys. Diff the remaining settings against built-in defaults and managed Nix units, then print ready-to-paste Nix attrsets for unmanaged tweaks and diverged `default` keys.
 - **`iced-t3 diff [--json]`**: Compare the compiled manifest against the profile files and ledger on disk without modifying them.
-- **`iced-t3 adopt (--operation-id <id> ... | --all) [--verbose]`**: Apply Nix declarations back onto disk over diverged UI edits. `--all` never overwrites `seedOnce` values.
+- **`iced-t3 adopt (--operation-id <id> ... | --all) [--server-owner-db <path>] [--verbose]`**: Apply Nix declarations back onto disk over diverged UI edits. `--operation-id` accepts both operation IDs and `theme:<id>` values. `--all` never overwrites `seedOnce` values.
 
 Keep `freeze` and `adopt` distinct: `freeze` captures live edits from disk into Nix, while `adopt` overwrites diverged edits on disk with what Nix declares.
 
 Example `iced-t3 freeze` output:
 
 ```nix
-# Frozen from /home/alice/.t3/userdata by iced-t3 freeze (T3 0.1.16)
+# Frozen from /home/alice/.t3/userdata by iced-t3 freeze (T3 0.1.17)
 # Targets: serverSettings, desktopSettings, clientSettings, keybindings; mode: default
 # Skipped (never emitted): bookkeeping=1, credentials=1
 {
   # Unmanaged: present in T3 but not declared in Nix
   programs.t3.settings.default.autoResumeLimitedThreads = true;
-  programs.t3.desktopSettings.default.confirmQuit = "always";
+  programs.t3.desktopSettings.default.confirmQuit = "hold";
   # Diverged from declared default: T3 edits the declaration no longer matches; replace the declaration
   # declared at programs.t3.settings.default.automaticGitFetchInterval
   programs.t3.settings.default.automaticGitFetchInterval = 120000;
@@ -237,11 +239,11 @@ Example `iced-t3 freeze` output:
 
 | Event | `default` | `enforce` | `seedOnce` | Unmanaged |
 | --- | --- | --- | --- | --- |
-| **First activation** | Writes the value if absent; preserves any value already on disk. | Always writes the declared value. | Writes the value once if absent and never seeded before. | Untouched. |
-| **User edits setting in T3 UI** | User value survives restarts and future activations; shows as diverged in `iced-t3 diff`. | Reverted to the Nix value on the next activation or server restart. | User value survives forever. | Untouched. |
-| **User resets setting to built-in default in T3 UI** | Recognizes absence on disk as a deliberate reset; does not reapply the Nix value. | Reverted to the Nix value on the next activation or server restart. | Absence survives forever. | Untouched. |
-| **You update the value in Nix** | Applies automatically if the user has not edited or reset it; skipped if diverged. | Always converges disk to the new value. | Ignored after the profile has been seeded. | Untouched. |
-| **You remove the setting from Nix** | Retired (removed from disk) only if disk still matches the form Nix last applied; kept if modified. | Retired unconditionally according to the operation's `retire` policy. | Never retired (`retire` is always `"none"`). | Untouched. |
+| **First activation** | Writes the value if absent; preserves any value already on disk. | Writes the declared value. | Writes the value once if absent and never seeded before. | Leaves disk untouched. |
+| **User edits setting in T3 UI** | Preserves the user value across restarts and future activations; reports it as diverged in `iced-t3 diff`. | Reverts disk to the Nix value on the next activation or server restart. | Preserves the user value permanently. | Leaves disk untouched. |
+| **User resets setting to built-in default in T3 UI** | Treats absence on disk as a deliberate reset; skips reapplying the Nix value. | Reverts disk to the Nix value on the next activation or server restart. | Preserves absence on disk permanently. | Leaves disk untouched. |
+| **You update the value in Nix** | Applies the update if the user has not edited or reset the key; skips it if diverged. | Converges disk to the new value. | Ignores the update once the profile is seeded. | Leaves disk untouched. |
+| **You remove the setting from Nix** | Retires the key from disk only if disk still matches the form Nix last applied; keeps user edits. | Retires the key according to the operation's `retire` policy. | Keeps the key on disk (`retire` is always `"none"`). | Leaves disk untouched. |
 
 ## Option reference
 
@@ -270,7 +272,9 @@ Example `iced-t3 freeze` output:
 
 ### Providers, MCP servers, models, and roles
 
-- **`providers.<id>`**: Declares `providerInstances.<id>`. Supports `driver`, `enabled` (default `true`), `displayName`, `package` or `binaryPath` (mutually exclusive; prefer `package = pkgs.<pkg>;` or `binaryPath = lib.getExe pkgs.<pkg>;`), `launchArgs` (a string or a shell-escaped list), `homePath`, `customModels`, `hiddenModels`, `modelOrder`, `environment` (a list of `{ name; value; sensitive ? false; }`), and `extraConfig`. Ownership and fork options are `mode` (`"enforce"` or `"default"`, default `"enforce"`), `ownership` (`"recordEntry"` or `"leaves"`, default `"recordEntry"`), `retire`, `fork.sensitive`, and `fork.selfTextGeneration`.
+- **`providers.<id>`**: Declares `providerInstances.<id>`.
+  - Core fields: `driver`, `enabled` (default `true`), `displayName`, `package` or `binaryPath` (mutually exclusive; prefer `package = pkgs.<pkg>;` or `binaryPath = lib.getExe pkgs.<pkg>;`), `launchArgs` (a string or a shell-escaped list), `homePath`, `customModels`, `hiddenModels`, `modelOrder`, `environment` (a list of `{ name; value; sensitive ? false; }`), and `extraConfig`.
+  - Ownership and fork options: `mode` (`"enforce"` or `"default"`, default `"enforce"`), `ownership` (`"recordEntry"` or `"leaves"`, default `"recordEntry"`), `retire`, `fork.sensitive`, and `fork.selfTextGeneration`.
 - **`providerModelPreferencesMode`**: Ownership mode for `providerModelPreferences.<id>` entries compiled from `hiddenModels` and `modelOrder` (default `"default"`).
 - **`mcpServers.<name>`**: Declares `mcpServers.<name>`. Supports `enabledByDefault` (default `true`), canonical `transport`, stdio shorthand (`command`, `args`, `env`), or HTTP shorthand (`url`, `headers`), plus `mode` (default `"enforce"`) and `retire`.
 - **`models.<name>`**: Named entry in the model registry with `t3 = { instanceId; model; options ? { }; }` plus optional equivalents for other harnesses: `claude = { model; effort ? null; extra ? { }; }`, `codex = { model; reasoningEffort ? null; extra ? { }; }`, and `agy = { model; effort ? null; extra ? { }; }`.
@@ -280,10 +284,13 @@ Example `iced-t3 freeze` output:
 ```nix
 let
   primary = config.programs.t3.resolvedRoles.default;
+  fast = config.programs.t3.resolvedRoles.textGeneration;
 in
 {
-  claudeModel = primary.claude.model;
+  codexModel = primary.codex.model;
   codexEffort = primary.codex.reasoningEffort;
+  claudeModel = fast.claude.model;
+  claudeEffort = fast.claude.effort;
 }
 ```
 
@@ -295,24 +302,25 @@ in
 
 ### Server and managed policy
 
-- **Home Manager (`programs.t3.server.*`)**: `enable`, `packageOnly`, `serviceName` (`"t3"`), `host` (`"127.0.0.1"`), `port` (`3773`), `tailscaleServe`, `tailscaleServePort`, `lan`, `serverOwnerDb`, `extraArgs`, `environment`, `environmentFile` (Linux/systemd only, outside `/nix/store`), `workingDirectory`, `logStdout` (`false`, so pairing tokens are not logged by default), `stdoutLogPath`, `stderrLogPath`, `keepAlive`, `runAtLoad`, `restart` (`"on-failure"`), `restartSec` (`5`), and `extraServiceConfig`.
+- **Shared server options (`programs.t3.server.*` on Home Manager and `services.t3.*` on NixOS)**: `enable`, `serviceName` (`"t3"`), `host` (`"127.0.0.1"`), `port` (`3773`), `tailscaleServe`, `tailscaleServePort`, `lan`, `serverOwnerDb`, `extraArgs`, `environment`, `environmentFile` (Linux/systemd only, outside `/nix/store`), `logStdout` (`false`, so pairing tokens are not logged by default), `restart` (`"on-failure"`), `restartSec` (`5`), and `extraServiceConfig`.
+- **Home Manager additions (`programs.t3.server.*`)**: `packageOnly`, `workingDirectory`, `stdoutLogPath`, `stderrLogPath`, `keepAlive`, and `runAtLoad`.
+- **NixOS additions (`services.t3.*`)**: `fromHomeManagerUser`, `runtimePackage`, `reconcilerPackage`, `compiledManifest`, `user` (`"t3"`), `group` (`"t3"`), `createUser` (`false`), `baseDir` (`"/var/lib/t3"`), `stateDir`, `slice`, and `policy.*`.
 - **Managed policy (`programs.t3.policy.*`, aliased to `services.t3.policy.*` on NixOS)**: `enable`, `runtimePackage`, `introspection`, `organization` (`"iced-t3"`), `supportUrl`, `settings`, `limits`, and read-only `policyFile`. Raw JSON values in `settings` default to `{ locked = true; value = ...; }`, or you can pass `{ locked = false; value = ...; }`. NixOS and nix-darwin add `fromHomeManagerUser`, and nix-darwin adds `removeManagedOnDisable` (default `true`).
-- **NixOS system service (`services.t3.*`)**: `enable`, `serviceName` (`"t3"`), `fromHomeManagerUser`, `runtimePackage`, `reconcilerPackage`, `compiledManifest`, `user` (`"t3"`), `group` (`"t3"`), `createUser` (`false`), `baseDir` (`"/var/lib/t3"`), `stateDir`, `host`, `port`, `tailscaleServe`, `tailscaleServePort`, `lan`, `serverOwnerDb`, `extraArgs`, `slice`, `environment`, `environmentFile`, `logStdout`, `restart`, `restartSec`, `extraServiceConfig`, and `policy.*`.
 
-### Flake outputs
+## Flake outputs
 
 - **Packages (`packages.<system>.*`)**: `default` (`t3-runtime`), `t3-runtime`, `t3-bump`, `t3-oracle`, `t3-reconcile`, `iced-t3`, and `skill` (`$out/SKILL.md`).
 - **Modules**: `homeManagerModules.{default,t3}`, `nixosModules.{default,t3}`, and `darwinModules.{default,t3}`.
 - **Templates**: `templates.default` (`nix flake init -t github:grisetio/iced-t3`).
 - **Library (`lib.*`)**: `defaultFeatureMarkers`, `featureMarkers`, `resolveT3Binary`, `mkT3Runtime`, `checkRuntimeFeatures`, `introspectRuntime`, `validateManifest`, `compileManifest`, `assertNoManifestSecrets`, `manifestSchema`, and `skillDir` (`./skills/iced-t3`).
 
-### Security
+## Security
 
 Never put plaintext secrets, API keys, bearer tokens, `T3CODE_AUTH_TOKEN`, or `user:password@` URLs in Nix manifests, policy settings, or `server.environment`. `iced-t3` rejects secret values during Nix evaluation before any file is written to the world-readable `/nix/store`. Instead:
 
 - Use T3 secret references (`{ provider = "1password"; reference = "op://vault/item/field"; }`) in settings that support them.
 - Leave secret MCP headers and environment entries empty in Nix and populate them at runtime.
-- Deliver server secrets through a runtime path string outside `/nix/store` via `environmentFile` (such as `"/run/secrets/t3.env"`, never a Nix path literal) or through a runtime credential broker.
+- Deliver server secrets through `environmentFile` (Linux/systemd only) as a path string outside `/nix/store` (such as `"/run/secrets/t3.env"`, never a Nix path literal) or through a credential broker at runtime.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
@@ -339,13 +347,13 @@ Useful `t3-bump` options:
 ```sh
 nix run --inputs-from . iced-t3#t3-bump -- \
   --repo owner/t3code \
-  --tag v0.1.16-fork.42 \
+  --tag v1.2.3-fork.1 \
   --output releases/fork.json
 ```
 
 Pass a custom release pin to `programs.t3.runtime.package` with `iced-t3.lib.mkT3Runtime { inherit pkgs; release = ./releases/fork.json; extraFeatures = [ "environmentTags" ]; }`.
 
-During `nix flake check`, `t3-oracle` introspects the new `t3` binary (`t3 policy settings`) and validates every declared setting (`t3 policy check`) plus all provider and role references. New T3 settings work right away without module changes. Renamed or removed keys fail the build and print the offending `programs.t3.*` option path.
+During `nix flake check`, `t3-oracle` introspects the new `t3` binary (`t3 policy settings`) and validates every declared setting (`t3 policy check`) plus all provider and role references. New T3 settings work without module changes. Renamed or removed keys fail the build and print the offending `programs.t3.*` option path.
 
 ## Agent skill integration
 
