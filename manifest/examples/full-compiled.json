@@ -12,6 +12,10 @@
       "hasDefault": true,
       "value": false
     },
+    "autoUpdateProviders": {
+      "hasDefault": true,
+      "value": false
+    },
     "automaticGitFetchInterval": {
       "hasDefault": true,
       "value": 30000
@@ -87,6 +91,10 @@
       "hasDefault": true,
       "value": ""
     },
+    "codexMcpToolApprovals": {
+      "hasDefault": true,
+      "value": []
+    },
     "continueThreadsAfterServerUpdate": {
       "hasDefault": true,
       "value": true
@@ -114,6 +122,14 @@
     "defaultRuntimeMode": {
       "hasDefault": true,
       "value": "full-access"
+    },
+    "defaultSidebarRowLayout": {
+      "hasDefault": true,
+      "value": {}
+    },
+    "defaultSidebarRowLayoutSetAt": {
+      "hasDefault": true,
+      "value": ""
     },
     "defaultTheme": {
       "hasDefault": true,
@@ -875,7 +891,7 @@
       ]
     }
   ],
-  "runtimeVersion": "0.1.16",
+  "runtimeVersion": "0.1.17",
   "schemaVersion": 1,
   "targets": {
     "clientSettings": {
