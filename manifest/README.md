@@ -22,7 +22,7 @@ The reconciler never hardcodes T3 setting names, built-in defaults, or version-s
 | `migrations` | Optional (defaults to `[]`) | Required |
 | `defaults` | Optional | Required (extracted from `t3 policy settings`) |
 
-Schema URI: `https://iced-t3.griset.io/manifest/v1/schema.json` (JSON Schema Draft 2020-12).
+Schema ID (`$id`): `https://iced-t3.griset.io/manifest/v1/schema.json` (JSON Schema Draft 2020-12).
 
 ## 2. Target Layout, Permissions, and Path Safety
 
@@ -42,7 +42,7 @@ All five standard targets live under one resolved profile root (`stateDir`, norm
 - `relativePath` (and `importLegacySeedLedger.params.legacyRelativePath`) must be a non-empty relative path. It cannot have a leading or trailing `/`, empty segments (`//`), backslashes (`\`), `.` or `..` segments, or ASCII control characters. Dotfiles such as `.nix-defaults-seeded.json` are valid.
 - After normalization, no two targets may map to the same path or to an ancestor and descendant pair.
 - Never symlink store files over writable T3 files on disk (`settings.json`, `desktop-settings.json`, `client-settings.json`, `keybindings.json`) or over theme files under `themes/`.
-- The reconciler opens existing target files, theme files, legacy ledgers, and its own ledger with `O_NOFOLLOW`. It verifies `S_ISREG(st_mode)` for files and `S_ISDIR` for directories, and rejects symlinks on parent path segments under `stateDir`. If it encounters a symlink where a regular file or managed directory is expected, it aborts cleanly with an error.
+- The reconciler opens existing target files, theme files, legacy ledgers, and its own ledger with `O_NOFOLLOW`. It verifies `S_ISREG(st_mode)` for files and `S_ISDIR` for directories, and rejects symlinks in any parent directory under `stateDir`. If it finds a symlink where it expects a regular file or managed directory, it aborts with an error.
 
 ## 3. Modes, Strategies, and Retirement Compatibility
 
@@ -71,7 +71,7 @@ Each operation specifies an ownership `mode`, a merge `strategy`, a `path` as an
 - Operations must never reference a `theme-files` target.
 - Operation `id` values must be unique across the manifest.
 - If `mode` is `"seedOnce"`, `retire` must be `"none"`.
-- No two operations on the same target may share a path or have an ancestor and descendant path relationship. For `leaves` operations, this check includes every expanded path in `leafUnits`.
+- No two operations on the same target may share a path or nest one path inside another. For `leaves` operations, this check includes every expanded path in `leafUnits`.
 - The sentinel object `{"__iced_t3_absent__": true}` is reserved for `expectedPersistedForms`. Literal `{"__iced_t3_absent__": true}` is forbidden anywhere inside an operation's `value`, including nested objects and arrays.
 
 ## 4. Three-Way Reconciliation for Sparse Saves (`mode: "default"`)
@@ -86,7 +86,7 @@ For every operation (and every leaf inside `leafUnits`), `t3-oracle compile` com
 - If `value` equals the runtime's built-in default from `defaults`, `t3-oracle compile` also appends `{"__iced_t3_absent__": true}`.
 - When comparing live disk state to `expectedPersistedForms`, a missing key on disk is represented as `{"__iced_t3_absent__": true}`.
 
-### Three-way state transition table (`mode: "default"`)
+### State transitions for three-way reconciliation (`mode: "default"`)
 
 Let `L` be the previous ledger record for this unit (if any), `prevForms` be `L.expectedPersistedForms`, and `disk` be the current canonical value on disk (or `{"__iced_t3_absent__": true}` if absent). `newValue` and `newForms` come from the compiled manifest.
 
@@ -102,7 +102,7 @@ Let `L` be the previous ledger record for this unit (if any), `prevForms` be `L.
 | 8. Subsequent activation, user manually matched new value | Exists | Does not match `prevForms`, but matches `newForms` | User changed setting to the exact new declared value | Leave disk untouched | Update `expectedPersistedForms` to `newForms` |
 
 **Why the ledger stores `prevForms` instead of only the previous `value`:**
-Suppose in T3 `v0.1.16` the user declares `automaticGitFetchInterval: 60000`. That value is non-default, so `prevForms = [60000]`. Later, the user resets it to the default `30000` in T3, which deletes the key from `settings.json`. On the next activation, `disk` is absent (`{"__iced_t3_absent__": true}`). Because the sentinel is **not** in `prevForms`, Case 6 recognizes a deliberate reset and refuses to reapply `60000`. Conversely, if the user previously declared `automaticGitFetchInterval: 30000` (matching the default, so `prevForms = [30000, {"__iced_t3_absent__": true}]`), an absent key matches `prevForms` (Case 7). Changing the Nix declaration to `45000` or upgrading T3 then applies the new value cleanly.
+Suppose in T3 `v0.1.17` the user declares `automaticGitFetchInterval: 60000`. That value differs from the built-in default, so `prevForms = [60000]`. Later, the user resets it to the default `30000` in T3, and T3 deletes the key from `settings.json`. On the next activation, `disk` is absent (`{"__iced_t3_absent__": true}`). Because the sentinel is **not** in `prevForms`, Case 6 recognizes a deliberate reset and refuses to reapply `60000`. Conversely, if the user declared `automaticGitFetchInterval: 30000` (matching the default, so `prevForms = [30000, {"__iced_t3_absent__": true}]`), an absent key matches `prevForms` (Case 7). Changing the Nix declaration to `45000` or upgrading T3 then applies the new value.
 
 ### Per-leaf `leafUnits` for `strategy: "leaves"`
 
@@ -116,9 +116,9 @@ For example, `storageCleanup` with `{ "logsAfterDays": 14, "worktreeOnMerge": fa
 The reconciler handles, records, and retires each leaf unit independently:
 
 - Editing `storageCleanup.logsAfterDays` in the T3 UI marks only that leaf diverged.
-- Updating `storageCleanup.worktreeOnMerge` in Nix still applies cleanly without overwriting `storageCleanup.logsAfterDays`.
+- An update to `storageCleanup.worktreeOnMerge` in Nix applies without overwriting `storageCleanup.logsAfterDays`.
 - Removing only `worktreeOnMerge` from the Nix object retires only that leaf.
-- When all keys inside a parent created by `leaves` are retired and the parent becomes empty, the reconciler removes that parent only if no sibling user keys remain inside it.
+- When the reconciler retires every key inside a parent object it created for `leaves`, it removes that parent only if no user keys remain inside it.
 
 ### Retirement semantics
 
@@ -128,7 +128,7 @@ When an operation or leaf unit present in the previous ledger is no longer decla
 - **`mode: "enforce"`:** Run `retire` unconditionally on previously owned keys, entries, or members, then remove the entry from the ledger.
 - **`mode: "seedOnce"`:** Never retired (`retire` is always `"none"`). Keep the seeded record so a re-added `seedOnce` operation does not overwrite user data.
 - **`removeKey`:** Delete the key at `path` (or leaf `path`).
-- **`removeEntryIfOwned` (`recordEntry`):** Delete the entire record entry at `path` (such as `mcpServers.github` or `providerInstances.codex`) if it is owned by the reconciler, and unchanged for `default`.
+- **`removeEntryIfOwned` (`recordEntry`):** Delete the entire record entry at `path` (such as `mcpServers.github` or `providerInstances.codex`) if the reconciler owns it. For `mode: "default"`, delete it only if disk still matches `expectedPersistedForms`.
 - **`removeOwnedMembers` (`setMembers` and `keybindingRules`):** Track the exact members that the reconciler added in `ownedMembers`. Never claim ownership of a member that already existed on disk before the reconciler managed that operation. On retirement, or when a member is removed from `value`, remove only members listed in `ownedMembers`.
 
 ## 5. Atomic `ModelSelection` Rule and Referential Integrity
@@ -177,7 +177,7 @@ The `keybindings` target (`keybindings.json`) has `format: "json-array"`, `permi
   - Preserve user-authored rules already present in `keybindings.json`.
   - Deduplicate by canonical identity so repeated runs never append duplicate rules.
   - Record only reconciler-added rules in `ownedMembers` so `retire: "removeOwnedMembers"` removes only rules owned by `iced-t3` and never deletes user bindings.
-  - Enforce the 256-entry cap after merging user and managed rules, failing loudly before writing if the merged array exceeds 256 entries.
+  - Enforce the 256-entry cap after merging user and managed rules. Abort before writing if the merged array exceeds 256 entries.
 
 ## 8. Themes Management
 
@@ -207,7 +207,7 @@ Example `themes` entry (note that `manifest/examples/full-raw.json` keeps `"them
 
 ## 9. Explicit Versioned Migrations
 
-Migrations run **before** normal operation reconciliation and execute at most once per profile. The ledger records completed migrations by their unique `(id, version)` pair (`version` is an integer `>= 1`).
+Migrations run **before** operation reconciliation and execute at most once per profile. The ledger records each completed migration by its unique `(id, version)` pair (`version` is an integer `>= 1`).
 
 Every migration specifies `id`, `version`, `target` (which must exist in `targets`), `kind`, and `params`.
 
@@ -228,16 +228,16 @@ The reconciler keeps target files, theme files, and its own ledger consistent ac
 
 ### Two-phase commit protocol
 
-1. **Plan and stage (Phase 1):** Read the ledger and every referenced target file with `O_NOFOLLOW` and `S_ISREG`. Compute all migrations, operation updates, retirements, theme copies, and the next ledger state in memory. Write each modified target file, theme file, and the next ledger to a unique staged file (`.iced-t3-stage.<token>.<index>`) in its destination directory with exact target permissions (`0600` or `0644`), and `fsync` each staged file. Write the commit journal to `.iced-t3-commit.<token>.tmp`, replace it atomically into `.iced-t3-commit.json`, and `fsync` `<stateDir>`.
+1. **Plan and stage (Phase 1):** Read the ledger and every referenced target file with `O_NOFOLLOW` and `S_ISREG`. Compute all migrations, operation updates, retirements, theme copies, and the next ledger in memory. Write each modified target file, theme file, and the next ledger to a unique staged file (`.iced-t3-stage.<token>.<index>`) in its destination directory with the target permissions (`0600` or `0644`), then `fsync` each staged file. Write the commit journal to `.iced-t3-commit.<token>.tmp`, rename it atomically to `.iced-t3-commit.json`, and `fsync` `<stateDir>`.
 2. **Commit and finalize (Phase 2):** Replace each staged target and theme file into place with `os.replace`, `fsync` each affected directory, and apply pre-ledger theme removals. Replace the staged ledger into `<stateDir>/.iced-t3-ledger.json`, `fsync` `<stateDir>`, apply post-ledger legacy removals, and unlink `.iced-t3-commit.json`.
-3. **Crash recovery:** If a crash happens before `.iced-t3-commit.json` is written, only unreferenced staged files remain and the next run cleans them up safely. If a crash happens after `.iced-t3-commit.json` is written, the next run validates `.iced-t3-commit.json`, rolls forward any remaining replacements or removals, and commits the ledger before starting a new pass.
+3. **Crash recovery:** If a crash occurs before the reconciler writes `.iced-t3-commit.json`, only unreferenced staged files remain, and the next run cleans them up. If a crash occurs after `.iced-t3-commit.json` is in place, the next run validates the journal, rolls forward any remaining replacements or removals, and commits the ledger before starting a new pass.
 
 ### Ledger state schema (`<stateDir>/.iced-t3-ledger.json`, mode `0600`)
 
 ```json
 {
   "schemaVersion": 1,
-  "runtimeVersion": "0.1.16",
+  "runtimeVersion": "0.1.17",
   "targets": {
     "serverSettings": {
       "relativePath": "settings.json",
@@ -297,4 +297,4 @@ Key ledger invariants:
 
 ## 11. Security Invariant
 
-Credentials, API keys, server passwords, OAuth client secrets, agent tokens, and secret environment variables or headers **must never** appear in raw manifests, compiled manifests, Nix store outputs, reconciler ledgers, commit journals, or logs. Nix modules and `t3-oracle` reject plaintext secrets at evaluation and build time. The reconciler also never prints setting values to stdout or stderr.
+Credentials, API keys, server passwords, OAuth secrets, agent tokens, and secret environment variables or headers **must never** appear in raw manifests, compiled manifests, outputs in `/nix/store`, reconciler ledgers, commit journals, or logs. Nix modules and `t3-oracle` reject plaintext secrets at evaluation and build time. The reconciler also never prints setting values to stdout or stderr.

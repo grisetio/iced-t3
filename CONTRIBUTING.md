@@ -6,31 +6,38 @@ Run these checks locally before pushing:
 
 ```sh
 just fmt
-just no-comments
-just test
-nix flake check
+just fast
+just check
 ```
+
+- `just fmt` formats all Nix files.
+- `just fast` runs `just lint` (formatting check, zero-comments check, `deadnix`, `statix`, `actionlint` with `shellcheck`, and `zizmor`) followed by a concise `just test`. Run `just test --verbose` for per-test output.
+- `just check` runs `nix flake check`.
 
 ## Code Rules
 
-- Keep code files free of comments (`.nix`, `.py`, `.sh`, `.yml`, `.yaml`, `Justfile`). Line-1 `#!` shebangs and files under `fixtures/` are exempt.
-- Keep default behavior strictly fork-independent. Gate fork-only options behind explicit opt-ins and checks for binary feature markers.
+- Keep code files free of comments (`.nix`, `.py`, `.sh`, `.bash`, `.zsh`, `.envrc`, `.yml`, `.yaml`, `Justfile`). Line-1 `#!` shebangs and files under `fixtures/` are exempt.
+- Keep default behavior strictly fork-independent. Gate fork-only options behind explicit opt-ins and checks for feature markers in the binary.
 - Never symlink `/nix/store` paths over writable T3 files on disk (`settings.json`, `desktop-settings.json`, `client-settings.json`, `keybindings.json`).
-- Keep credentials, tokens, and auth headers out of Nix store outputs, manifests, ledgers, and logs.
+- Keep credentials, tokens, and auth headers out of outputs in `/nix/store`, manifests, ledgers, and logs.
 
-## Automated T3 Code Bumps
+## Automated Updates
 
-`.github/workflows/bump-t3.yml` checks for a new upstream T3 Code release every 30 minutes. A read-only job pins and verifies the release, regenerates the compiled example manifests, and runs `nix flake check`. A separate job opens the pull request with a GitHub App installation token and enables squash auto-merge on it. The pull request merges once the four CI checks that the `main` ruleset requires all pass.
+### T3 Code Releases (`.github/workflows/bump-t3.yml`)
 
-Scheduled runs skip the bump when an open `chore/bump-t3` pull request already pins the same release on top of the current `main` with squash auto-merge enabled. When API digests are available, this check runs before any tarball download or Nix install. If the check fails or finds a mismatch, the run continues with the full bump.
+This workflow checks for a new upstream T3 Code release every 30 minutes. A read-only job pins and verifies the release, regenerates the compiled example manifests, and runs `nix flake check`. A separate job opens the pull request with a token from a GitHub App and enables squash auto-merge. The pull request merges once all four required checks on `main` pass.
 
-To pin a specific release, run the workflow manually and set the optional `tag` input (for example `v0.1.17`). Manual runs bypass open-PR deduplication.
+Scheduled runs skip the bump when an open `chore/bump-t3` pull request already pins the same release on top of the current `main` with squash auto-merge enabled. When digests from the GitHub API are available, this check runs before any tarball download or Nix install. If the check fails or finds a mismatch, the workflow continues with the full bump.
 
-Configure the App with contents and pull request write access on this repository, then set:
+To pin a specific release, trigger the workflow manually with the optional `tag` input (for example `v0.1.17`). Manual runs bypass deduplication for open pull requests.
 
-- `BUMP_APP_CLIENT_ID` as a repository variable holding the App client ID.
-- `BUMP_APP_PRIVATE_KEY` as a repository secret holding the App private key.
+Grant the GitHub App write access to contents and pull requests on this repository, then configure:
 
-Pull requests opened by the App trigger the regular CI workflow automatically without manual workflow approval, unlike pull requests opened with `GITHUB_TOKEN`.
+- `BUMP_APP_CLIENT_ID`: repository variable for the App's client ID.
+- `BUMP_APP_PRIVATE_KEY`: repository secret for the App's private key.
 
-`.github/dependabot.yml` opens one grouped pull request each week to update the pinned GitHub Actions, after a 7-day cooldown on new action releases.
+Pull requests opened by the App trigger CI automatically without manual approval, unlike pull requests opened with `GITHUB_TOKEN`.
+
+### GitHub Actions (`.github/dependabot.yml`)
+
+Dependabot opens one grouped pull request each week to update pinned GitHub Actions after a 7-day cooldown on new releases.
