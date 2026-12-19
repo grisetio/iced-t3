@@ -94,6 +94,7 @@ EXEMPT_EXTENSIONS = frozenset(
 )
 
 EXACT_NAME_LANG = {
+    ".envrc": "shell",
     "Justfile": "just",
     "justfile": "just",
     ".justfile": "just",
@@ -106,6 +107,8 @@ EXT_LANG = {
     ".py": "python",
     ".nix": "nix",
     ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
     ".rs": "rust",
     ".c": "c",
     ".h": "c",

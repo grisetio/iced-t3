@@ -4,13 +4,30 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 fmt:
     nix fmt
 
+[doc("Check the formatting of all Nix files")]
+fmt-check:
+    find . \( -name .git -o -name .work -o -name .direnv \) -prune -o -type f -name '*.nix' -exec nixfmt --check {} +
+
 [doc("Check source files for comments")]
 no-comments *args:
     python3 checks/no-comments/check_no_comments.py --root . {{args}}
 
-[doc("Run the Python unit tests and the comment checker tests")]
-test:
-    python3 -m unittest discover -s tests -v && python3 -m unittest discover -s checks/no-comments -v
+[doc("Lint GitHub Actions workflows")]
+workflow-lint:
+    actionlint && zizmor --offline --no-progress .github/workflows
+
+[doc("Check formatting, comments, Nix code, and workflows")]
+lint: fmt-check no-comments && workflow-lint
+    deadnix --fail .
+    statix check .
+
+[doc("Run Python tests in parallel (use --verbose for per-test output)")]
+test *args:
+    python3 tests/run.py {{args}}
+
+[doc("Run lint and Python tests")]
+fast *args: lint
+    python3 tests/run.py {{args}}
 
 [doc("Run all flake checks")]
 check:

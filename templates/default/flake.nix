@@ -43,7 +43,7 @@
               };
               programs.t3 = {
                 enable = true;
-                settings.default.branchNamePrefix = "t3";
+                settings.default.branchNamePrefix = "feat";
               };
             }
           ];

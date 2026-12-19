@@ -110,6 +110,7 @@
               pkgs.deadnix
               pkgs.statix
               pkgs.actionlint
+              pkgs.shellcheck
               pkgs.zizmor
             ];
           };
