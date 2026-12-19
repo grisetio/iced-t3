@@ -318,12 +318,17 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Upgrading T3 Code
 
-Update the pinned upstream runtime in `releases/upstream.json` and run the build-time checks:
+To bump the upstream runtime that `iced-t3` itself pins, run these steps inside this repository. `t3-bump` rewrites `releases/upstream.json`, and `just regenerate-examples` rebuilds `manifest/examples/minimal-compiled.json` and `manifest/examples/full-compiled.json` from the new `t3-runtime`. `nix flake check` fails if those files drift from the pinned runtime.
 
 ```sh
 nix run .#t3-bump
+just regenerate-examples
 nix flake check
 ```
+
+The scheduled `bump-t3.yml` workflow runs the same steps every day and opens a pull request when a new release appears.
+
+Downstream flakes that pin their own release (for example `releases/fork.json`) have no compiled example manifests. They run `nix run --inputs-from . iced-t3#t3-bump` with `--repo` and `--output` as shown below, then `nix flake check`.
 
 Useful `t3-bump` options:
 
@@ -332,7 +337,7 @@ Useful `t3-bump` options:
 - Pin a specific upstream tag or a fork release:
 
 ```sh
-nix run .#t3-bump -- \
+nix run --inputs-from . iced-t3#t3-bump -- \
   --repo owner/t3code \
   --tag v0.1.16-fork.42 \
   --output releases/fork.json

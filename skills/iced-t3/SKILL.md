@@ -58,5 +58,6 @@ Keep `freeze` and `adopt` distinct: `freeze` captures live edits from disk into 
 
 ### Upgrade T3 Code
 
-1. Run `nix run .#t3-bump` (or pass `--repo` and `--tag` for a fork release).
-2. Run `nix flake check` and update any retired or renamed keys reported with their `programs.t3.*` option path.
+1. Inside the `iced-t3` repository, run `nix run .#t3-bump`. In a downstream flake pinning a fork release, run `nix run --inputs-from . iced-t3#t3-bump -- --repo OWNER/NAME --tag TAG --output releases/fork.json`.
+2. When bumping `releases/upstream.json` inside the `iced-t3` repository, run `just regenerate-examples` to rebuild the compiled example manifests. Downstream flakes skip this step.
+3. Run `nix flake check` and update any retired or renamed keys reported with their `programs.t3.*` option path.
