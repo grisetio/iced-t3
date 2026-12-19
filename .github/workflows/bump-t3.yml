@@ -2,8 +2,13 @@ name: Bump T3 Code
 
 on:
   schedule:
-    - cron: "17 6 * * *"
-  workflow_dispatch: {}
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional upstream release tag to pin
+        required: false
+        type: string
 
 concurrency:
   group: bump-t3
@@ -17,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       changed: ${{ steps.bump.outputs.changed }}
       new_tag: ${{ steps.bump.outputs.new_tag }}
@@ -31,22 +37,137 @@ jobs:
         id: bump
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          status=0
-          python3 scripts/t3_bump.py --check --output releases/upstream.json || status=$?
-          case "$status" in
-            0)
+          tag_args=()
+          if [ -n "$INPUT_TAG" ]; then
+            tag_pattern='^[vV]?[0-9A-Za-z][0-9A-Za-z.+_-]*$'
+            if ! [[ "$INPUT_TAG" =~ $tag_pattern ]]; then
+              echo "refusing unsafe tag input: it must match ${tag_pattern}" >&2
+              exit 1
+            fi
+            tag_args=(--tag "$INPUT_TAG")
+          fi
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          python3 scripts/t3_bump.py "${tag_args[@]}" --output "$tmpdir/candidate.json"
+          if cmp -s "$tmpdir/candidate.json" releases/upstream.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            verdict=proceed
+            main_sha="$(git rev-parse HEAD)"
+            MAIN_SHA="$main_sha" CANDIDATE="$tmpdir/candidate.json" python3 -I - > "$tmpdir/verdict" <<'PY' || true
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API = "https://api.github.com"
+          BRANCH = "chore/bump-t3"
+          BASE = "main"
+          SHA = re.compile(r"[0-9a-f]{40}")
+
+
+          def log(message):
+              print(f"bump-t3 dedupe: {message}", file=sys.stderr)
+
+
+          class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect to {newurl}", headers, fp)
+
+
+          def get_json(path, query=None):
+              url = API + path
+              if query:
+                  url += "?" + urllib.parse.urlencode(query)
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "iced-t3-bump",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              request.add_unredirected_header("Authorization", f"Bearer {os.environ['GITHUB_TOKEN']}")
+              opener = urllib.request.build_opener(RefuseRedirect)
+              with opener.open(request, timeout=30) as response:
+                  return json.load(response)
+
+
+          def matches(base, pull, main_sha, candidate):
+              number = pull.get("number")
+              head = pull.get("head") or {}
+              head_sha = head.get("sha")
+              if head.get("ref") != BRANCH or (pull.get("base") or {}).get("ref") != BASE:
+                  log(f"pull request #{number} does not merge {BRANCH} into {BASE}")
+                  return False
+              auto_merge = pull.get("auto_merge")
+              merge_method = auto_merge.get("merge_method") if isinstance(auto_merge, dict) else None
+              if not isinstance(merge_method, str) or merge_method.lower() != "squash":
+                  log(f"pull request #{number} does not have squash auto-merge enabled")
+                  return False
+              if not isinstance(head_sha, str) or SHA.fullmatch(head_sha) is None:
+                  log(f"pull request #{number} has an invalid head SHA")
+                  return False
+              commit = get_json(f"{base}/commits/{head_sha}")
+              parents = [parent.get("sha") for parent in commit.get("parents") or []]
+              if parents != [main_sha]:
+                  log(f"pull request #{number} head {head_sha} has parents {parents}, not current {BASE} {main_sha}")
+                  return False
+              contents = get_json(f"{base}/contents/releases/upstream.json", {"ref": head_sha})
+              if contents.get("encoding") != "base64" or not isinstance(contents.get("content"), str):
+                  log(f"pull request #{number} returned releases/upstream.json without base64 content")
+                  return False
+              pinned = json.loads(base64.b64decode(contents["content"]).decode("utf-8"))
+              if pinned != candidate:
+                  log(f"pull request #{number} pins {pinned.get('tag')!r}, candidate pins {candidate.get('tag')!r}")
+                  return False
+              log(f"pull request #{number} already pins {candidate.get('tag')!r} on top of {BASE} {main_sha}")
+              return True
+
+
+          def is_duplicate():
+              owner, _, name = os.environ["GITHUB_REPOSITORY"].partition("/")
+              if not owner or not name or "/" in name:
+                  raise ValueError("GITHUB_REPOSITORY is not OWNER/NAME")
+              main_sha = os.environ["MAIN_SHA"]
+              if SHA.fullmatch(main_sha) is None:
+                  raise ValueError("MAIN_SHA is not a full commit SHA")
+              with open(os.environ["CANDIDATE"], encoding="utf-8") as handle:
+                  candidate = json.load(handle)
+              if not isinstance(candidate, dict):
+                  raise ValueError("candidate pin is not a JSON object")
+              base = f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(name, safe='')}"
+              pulls = get_json(f"{base}/pulls", {"state": "open", "head": f"{owner}:{BRANCH}", "base": BASE})
+              if not isinstance(pulls, list) or not pulls:
+                  log("no open bump pull request")
+                  return False
+              return any(matches(base, pull, main_sha, candidate) for pull in pulls if isinstance(pull, dict))
+
+
+          try:
+              duplicate = is_duplicate()
+          except Exception as exc:
+              log(f"check failed, continuing with the bump: {type(exc).__name__}: {exc}")
+              duplicate = False
+          print("duplicate" if duplicate else "proceed")
+          PY
+            verdict="$(cat "$tmpdir/verdict")"
+            if [ "$verdict" = "duplicate" ]; then
               echo "changed=false" >> "$GITHUB_OUTPUT"
               exit 0
-              ;;
-            1)
-              python3 scripts/t3_bump.py --verify-downloads --output releases/upstream.json
-              ;;
-            *)
-              echo "t3-bump --check failed with exit code ${status}" >&2
-              exit 1
-              ;;
-          esac
+            fi
+          fi
+          python3 scripts/t3_bump.py --verify-downloads "${tag_args[@]}" --output releases/upstream.json
           if git diff --quiet -- releases/upstream.json; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -191,6 +312,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Create pull request
+        id: cpr
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -210,3 +332,15 @@ jobs:
             - `t3-bump --verify-downloads` downloaded every platform tarball and verified its SHA-256 against the GitHub API digest when available.
             - `nix flake check` passed on `x86_64-linux` before this pull request was opened.
             - Full CI (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`) runs on this pull request.
+
+      - name: Enable auto-merge
+        if: steps.cpr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: |
+          method="$(gh pr view "$PR_NUMBER" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""')"
+          if [ "$method" != "SQUASH" ]; then
+            gh pr merge --auto --squash "$PR_NUMBER"
+          fi

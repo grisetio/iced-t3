@@ -326,7 +326,7 @@ just regenerate-examples
 nix flake check
 ```
 
-The scheduled `bump-t3.yml` workflow runs the same steps every day and opens a pull request when a new release appears.
+The scheduled `bump-t3.yml` workflow runs the same steps every 30 minutes. When a new release appears, it opens a pull request that auto-merges once all CI checks pass.
 
 Downstream flakes that pin their own release (for example `releases/fork.json`) have no compiled example manifests. They run `nix run --inputs-from . iced-t3#t3-bump` with `--repo` and `--output` as shown below, then `nix flake check`.
 
