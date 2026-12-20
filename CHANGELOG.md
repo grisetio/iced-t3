@@ -3,10 +3,10 @@
 ## Unreleased
 
 - **Pinned runtime update**: Bumped the pinned T3 Code runtime from `v0.1.16` to `v0.1.17` and regenerated the compiled example manifests.
-- **Automated updates**: Moved the bump workflow to a privilege-separated GitHub App that runs every 30 minutes, skips duplicate open pull requests, and enables squash auto-merge. Added weekly grouped Dependabot updates for pinned GitHub Actions.
-- **CI streamlining**: Removed `magic-nix-cache-action` from CI, added formatting and Nix lint checks to the `Fast checks` job, removed duplicate runs of the Python and oracle tests across Nix checks, and added a `packages` flake check.
-- **Local workflow and lint**: Added `fmt-check`, `lint`, `workflow-lint`, and `fast` recipes to `Justfile`, made `just test` concise by default (with `--verbose` for per-test output), added `shellcheck` to the dev shell, and extended the zero-comments checker to `.envrc`, `.bash`, and `.zsh`.
-- **Documentation and branding**: Added theme-aware logo assets to `README.md` and audited facts and prose across the documentation and agent skill.
+- **Automated updates**: Moved `bump-t3.yml` to a privilege-separated GitHub App that is scheduled every 30 minutes (GitHub may delay or skip scheduled runs), skips duplicate open pull requests, enables squash auto-merge, accepts an optional manual `tag` input, and delegates workflow helpers to `scripts/t3_bump_ci.py`. Added weekly grouped Dependabot updates for pinned GitHub Actions.
+- **CI streamlining**: Removed `magic-nix-cache-action` from CI, added formatting and Nix lint checks to `Fast checks`, skipped source lint checks in matrix jobs already covered by `Fast checks`, removed duplicate runs of the Python and oracle tests across Nix checks, added a `packages` flake check, and exported `checks.<system>.t3` from `templates/default`.
+- **Local workflow and lint**: Added `fmt-check`, `lint`, `workflow-lint`, and `fast` recipes to `Justfile` with consistent `--verbose` support and safe argument quoting, preserved exact exit statuses in `tests/run.py`, and added `shellcheck` to the dev shell. Extended and tightened `checks/no-comments/` to cover `.envrc`, `.bash`, `.zsh`, and workflow `run:` blocks, handle Nix identifier apostrophes, Nix line-1 shebangs, and Bash `[[ ... ]]` conditionals, narrow exemptions, and return nonzero errors on missing paths.
+- **Documentation and branding**: Added theme-aware logo assets to `README.md`, refreshed example manifest `source` paths, and audited factual accuracy and prose across the documentation and agent skill.
 
 ## v0.1.0 (2026-12-18)
 

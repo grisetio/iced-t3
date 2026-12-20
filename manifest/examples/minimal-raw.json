@@ -16,7 +16,7 @@
       "strategy": "atomic",
       "value": 30000,
       "retire": "removeKey",
-      "source": "programs.t3.settings.automaticGitFetchInterval"
+      "source": "programs.t3.settings.default.automaticGitFetchInterval"
     },
     {
       "id": "server.branchNamePrefix",
@@ -26,7 +26,7 @@
       "strategy": "atomic",
       "value": "t3",
       "retire": "removeKey",
-      "source": "programs.t3.settings.branchNamePrefix"
+      "source": "programs.t3.settings.enforce.branchNamePrefix"
     }
   ]
 }

@@ -533,7 +533,7 @@
         "codex"
       ],
       "retire": "removeEntryIfOwned",
-      "source": "programs.t3.providerInstances.codex",
+      "source": "programs.t3.providers.codex",
       "strategy": "recordEntry",
       "target": "serverSettings",
       "value": {
@@ -598,7 +598,7 @@
         "claudeAgent"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.providerInstances.claudeAgent",
+      "source": "programs.t3.providers.claudeAgent",
       "strategy": "leaves",
       "target": "serverSettings",
       "value": {
@@ -628,7 +628,7 @@
         "defaultModelSelection"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.settings.defaultModelSelection",
+      "source": "programs.t3.roles.default",
       "strategy": "atomic",
       "target": "serverSettings",
       "value": {
@@ -664,7 +664,7 @@
         "textGenerationModelSelection"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.settings.textGenerationModelSelection",
+      "source": "programs.t3.roles.textGeneration",
       "strategy": "atomic",
       "target": "serverSettings",
       "value": {
@@ -691,7 +691,7 @@
         "providerModelPreferences"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.settings.providerModelPreferences",
+      "source": "programs.t3.settings.default.providerModelPreferences",
       "strategy": "atomic",
       "target": "serverSettings",
       "value": null
@@ -734,7 +734,7 @@
         "storageCleanup"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.settings.storageCleanup",
+      "source": "programs.t3.settings.leaves.storageCleanup",
       "strategy": "leaves",
       "target": "serverSettings",
       "value": {
@@ -793,7 +793,7 @@
         "github.com"
       ],
       "retire": "removeEntryIfOwned",
-      "source": "programs.t3.settings.sourceControlHosts.\"github.com\"",
+      "source": "programs.t3.settings.default.sourceControlHosts.\"github.com\"",
       "strategy": "recordEntry",
       "target": "serverSettings",
       "value": {
@@ -812,7 +812,7 @@
         "disabledSkills"
       ],
       "retire": "removeOwnedMembers",
-      "source": "programs.t3.settings.disabledSkills",
+      "source": "programs.t3.settings.setMembers.disabledSkills",
       "strategy": "setMembers",
       "target": "serverSettings",
       "value": [
@@ -832,7 +832,7 @@
         "sidebarAutoSettleAfterDays"
       ],
       "retire": "none",
-      "source": "programs.t3.seedSettings.sidebarAutoSettleAfterDays",
+      "source": "programs.t3.settings.seedOnce.sidebarAutoSettleAfterDays",
       "strategy": "atomic",
       "target": "serverSettings",
       "value": 7
@@ -847,7 +847,7 @@
         "confirmQuit"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.desktopSettings.confirmQuit",
+      "source": "programs.t3.desktopSettings.default.confirmQuit",
       "strategy": "atomic",
       "target": "desktopSettings",
       "value": "hold"
@@ -862,7 +862,7 @@
         "timestampFormat"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.clientSettings.timestampFormat",
+      "source": "programs.t3.clientSettings.default.timestampFormat",
       "strategy": "atomic",
       "target": "clientSettings",
       "value": "24-hour"
@@ -880,7 +880,7 @@
       "mode": "default",
       "path": [],
       "retire": "removeOwnedMembers",
-      "source": "programs.t3.keybindings",
+      "source": "programs.t3.keybindings.default",
       "strategy": "keybindingRules",
       "target": "keybindings",
       "value": [

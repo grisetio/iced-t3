@@ -122,6 +122,10 @@ in
     assert valid homes.default;
     assert valid homes.${system};
     assert homes.${system}.activationPackage.system == system;
+    assert outputs ? checks.${system}.t3;
+    assert
+      outputs.checks.${system}.t3.drvPath == homes.${system}.config.programs.t3.compiledManifest.drvPath;
+    assert outputs.checks.${system}.t3.system == system;
     pkgs.runCommand "iced-t3-template-eval" { } ''
       touch "$out"
     '';
@@ -202,11 +206,30 @@ in
           python3 -m unittest tests/${cliTests}
         )
 
-        test -f "$SKILL_DIR/SKILL.md"
-        test "$(head -n 1 "$SKILL_DIR/SKILL.md")" = "---"
-        frontmatter="$(sed -n '2,/^---$/p' "$SKILL_DIR/SKILL.md")"
-        grep -q '^name: iced-t3$' <<<"$frontmatter"
-        grep -q '^description: .' <<<"$frontmatter"
+        python3 - "$SKILL_DIR/SKILL.md" ./src/skills <<'PY'
+        import re, sys
+        from pathlib import Path
+
+        skill, skills_root = Path(sys.argv[1]), Path(sys.argv[2])
+        text = skill.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        assert lines and lines[0] == "---", f"{skill}: line 1 must be ---"
+        assert "---" in lines[1:], f"{skill}: frontmatter is not closed by a second ---"
+        frontmatter = lines[1:lines.index("---", 1)]
+        for line in frontmatter:
+            assert re.match(r"[A-Za-z][A-Za-z0-9_-]*: \S", line), f"{skill}: frontmatter line is not a single-line key: {line!r}"
+        fields = dict(line.split(": ", 1) for line in frontmatter)
+        assert len(fields) == len(frontmatter), f"{skill}: duplicate frontmatter keys"
+        name = fields.get("name")
+        assert name == "iced-t3", f"{skill}: name must be iced-t3, got {name!r}"
+        source = skills_root / name / "SKILL.md"
+        assert source.is_file(), f"{skill}: name {name!r} does not match a directory under skills/"
+        assert source.read_text(encoding="utf-8") == text, f"{skill}: packaged skill differs from {source}"
+        description = fields.get("description", "")
+        assert re.match(r"Use (when|to) \S", description), (
+            f"{skill}: description must be one line starting with 'Use when ' or 'Use to ': {description!r}"
+        )
+        PY
 
         standalone="$(mktemp -d)"
         for module in cli reconciler scripts; do

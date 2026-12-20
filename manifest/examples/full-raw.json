@@ -44,7 +44,7 @@
         }
       },
       "retire": "removeEntryIfOwned",
-      "source": "programs.t3.providerInstances.codex"
+      "source": "programs.t3.providers.codex"
     },
     {
       "id": "server.providerInstances.claudeAgent",
@@ -60,7 +60,7 @@
         }
       },
       "retire": "removeKey",
-      "source": "programs.t3.providerInstances.claudeAgent"
+      "source": "programs.t3.providers.claudeAgent"
     },
     {
       "id": "server.defaultModelSelection",
@@ -79,7 +79,7 @@
         ]
       },
       "retire": "removeKey",
-      "source": "programs.t3.settings.defaultModelSelection"
+      "source": "programs.t3.roles.default"
     },
     {
       "id": "server.textGenerationModelSelection",
@@ -98,7 +98,7 @@
         ]
       },
       "retire": "removeKey",
-      "source": "programs.t3.settings.textGenerationModelSelection"
+      "source": "programs.t3.roles.textGeneration"
     },
     {
       "id": "server.providerModelPreferences",
@@ -108,7 +108,7 @@
       "strategy": "atomic",
       "value": null,
       "retire": "removeKey",
-      "source": "programs.t3.settings.providerModelPreferences"
+      "source": "programs.t3.settings.default.providerModelPreferences"
     },
     {
       "id": "server.storageCleanup",
@@ -121,7 +121,7 @@
         "worktreeOnMerge": false
       },
       "retire": "removeKey",
-      "source": "programs.t3.settings.storageCleanup"
+      "source": "programs.t3.settings.leaves.storageCleanup"
     },
     {
       "id": "server.mcpServers.github",
@@ -151,7 +151,7 @@
         "provider": "github"
       },
       "retire": "removeEntryIfOwned",
-      "source": "programs.t3.settings.sourceControlHosts.\"github.com\""
+      "source": "programs.t3.settings.default.sourceControlHosts.\"github.com\""
     },
     {
       "id": "server.disabledSkills",
@@ -161,7 +161,7 @@
       "strategy": "setMembers",
       "value": ["example-skill"],
       "retire": "removeOwnedMembers",
-      "source": "programs.t3.settings.disabledSkills"
+      "source": "programs.t3.settings.setMembers.disabledSkills"
     },
     {
       "id": "server.sidebarAutoSettleAfterDays",
@@ -171,7 +171,7 @@
       "strategy": "atomic",
       "value": 7,
       "retire": "none",
-      "source": "programs.t3.seedSettings.sidebarAutoSettleAfterDays"
+      "source": "programs.t3.settings.seedOnce.sidebarAutoSettleAfterDays"
     },
     {
       "id": "desktop.confirmQuit",
@@ -181,7 +181,7 @@
       "strategy": "atomic",
       "value": "hold",
       "retire": "removeKey",
-      "source": "programs.t3.desktopSettings.confirmQuit"
+      "source": "programs.t3.desktopSettings.default.confirmQuit"
     },
     {
       "id": "client.timestampFormat",
@@ -191,7 +191,7 @@
       "strategy": "atomic",
       "value": "24-hour",
       "retire": "removeKey",
-      "source": "programs.t3.clientSettings.timestampFormat"
+      "source": "programs.t3.clientSettings.default.timestampFormat"
     },
     {
       "id": "keybindings.defaults",
@@ -206,7 +206,7 @@
         }
       ],
       "retire": "removeOwnedMembers",
-      "source": "programs.t3.keybindings"
+      "source": "programs.t3.keybindings.default"
     }
   ],
   "themes": {},

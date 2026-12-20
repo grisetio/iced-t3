@@ -39,23 +39,23 @@ SKIP_DIRS = frozenset(
         ".agents",
         "__pycache__",
         "node_modules",
-        "target",
         ".venv",
-        "fixtures",
     }
 )
+
+FIXTURE_ROOT = "tests"
+FIXTURE_DIR = "fixtures"
 
 EXEMPT_BASENAMES = frozenset(
     {
         ".gitignore",
         ".gitattributes",
+        ".editorconfig",
         ".terraform.lock.hcl",
         "LICENSE",
         "COPYING",
     }
 )
-
-EXEMPT_BASENAME_PREFIXES = ("LICENSE.", "COPYING.")
 
 EXEMPT_EXTENSIONS = frozenset(
     {
@@ -105,26 +105,43 @@ EXACT_NAME_LANG = {
 
 EXT_LANG = {
     ".py": "python",
+    ".pyi": "python",
     ".nix": "nix",
     ".sh": "shell",
     ".bash": "shell",
     ".zsh": "shell",
+    ".ksh": "shell",
+    ".dash": "shell",
+    ".fish": "shell",
+    ".just": "just",
     ".rs": "rust",
     ".c": "c",
     ".h": "c",
+    ".cc": "c",
+    ".cpp": "c",
+    ".cxx": "c",
+    ".hpp": "c",
     ".m": "c",
+    ".go": "go",
     ".lua": "lua",
     ".js": "js",
     ".mjs": "js",
+    ".cjs": "js",
+    ".jsx": "js",
+    ".ts": "js",
+    ".mts": "js",
+    ".cts": "js",
+    ".tsx": "js",
     ".tf": "hcl",
     ".hcl": "hcl",
     ".el": "elisp",
-    ".kbd": "kanata",
     ".yaml": "yaml",
     ".yml": "yaml",
-    ".winget": "yaml",
     ".toml": "toml",
 }
+
+WORKFLOW_DIR = (".github", "workflows")
+WORKFLOW_EXTENSIONS = frozenset({".yml", ".yaml"})
 
 SHEBANG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^#!\s*/\S*(?:env\s+(?:-\S+\s+)*)?(?:ba|z|da|a|k)?sh\b"), "shell"),
@@ -133,8 +150,14 @@ SHEBANG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^#!\s*/\S*(?:env\s+(?:-\S+\s+)*)?lua[0-9.]*\b"), "lua"),
 )
 
-SOPS_ENC_RE = re.compile(r"ENC\[AES256_GCM,")
-SOPS_KEY_RE = re.compile(r"^sops:\s*$", re.MULTILINE)
+REMEDIATION_HINT = (
+    "no-comments: remove these comments. Express intent in names, types, docstrings, "
+    "lints, tests, or commit messages instead."
+)
+
+
+class ScanError(Exception):
+    """Raised when a file contains code the checker cannot scan reliably."""
 
 
 class LineIndex:
@@ -164,36 +187,41 @@ def preview_comment(raw: str) -> str:
     return compact
 
 
-def is_sops_encrypted_path(rel_parts: tuple[str, ...]) -> bool:
-    if not rel_parts:
-        return False
-    name = rel_parts[-1].lower()
-    if not (name.endswith(".yaml") or name.endswith(".yml")):
-        return False
-    return "secrets" in rel_parts[:-1]
+def is_fixture_path(rel_path: Path) -> bool:
+    parts = rel_path.parts
+    return len(parts) > 2 and parts[0] == FIXTURE_ROOT and FIXTURE_DIR in parts[1:-1]
 
 
-def is_sops_encrypted_content(text: str) -> bool:
-    return bool(SOPS_KEY_RE.search(text) and SOPS_ENC_RE.search(text))
+def is_workflow_path(rel_path: Path) -> bool:
+    parts = rel_path.parts
+    return (
+        len(parts) >= 3
+        and parts[-3:-1] == WORKFLOW_DIR
+        and rel_path.suffix.lower() in WORKFLOW_EXTENSIONS
+    )
 
 
 def is_exempt_path(rel_path: Path) -> bool:
-    parts = rel_path.parts
-    if is_sops_encrypted_path(parts):
+    if is_fixture_path(rel_path):
         return True
-    if any(part in SKIP_DIRS for part in parts[:-1]):
+    if any(part in SKIP_DIRS for part in rel_path.parts[:-1]):
         return True
-    name = rel_path.name
-    if name in EXEMPT_BASENAMES:
+    if rel_path.name in EXEMPT_BASENAMES:
         return True
-    if any(name.startswith(prefix) for prefix in EXEMPT_BASENAME_PREFIXES):
-        return True
-    if name == "result" or name.startswith("result-"):
-        return True
-    ext = rel_path.suffix.lower()
-    if ext in EXEMPT_EXTENSIONS:
-        return True
-    return False
+    return rel_path.suffix.lower() in EXEMPT_EXTENSIONS
+
+
+def account_for(path: Path, rel_path: Path) -> str | None:
+    """Return why a file is handled: fixture, non-code, or its scanner language.
+
+    None means the file is neither scanned nor explicitly exempt, so a new code
+    format would be silently ignored until it is classified here.
+    """
+    if is_fixture_path(rel_path):
+        return "fixture"
+    if is_exempt_path(rel_path):
+        return "non-code"
+    return classify_file(path, rel_path)
 
 
 def detect_shebang_lang(first_line: str) -> str | None:
@@ -208,6 +236,8 @@ def detect_shebang_lang(first_line: str) -> str | None:
 def classify_file(path: Path, rel_path: Path) -> str | None:
     if is_exempt_path(rel_path):
         return None
+    if is_workflow_path(rel_path):
+        return "workflow"
     name = rel_path.name
     if name in EXACT_NAME_LANG:
         return EXACT_NAME_LANG[name]
@@ -259,11 +289,18 @@ def scan_python(text: str, allow_shebang: bool = True) -> list[CommentSpan]:
     return spans
 
 
-def scan_nix(text: str) -> list[CommentSpan]:
+NIX_IDENT_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+NIX_IDENT_CHARS = NIX_IDENT_START | frozenset("0123456789'-")
+
+
+def scan_nix(text: str, allow_shebang: bool = True) -> list[CommentSpan]:
     lines = LineIndex(text)
     spans: list[CommentSpan] = []
     n = len(text)
     i = 0
+    if allow_shebang and text.startswith("#!"):
+        nl = text.find("\n")
+        i = n if nl == -1 else nl + 1
     stack: list[str] = ["code"]
 
     while i < n:
@@ -280,6 +317,10 @@ def scan_nix(text: str) -> list[CommentSpan]:
                 end = text.find("*/", i + 2)
                 i = n if end == -1 else end + 2
                 spans.append(make_span(text, lines, start, i))
+            elif ch in NIX_IDENT_START:
+                i += 1
+                while i < n and text[i] in NIX_IDENT_CHARS:
+                    i += 1
             elif ch == '"':
                 stack.append("dq")
                 i += 1
@@ -525,6 +566,42 @@ def _scan_shell_backtick(
     return i
 
 
+def _skip_shell_regex_operand(
+    text: str, pos: int, lines: LineIndex, spans: list[CommentSpan]
+) -> int:
+    n = len(text)
+    i = pos
+    depth = 0
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n" and depth == 0:
+            return i
+        if ch == "\\" and i + 1 < n:
+            i += 2
+        elif ch == "'":
+            end = text.find("'", i + 1)
+            i = n if end == -1 else end + 1
+        elif ch == '"':
+            i = _scan_shell_dq(text, i + 1, lines, spans)
+        elif text.startswith("$((", i):
+            i = _skip_shell_arith(text, i + 3)
+        elif text.startswith("${", i):
+            i = _skip_shell_param_expansion(text, i + 2, lines, spans)
+        elif text.startswith("$(", i):
+            i = _scan_shell_region(text, i + 2, lines, spans, stop_char=")")
+        elif ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            if depth == 0:
+                return i
+            depth -= 1
+            i += 1
+        else:
+            i += 1
+    return n
+
+
 def _scan_shell_region(
     text: str,
     pos: int,
@@ -559,7 +636,7 @@ def _scan_shell_region(
                 word_start = False
             continue
 
-        if ch == "#" and word_start and not in_double_bracket:
+        if ch == "#" and word_start:
             start = i
             nl = text.find("\n", i)
             i = n if nl == -1 else nl
@@ -632,6 +709,19 @@ def _scan_shell_region(
         ):
             in_double_bracket = True
             i += 2
+            word_start = False
+            continue
+
+        if (
+            in_double_bracket
+            and word_start
+            and text.startswith("=~", i)
+            and (i + 2 == n or text[i + 2] in " \t")
+        ):
+            i += 2
+            while i < n and text[i] in " \t":
+                i += 1
+            i = _skip_shell_regex_operand(text, i, lines, spans)
             word_start = False
             continue
 
@@ -813,7 +903,7 @@ def scan_rust(text: str) -> list[CommentSpan]:
     return spans
 
 
-def scan_c(text: str) -> list[CommentSpan]:
+def scan_c(text: str, backtick_raw: bool = False) -> list[CommentSpan]:
     lines = LineIndex(text)
     spans: list[CommentSpan] = []
     n = len(text)
@@ -821,6 +911,11 @@ def scan_c(text: str) -> list[CommentSpan]:
 
     while i < n:
         ch = text[i]
+        if backtick_raw and ch == "`":
+            end = text.find("`", i + 1)
+            i = n if end == -1 else end + 1
+            continue
+
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
             start = i
             i += 2
@@ -889,6 +984,10 @@ def scan_c(text: str) -> list[CommentSpan]:
         i += 1
 
     return spans
+
+
+def scan_go(text: str) -> list[CommentSpan]:
+    return scan_c(text, backtick_raw=True)
 
 
 def _match_lua_long_bracket(text: str, pos: int) -> tuple[int, int] | None:
@@ -1289,54 +1388,6 @@ def scan_elisp(text: str) -> list[CommentSpan]:
     return spans
 
 
-def scan_kanata(text: str) -> list[CommentSpan]:
-    lines = LineIndex(text)
-    spans: list[CommentSpan] = []
-    n = len(text)
-    i = 0
-
-    while i < n:
-        ch = text[i]
-        if ch == ";" and i + 1 < n and text[i + 1] == ";":
-            start = i
-            nl = text.find("\n", i + 2)
-            i = n if nl == -1 else nl
-            spans.append(make_span(text, lines, start, i))
-            continue
-
-        if ch == "#" and i + 1 < n and text[i + 1] == "|":
-            start = i
-            i += 2
-            depth = 1
-            while i < n and depth > 0:
-                if text.startswith("#|", i):
-                    depth += 1
-                    i += 2
-                elif text.startswith("|#", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            spans.append(make_span(text, lines, start, i))
-            continue
-
-        if ch == '"':
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i = min(n, i + 2)
-                elif text[i] == '"':
-                    i += 1
-                    break
-                else:
-                    i += 1
-            continue
-
-        i += 1
-
-    return spans
-
-
 YAML_BLOCK_HEADER_RE = re.compile(
     r"[ \t]*(?:[+-]?[1-9]?|[1-9]?[+-]?)[ \t]*(#[^\n]*)?(?:\r?\n|$)"
 )
@@ -1373,6 +1424,58 @@ def _yaml_can_start_quoted_scalar(
         if text[k] in "&!":
             return True
     return False
+
+
+def _yaml_block_header(
+    text: str, pos: int
+) -> tuple[tuple[int, int] | None, int, int] | None:
+    m = YAML_BLOCK_HEADER_RE.match(text, pos + 1)
+    if m is None:
+        return None
+    explicit_indent = 0
+    for c in text[pos + 1 : m.end()]:
+        if c in "123456789":
+            explicit_indent = int(c)
+            break
+        if c in "#\r\n":
+            break
+    comment = (m.start(1), m.end(1)) if m.group(1) is not None else None
+    return comment, m.end(), explicit_indent
+
+
+def _yaml_block_body(
+    text: str, pos: int, parent_indent: int, explicit_indent: int
+) -> tuple[int, int | None]:
+    n = len(text)
+    content_indent = parent_indent + explicit_indent if explicit_indent else None
+    i = pos
+    while i < n:
+        nl = text.find("\n", i)
+        line_end = n if nl == -1 else nl
+        if text[i:line_end].strip(" \t\r") == "":
+            i = n if nl == -1 else nl + 1
+            continue
+        cur_indent = _yaml_line_indent(text, i)
+        if content_indent is None:
+            if cur_indent <= parent_indent:
+                break
+            content_indent = cur_indent
+        if cur_indent < content_indent:
+            break
+        i = n if nl == -1 else nl + 1
+    return i, content_indent
+
+
+def _yaml_block_parent_indent(text: str, line_start: int) -> int:
+    nl = text.find("\n", line_start)
+    line = text[line_start : len(text) if nl == -1 else nl].rstrip("\r")
+    m = YAML_LINE_RE.match(line)
+    if m is None:
+        return _yaml_line_indent(text, line_start)
+    indent = len(m.group("indent"))
+    if YAML_KEY_RE.match(m.group("rest")) is not None:
+        return indent + len(m.group("dashes"))
+    return indent
 
 
 def scan_yaml(text: str) -> list[CommentSpan]:
@@ -1445,51 +1548,428 @@ def scan_yaml(text: str) -> list[CommentSpan]:
             and ch in "|>"
             and (i == 0 or text[i - 1] in " \t\n:-?")
         ):
-            m = YAML_BLOCK_HEADER_RE.match(text, i + 1)
-            if m is not None:
-                indicator_part = text[i + 1 : m.end()]
-                explicit_indent = 0
-                for c in indicator_part:
-                    if c in "123456789":
-                        explicit_indent = int(c)
-                        break
-                    if c in "#\r\n":
-                        break
-                if m.group(1) is not None:
-                    c_start = m.start(1)
-                    c_end = m.end(1)
-                    spans.append(make_span(text, lines, c_start, c_end))
-                parent_indent = _yaml_line_indent(text, line_start)
-                content_indent = (
-                    parent_indent + explicit_indent if explicit_indent else None
+            header = _yaml_block_header(text, i)
+            if header is not None:
+                comment, body_start, explicit_indent = header
+                if comment is not None:
+                    spans.append(make_span(text, lines, comment[0], comment[1]))
+                i, _ = _yaml_block_body(
+                    text, body_start, _yaml_block_parent_indent(text, line_start), explicit_indent
                 )
-                i = m.end()
                 line_start = i
-                while i < n:
-                    nl = text.find("\n", i)
-                    line_end = n if nl == -1 else nl
-                    raw_line = text[i:line_end]
-                    stripped = raw_line.rstrip("\r")
-                    if stripped.strip(" \t") == "":
-                        i = n if nl == -1 else nl + 1
-                        line_start = i
-                        continue
-                    cur_indent = _yaml_line_indent(text, i)
-                    if content_indent is None:
-                        if cur_indent > parent_indent:
-                            content_indent = cur_indent
-                        else:
-                            break
-                    if cur_indent >= content_indent:
-                        i = n if nl == -1 else nl + 1
-                        line_start = i
-                    else:
-                        break
                 continue
 
         i += 1
 
     return spans
+
+
+@dataclass(frozen=True)
+class YamlEntry:
+    line: int
+    indent: int
+    col: int
+    item: bool
+    key: str | None
+    value: str
+    scalar_value: str
+    body: tuple[str, tuple[int, ...]] | None
+
+
+YAML_LINE_RE = re.compile(r"(?P<indent> *)(?P<dashes>(?:-(?: +|$))*)(?P<rest>.*)")
+YAML_KEY_RE = re.compile(
+    r"""(?P<key><<|[A-Za-z0-9_][A-Za-z0-9_.-]*|"[^"\n]*"|'[^'\n]*')[ \t]*:(?=[ \t]|$)"""
+)
+YAML_NODE_PROP_RE = re.compile(r"(?:&[^\s\[\]{},]+|!(?:<[^>]+>|[^\s\[\]{},]*))[ \t]*")
+YAML_PLAIN_COMMENT_RE = re.compile(r"[ \t]#")
+YAML_DQ_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}
+WORKFLOW_SHELL_LANGS = {
+    "bash": "shell",
+    "sh": "shell",
+    "zsh": "shell",
+    "ksh": "shell",
+    "dash": "shell",
+    "python": "python",
+}
+WORKFLOW_RUN_SCANNERS: dict[str, Callable[..., list[CommentSpan]]] = {
+    "shell": scan_shell,
+    "python": scan_python,
+}
+
+
+def _yaml_unquote(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        return raw[1:-1]
+    return raw
+
+
+def _yaml_strip_props(line: str, rel: int) -> tuple[int, str]:
+    while rel < len(line):
+        pm = YAML_NODE_PROP_RE.match(line, rel)
+        if pm is None:
+            break
+        rel = pm.end()
+    return rel, line[rel:]
+
+
+def _yaml_block_text(
+    text: str, start: int, end: int, content_indent: int | None
+) -> tuple[str, tuple[int, ...]]:
+    chars: list[str] = []
+    offsets: list[int] = []
+    i = start
+    while i < end:
+        nl = text.find("\n", i, end)
+        line_end = end if nl == -1 else nl
+        body_start = min(line_end, i + (content_indent or 0))
+        for j in range(body_start, line_end):
+            chars.append(text[j])
+            offsets.append(j)
+        if nl != -1:
+            chars.append("\n")
+            offsets.append(nl)
+        i = line_end + 1
+    return "".join(chars), tuple(offsets)
+
+
+def _yaml_quoted_text(text: str, pos: int) -> tuple[str, tuple[int, ...], int]:
+    n = len(text)
+    quote = text[pos]
+    chars: list[str] = []
+    offsets: list[int] = []
+    i = pos + 1
+    while i < n:
+        ch = text[i]
+        if ch == quote:
+            if quote == "'" and i + 1 < n and text[i + 1] == "'":
+                chars.append("'")
+                offsets.append(i)
+                i += 2
+                continue
+            return "".join(chars), tuple(offsets), i + 1
+        if quote == '"' and ch == "\\" and i + 1 < n:
+            esc = text[i + 1]
+            if esc == "\n":
+                i += 2
+            elif esc == "\r" and text.startswith("\r\n", i + 1):
+                i += 3
+            else:
+                chars.append(YAML_DQ_ESCAPES.get(esc, esc))
+                offsets.append(i)
+                i += 2
+            continue
+        chars.append(ch)
+        offsets.append(i)
+        i += 1
+    return "".join(chars), tuple(offsets), n
+
+
+def _yaml_plain_text(
+    text: str, start: int, line_end: int, col: int
+) -> tuple[tuple[str, tuple[int, ...]], int]:
+    n = len(text)
+    first = text[start:line_end].rstrip("\r")
+    cm = YAML_PLAIN_COMMENT_RE.search(first)
+    first_limit = len(first) if cm is None else cm.start()
+    chars: list[str] = [first[k] for k in range(first_limit)]
+    offsets: list[int] = [start + k for k in range(first_limit)]
+    next_i = n if line_end == n else line_end + 1
+    if cm is not None:
+        return ("".join(chars), tuple(offsets)), next_i
+
+    pending_breaks: list[int] = [line_end] if line_end < n else []
+    cur = next_i
+    while cur < n:
+        nl = text.find("\n", cur)
+        cur_end = n if nl == -1 else nl
+        raw_line = text[cur:cur_end].rstrip("\r")
+        if raw_line.strip(" \t") == "":
+            if nl != -1:
+                pending_breaks.append(nl)
+            cur = n if nl == -1 else nl + 1
+            continue
+        cur_indent = _yaml_line_indent(text, cur)
+        if cur_indent <= col or raw_line[cur_indent:].startswith("#"):
+            break
+        if len(pending_breaks) <= 1:
+            chars.append(" ")
+            offsets.append(pending_breaks[0] if pending_breaks else cur)
+        else:
+            for brk in pending_breaks[1:]:
+                chars.append("\n")
+                offsets.append(brk)
+        pending_breaks = [nl] if nl != -1 else []
+        seg_start = cur + cur_indent
+        seg = raw_line[cur_indent:]
+        scm = YAML_PLAIN_COMMENT_RE.search(seg)
+        seg_limit = len(seg) if scm is None else scm.start()
+        for k in range(seg_limit):
+            chars.append(seg[k])
+            offsets.append(seg_start + k)
+        next_i = n if nl == -1 else nl + 1
+        if scm is not None:
+            break
+        cur = next_i
+    return ("".join(chars), tuple(offsets)), next_i
+
+
+def _yaml_entries(text: str) -> list[YamlEntry]:
+    lines = LineIndex(text)
+    entries: list[YamlEntry] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        nl = text.find("\n", i)
+        line_end = n if nl == -1 else nl
+        next_i = n if nl == -1 else nl + 1
+        line = text[i:line_end].rstrip("\r")
+        stripped = line.strip(" \t")
+        if not stripped or stripped.startswith("#"):
+            i = next_i
+            continue
+        m = YAML_LINE_RE.match(line)
+        indent = len(m.group("indent"))
+        col = indent + len(m.group("dashes"))
+        rest = m.group("rest")
+        key = None
+        value_rel = col
+        km = YAML_KEY_RE.match(rest)
+        if km is not None:
+            key = _yaml_unquote(km.group("key"))
+            value_rel = col + km.end()
+        while value_rel < len(line) and line[value_rel] in " \t":
+            value_rel += 1
+        value = line[value_rel:]
+        scalar_rel, scalar_val = _yaml_strip_props(line, value_rel)
+        scalar_off = i + scalar_rel
+        body = None
+        if scalar_val[:1] in ("|", ">"):
+            header = _yaml_block_header(text, scalar_off)
+            if header is not None:
+                _, body_start, explicit_indent = header
+                block_parent = col if key is not None else indent
+                body_end, content_indent = _yaml_block_body(
+                    text, body_start, block_parent, explicit_indent
+                )
+                body = _yaml_block_text(text, body_start, body_end, content_indent)
+                next_i = body_end
+        elif scalar_val[:1] in ("'", '"') and key is not None:
+            content, offsets, quote_end = _yaml_quoted_text(text, scalar_off)
+            body = (content, offsets)
+            if quote_end > line_end:
+                close_nl = text.find("\n", quote_end - 1)
+                next_i = n if close_nl == -1 else close_nl + 1
+        elif scalar_val and scalar_val[0] not in "{[*" and key is not None:
+            body, next_i = _yaml_plain_text(text, scalar_off, line_end, col)
+        entries.append(
+            YamlEntry(
+                line=lines.pos(i)[0],
+                indent=indent,
+                col=col,
+                item=bool(m.group("dashes")),
+                key=key,
+                value=value,
+                scalar_value=scalar_val,
+                body=body,
+            )
+        )
+        i = next_i
+    return entries
+
+
+def _yaml_children_range(entries: list[YamlEntry], parent_idx: int) -> tuple[int, int]:
+    parent_col = entries[parent_idx].col
+    lo = parent_idx + 1
+    hi = lo
+    while hi < len(entries):
+        entry = entries[hi]
+        if entry.indent <= parent_col and not (entry.item and entry.col > parent_col):
+            break
+        hi += 1
+    return lo, hi
+
+
+def _yaml_direct_entries(entries: list[YamlEntry], lo: int, hi: int) -> list[int]:
+    if lo >= hi:
+        return []
+    child_col = entries[lo].col
+    return [j for j in range(lo, hi) if entries[j].col == child_col and not entries[j].item]
+
+
+def _yaml_direct_child(entries: list[YamlEntry], lo: int, hi: int, key: str) -> int | None:
+    for j in _yaml_direct_entries(entries, lo, hi):
+        if entries[j].key == key:
+            return j
+    return None
+
+
+def _yaml_reject_unsupported_container(entry: YamlEntry, context: str) -> None:
+    if entry.scalar_value:
+        raise ScanError(
+            f"line {entry.line}: unsupported YAML syntax in {context}; use block mappings"
+        )
+
+
+def _yaml_require_block_mapping(
+    entries: list[YamlEntry], lo: int, hi: int, context: str
+) -> None:
+    if lo < hi and (entries[lo].item or entries[lo].key is None):
+        raise ScanError(
+            f"line {entries[lo].line}: unsupported YAML syntax in {context}; use block mappings"
+        )
+
+
+def _workflow_shell_value(entry: YamlEntry) -> str:
+    if entry.body is None:
+        raise ScanError(
+            f"line {entry.line}: unsupported shell value representation; use a plain, quoted, or block scalar"
+        )
+    return entry.body[0].strip()
+
+
+def _workflow_defaults_shell(entries: list[YamlEntry], lo: int, hi: int) -> str | None:
+    defaults_idx = _yaml_direct_child(entries, lo, hi, "defaults")
+    if defaults_idx is None:
+        return None
+    _yaml_reject_unsupported_container(entries[defaults_idx], "defaults")
+    d_lo, d_hi = _yaml_children_range(entries, defaults_idx)
+    _yaml_require_block_mapping(entries, d_lo, d_hi, "defaults")
+    if _yaml_direct_child(entries, d_lo, d_hi, "<<") is not None:
+        raise ScanError(
+            f"line {entries[defaults_idx].line}: unsupported YAML merge key in defaults"
+        )
+    run_idx = _yaml_direct_child(entries, d_lo, d_hi, "run")
+    if run_idx is None:
+        return None
+    _yaml_reject_unsupported_container(entries[run_idx], "defaults.run")
+    r_lo, r_hi = _yaml_children_range(entries, run_idx)
+    _yaml_require_block_mapping(entries, r_lo, r_hi, "defaults.run")
+    if _yaml_direct_child(entries, r_lo, r_hi, "<<") is not None:
+        raise ScanError(
+            f"line {entries[run_idx].line}: unsupported YAML merge key in defaults.run"
+        )
+    shell_idx = _yaml_direct_child(entries, r_lo, r_hi, "shell")
+    if shell_idx is None:
+        return None
+    return _workflow_shell_value(entries[shell_idx])
+
+
+def _workflow_lang_for_shell(shell: str, line: int) -> str:
+    program = shell.split()[0] if shell.split() else ""
+    name = re.sub(r"[0-9.]+$", "", program.rsplit("/", 1)[-1])
+    lang = WORKFLOW_SHELL_LANGS.get(name)
+    if lang is None:
+        raise ScanError(
+            f"line {line}: cannot scan run block for shell {shell!r}; "
+            "use bash, sh, or python, or teach check_no_comments.py this shell"
+        )
+    return lang
+
+
+def _workflow_step_keys(entries: list[YamlEntry], s: int, step_end: int) -> dict[str, int]:
+    head = entries[s]
+    if head.key is None:
+        if head.scalar_value:
+            raise ScanError(
+                f"line {head.line}: unsupported workflow step representation; use a block YAML mapping"
+            )
+        if s + 1 >= step_end:
+            return {}
+        _yaml_require_block_mapping(entries, s + 1, step_end, "workflow step")
+        step_col = entries[s + 1].col
+        indices = [
+            j
+            for j in range(s + 1, step_end)
+            if entries[j].col == step_col and not entries[j].item
+        ]
+    else:
+        step_col = head.col
+        indices = [s] + [
+            j
+            for j in range(s + 1, step_end)
+            if entries[j].col == step_col and not entries[j].item
+        ]
+    keys: dict[str, int] = {}
+    for j in indices:
+        if entries[j].key == "<<":
+            raise ScanError(
+                f"line {entries[j].line}: unsupported YAML merge key in workflow step"
+            )
+        if entries[j].key is not None:
+            keys[entries[j].key] = j
+    return keys
+
+
+def scan_workflow(text: str) -> list[CommentSpan]:
+    lines = LineIndex(text)
+    spans = scan_yaml(text)
+    entries = _yaml_entries(text)
+    if not entries:
+        return spans
+    if entries[0].key is None and entries[0].scalar_value[:1] in "{[*":
+        raise ScanError(
+            f"line {entries[0].line}: unsupported flow or aliased workflow root; use block YAML"
+        )
+    workflow_shell = _workflow_defaults_shell(entries, 0, len(entries))
+    jobs_idx = _yaml_direct_child(entries, 0, len(entries), "jobs")
+    if jobs_idx is None:
+        return spans
+    _yaml_reject_unsupported_container(entries[jobs_idx], "jobs")
+    jobs_lo, jobs_hi = _yaml_children_range(entries, jobs_idx)
+    _yaml_require_block_mapping(entries, jobs_lo, jobs_hi, "jobs")
+    for job_idx in _yaml_direct_entries(entries, jobs_lo, jobs_hi):
+        if entries[job_idx].key == "<<":
+            raise ScanError(
+                f"line {entries[job_idx].line}: unsupported YAML merge key in jobs"
+            )
+        _yaml_reject_unsupported_container(entries[job_idx], f"jobs.{entries[job_idx].key}")
+        job_lo, job_hi = _yaml_children_range(entries, job_idx)
+        _yaml_require_block_mapping(entries, job_lo, job_hi, f"jobs.{entries[job_idx].key}")
+        if _yaml_direct_child(entries, job_lo, job_hi, "<<") is not None:
+            raise ScanError(
+                f"line {entries[job_idx].line}: unsupported YAML merge key in job"
+            )
+        job_shell = _workflow_defaults_shell(entries, job_lo, job_hi)
+        steps_idx = _yaml_direct_child(entries, job_lo, job_hi, "steps")
+        if steps_idx is None:
+            continue
+        _yaml_reject_unsupported_container(entries[steps_idx], "steps")
+        steps_lo, steps_hi = _yaml_children_range(entries, steps_idx)
+        if steps_lo >= steps_hi:
+            continue
+        if not entries[steps_lo].item:
+            raise ScanError(
+                f"line {entries[steps_lo].line}: unsupported YAML syntax in steps; use a block sequence"
+            )
+        step_indent = entries[steps_lo].indent
+        step_starts = [
+            j
+            for j in range(steps_lo, steps_hi)
+            if entries[j].item and entries[j].indent == step_indent
+        ]
+        for pos, s in enumerate(step_starts):
+            step_end = step_starts[pos + 1] if pos + 1 < len(step_starts) else steps_hi
+            step_keys = _workflow_step_keys(entries, s, step_end)
+            if "run" not in step_keys:
+                continue
+            run_entry = entries[step_keys["run"]]
+            if "shell" in step_keys:
+                shell = _workflow_shell_value(entries[step_keys["shell"]])
+            else:
+                shell = job_shell or workflow_shell or "bash"
+            lang = _workflow_lang_for_shell(shell, run_entry.line)
+            if run_entry.body is None:
+                raise ScanError(
+                    f"line {run_entry.line}: unsupported workflow run representation; "
+                    "use a plain, quoted, or block scalar"
+                )
+            content, offsets = run_entry.body
+            scanner = WORKFLOW_RUN_SCANNERS[lang]
+            for sp in scanner(content, allow_shebang=False):
+                start = offsets[sp.start]
+                end = offsets[sp.end - 1] + 1 if sp.end > sp.start else start
+                spans.append(make_span(text, lines, start, end))
+    return sorted(spans, key=lambda sp: sp.start)
 
 
 def scan_toml(text: str) -> list[CommentSpan]:
@@ -1926,12 +2406,13 @@ SCANNERS: dict[str, Callable[[str], list[CommentSpan]]] = {
     "shell": scan_shell,
     "rust": scan_rust,
     "c": scan_c,
+    "go": scan_go,
     "lua": scan_lua,
     "js": scan_js,
     "hcl": scan_hcl,
     "elisp": scan_elisp,
-    "kanata": scan_kanata,
     "yaml": scan_yaml,
+    "workflow": scan_workflow,
     "toml": scan_toml,
     "make": scan_make,
     "just": scan_just,
@@ -1942,52 +2423,74 @@ def scan_text(lang: str, text: str) -> list[CommentSpan]:
     return SCANNERS[lang](text)
 
 
-def iter_candidate_files(
-    root: Path, explicit_paths: list[str], tracked_only: bool
-) -> list[tuple[Path, Path]]:
-    if explicit_paths:
-        results: list[tuple[Path, Path]] = []
-        for raw in explicit_paths:
-            p = Path(raw)
-            full = p if p.is_absolute() else (root / p)
-            if full.is_dir():
-                results.extend(iter_candidate_files(full, [], tracked_only=False))
-            elif full.is_file():
-                try:
-                    rel = full.resolve().relative_to(root.resolve())
-                except ValueError:
-                    rel = Path(p.name)
-                results.append((full, rel))
-        return results
+class InputError(Exception):
+    """Raised when the requested scan root or paths cannot be scanned."""
 
-    if tracked_only:
-        out = subprocess.check_output(
-            ["git", "-C", str(root), "ls-files", "-z"],
-        )
-        pairs: list[tuple[Path, Path]] = []
-        for raw_bytes in out.split(b"\x00"):
-            if not raw_bytes:
-                continue
-            rel = Path(raw_bytes.decode("utf-8"))
-            full = root / rel
-            if full.is_file() and not full.is_symlink():
-                pairs.append((full, rel))
-        return sorted(pairs, key=lambda pair: pair[1].as_posix())
 
-    pairs = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in SKIP_DIRS and d != "result" and not d.startswith("result-")
-        )
+def _relative_to_root(full: Path, root: Path, fallback: Path) -> Path:
+    try:
+        return full.resolve().relative_to(root.resolve())
+    except ValueError:
+        return full.relative_to(fallback) if full != fallback else Path(full.name)
+
+
+def _walk_files(base: Path, root: Path) -> list[tuple[Path, Path]]:
+    pairs: list[tuple[Path, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for fname in sorted(filenames):
             full = Path(dirpath) / fname
             if full.is_symlink():
                 continue
-            rel = full.relative_to(root)
-            pairs.append((full, rel))
-    return sorted(pairs, key=lambda pair: pair[1].as_posix())
+            pairs.append((full, _relative_to_root(full, root, base.parent)))
+    return pairs
+
+
+def git_tracked_files(root: Path) -> list[Path]:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise InputError(f"--tracked needs a git checkout at {root}: {exc}") from exc
+    return [Path(raw.decode("utf-8")) for raw in out.split(b"\x00") if raw]
+
+
+def iter_candidate_files(
+    root: Path, explicit_paths: list[str], tracked_only: bool
+) -> list[tuple[Path, Path]]:
+    if not root.is_dir():
+        raise InputError(f"root is not a directory: {root}")
+    tracked = set(git_tracked_files(root)) if tracked_only else None
+
+    if not explicit_paths:
+        if tracked is None:
+            pairs = _walk_files(root, root)
+        else:
+            pairs = [
+                (root / rel, rel)
+                for rel in tracked
+                if (root / rel).is_file() and not (root / rel).is_symlink()
+            ]
+        return sorted(pairs, key=lambda pair: pair[1].as_posix())
+
+    results: list[tuple[Path, Path]] = []
+    for raw in explicit_paths:
+        p = Path(raw)
+        full = p if p.is_absolute() else root / p
+        if full.is_dir():
+            items = _walk_files(full, root)
+        elif full.is_file():
+            items = [(full, _relative_to_root(full, root, full.parent))]
+        else:
+            raise InputError(f"path does not exist: {raw}")
+        if tracked is not None:
+            items = [item for item in items if item[1] in tracked]
+        results.extend(items)
+    return results
 
 
 def check_files(
@@ -2002,13 +2505,17 @@ def check_files(
         lang = classify_file(full, rel)
         if lang is None:
             continue
-        text = full.read_text(encoding="utf-8")
-        if lang == "yaml" and is_sops_encrypted_content(text):
-            continue
+        try:
+            text = full.read_text(encoding="utf-8")
+            spans = scan_text(lang, text)
+        except UnicodeDecodeError as exc:
+            raise ScanError(f"{rel.as_posix()}: not valid UTF-8: {exc}") from exc
+        except ScanError as exc:
+            raise ScanError(f"{rel.as_posix()}: {exc}") from exc
         checked += 1
         if verbose:
             print(f"checked [{lang}] {rel.as_posix()}")
-        for sp in scan_text(lang, text):
+        for sp in spans:
             hits.append(
                 CommentHit(
                     path=rel.as_posix(),
@@ -2047,12 +2554,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
-    checked, hits = check_files(
-        root=root,
-        explicit_paths=args.paths,
-        tracked_only=args.tracked,
-        verbose=args.verbose,
-    )
+    try:
+        checked, hits = check_files(
+            root=root,
+            explicit_paths=args.paths,
+            tracked_only=args.tracked,
+            verbose=args.verbose,
+        )
+    except (InputError, ScanError) as exc:
+        print(f"no-comments: error: {exc}", file=sys.stderr)
+        return 2
     if hits:
         for hit in hits:
             print(f"{hit.path}:{hit.line}: {hit.preview}")
@@ -2060,6 +2571,7 @@ def main(argv: list[str] | None = None) -> int:
             f"no-comments: checked {checked} files, {len(hits)} comments found",
             file=sys.stderr,
         )
+        print(REMEDIATION_HINT, file=sys.stderr)
         return 1
     print(f"no-comments: checked {checked} files, 0 comments found")
     return 0
