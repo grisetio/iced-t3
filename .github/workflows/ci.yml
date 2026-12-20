@@ -63,7 +63,17 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
 
-      - name: Build checks and packages
+      - name: Build platform checks and packages
+        shell: bash
         env:
           SYSTEM: ${{ matrix.system }}
-        run: nix run --inputs-from . nixpkgs#nix-fast-build -- --no-nom --skip-cached --flake ".#checks.${SYSTEM}"
+        run: |
+          set -euo pipefail
+          names="$(nix eval --raw ".#checks.${SYSTEM}" --apply 'checks: builtins.concatStringsSep "\n" (builtins.filter (name: !(builtins.elem name [ "formatting" "no-comments" "deadnix" "statix" "workflow-lint" ])) (builtins.attrNames checks))')"
+          test -n "$names"
+          installables=()
+          while IFS= read -r name; do
+            installables+=(".#checks.${SYSTEM}.\"${name}\"")
+          done <<< "$names"
+          printf 'Building %s\n' "${installables[@]}"
+          nix build --no-link --keep-going "${installables[@]}"

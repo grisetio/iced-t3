@@ -65,7 +65,7 @@ commands:
       Capture live T3 edits as scrubbed Nix declarations.
   diff [--json]
       Show what the next activation would change (runs the reconciler).
-  adopt (--operation-id ID ... | --all) [--verbose]
+  adopt (--operation-id ID ... | --all) [--server-owner-db PATH] [--verbose]
       Overwrite diverged default declarations with the Nix value.
 
 global options (before or after the command):

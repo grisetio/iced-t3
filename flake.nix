@@ -104,6 +104,7 @@
           default = pkgs.mkShell {
             packages = [
               pkgs.python3
+              pkgs.gitMinimal
               pkgs.nixfmt
               pkgs.just
               pkgs.jq

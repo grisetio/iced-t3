@@ -54,5 +54,8 @@
       homeConfigurations = homes // {
         default = homes.aarch64-darwin;
       };
+      checks = nixpkgs.lib.genAttrs (builtins.attrNames iced-t3.packages) (system: {
+        t3 = homes.${system}.config.programs.t3.compiledManifest;
+      });
     };
 }
