@@ -517,7 +517,7 @@
         "automaticGitFetchInterval"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.settings.automaticGitFetchInterval",
+      "source": "programs.t3.settings.default.automaticGitFetchInterval",
       "strategy": "atomic",
       "target": "serverSettings",
       "value": 30000
@@ -535,7 +535,7 @@
         "branchNamePrefix"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.settings.branchNamePrefix",
+      "source": "programs.t3.settings.enforce.branchNamePrefix",
       "strategy": "atomic",
       "target": "serverSettings",
       "value": "t3"

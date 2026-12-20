@@ -1,25 +1,23 @@
 # Zero-Comments Check
 
-Code files in `iced-t3` contain no comments. Put intent, constraints, and trade-offs in docstrings or in `README.md` files next to the code.
+Code files in `iced-t3` contain no comments. Encode intent and invariants in names, types, lints, tests, and commit messages first; use docstrings or `README.md` prose only for what code cannot express.
 
 ## How It Works
 
-`check_no_comments.py` scans code files with language-aware lexers that use only the Python standard library. A lexer reads only its host language, so string literals, multiline strings, interpolations, and line-1 `#!` shebangs never count as comments. The scanner ignores comment-like text inside strings or heredocs.
+`check_no_comments.py` scans code files with language-aware lexers that use only the Python standard library. Each lexer reads only its host language, so string literals, multiline strings, heredocs, interpolations, and line-1 `#!` shebangs never count as comments.
 
-Languages used in this repository:
+Supported languages:
 
-- Python (`.py`, extensionless `#!/...python`): `tokenize.COMMENT`. Docstrings are strings and are allowed.
-- Nix (`.nix`): `#` and `/* ... */`, outside `"..."` and `''...''` strings and their `${...}` interpolations.
-- Shell (`.sh`, `.bash`, `.zsh`, `.envrc`, or extensionless `#!/...sh`, `bash`, or `zsh`): `#` at word boundaries, outside quotes, `${...}`, `$((...))`, command substitutions, and heredocs.
-- Justfile (`Justfile`): `#` outside strings at top level, plus comments inside recipe bodies. Recipe `#!` shebangs and `[doc("...")]` attributes are allowed.
-- YAML (`.yaml`, `.yml`): `#` at line start or after whitespace, outside quoted and block scalars.
-
-The checker also includes lexers for other common source formats (such as Makefiles, TOML, JavaScript, Rust, and C) if the repository adds them.
+- Python (`.py`, `.pyi`, extensionless `#!/...python`): `tokenize.COMMENT`. Docstrings are strings and are allowed.
+- Nix (`.nix`): `#` and `/* ... */`, outside `"..."` and `''...''` strings and their `${...}` interpolations. Line-1 `#!` shebangs are allowed.
+- Shell (`.sh`, `.bash`, `.zsh`, `.ksh`, `.dash`, `.fish`, `.envrc`, or extensionless `#!/...sh`, `bash`, or `zsh`): `#` at word boundaries (including inside `[[ ... ]]` conditionals), outside quotes, `${...}`, `$((...))`, command substitutions, and heredocs.
+- Justfile (`Justfile`, `justfile`, `.justfile`, `*.just`): `#` outside strings at top level, plus comments inside recipe bodies. Recipe `#!` shebangs and `[doc("...")]` attributes are allowed.
+- YAML (`.yaml`, `.yml`): `#` at line start or after whitespace, outside quoted and block scalars. In `.github/workflows/*.yml` and `.github/workflows/*.yaml`, `run:` values are also scanned with the shell lexer (or Python lexer when `shell: python`, exiting 2 on unsupported workflow shells).
 
 ### Exemptions
 
-- Non-code files: `*.md`, `*.txt`, `*.json`, `*.lock`, `*.patch`, `*.html`, images, `.gitignore`, `.gitattributes`, `LICENSE*`, and `COPYING*`.
-- Ignored paths: `.git`, `.work`, `.direnv`, `.agents`, `__pycache__`, `.venv`, `node_modules`, `target`, any `fixtures` directory, and `result` or `result-*` build symlinks.
+- Non-code files: `*.md`, `*.txt`, `*.json`, `*.lock`, `*.patch`, `*.html`, images, `.editorconfig`, `.gitignore`, `.gitattributes`, and extensionless or text `LICENSE*` and `COPYING*`.
+- Ignored paths: `.git`, `.work`, `.direnv`, `.agents`, `__pycache__`, `.venv`, `node_modules`, top-level `result` or `result-*` build symlinks, and test fixtures under `tests/**/fixtures/`.
 
 ## Running
 
@@ -31,4 +29,4 @@ python3 -m unittest discover -s checks/no-comments
 nix build --no-link .#checks.<system>.no-comments
 ```
 
-Pass `--tracked` to scan only files tracked by git. `test.nix` takes `{ pkgs, src }` and builds `no-comments-check`. The build runs the unit tests and then scans `src`.
+Pass `--tracked` to scan only files tracked by git. Missing `--root` or path arguments exit 2 rather than succeeding with zero checked files. `test.nix` takes `{ pkgs, src }` and builds `no-comments-check`. The build runs the unit tests and then scans `src`.

@@ -11,12 +11,13 @@ just check
 ```
 
 - `just fmt` formats all Nix files.
-- `just fast` runs `just lint` (formatting check, zero-comments check, `deadnix`, `statix`, `actionlint` with `shellcheck`, and `zizmor`) followed by a concise `just test`. Run `just test --verbose` for per-test output.
+- `just fast` runs `just lint` (formatting check, zero-comments check, `deadnix`, `statix`, `actionlint` with `shellcheck`, and `zizmor`) followed by a concise `just test`.
 - `just check` runs `nix flake check`.
+- Validation recipes (`fmt-check`, `no-comments`, `workflow-lint`, `lint`, `test`, `fast`, and `check`) accept `--verbose` (or `-v`) for detailed output.
 
 ## Code Rules
 
-- Keep code files free of comments (`.nix`, `.py`, `.sh`, `.bash`, `.zsh`, `.envrc`, `.yml`, `.yaml`, `Justfile`). Line-1 `#!` shebangs and files under `fixtures/` are exempt.
+- Keep code files free of comments (`.nix`, `.py`, `.sh`, `.bash`, `.zsh`, `.envrc`, `.yml`, `.yaml`, `Justfile`). Line-1 `#!` shebangs and test fixtures under `tests/**/fixtures/` are exempt.
 - Keep default behavior strictly fork-independent. Gate fork-only options behind explicit opt-ins and checks for feature markers in the binary.
 - Never symlink `/nix/store` paths over writable T3 files on disk (`settings.json`, `desktop-settings.json`, `client-settings.json`, `keybindings.json`).
 - Keep credentials, tokens, and auth headers out of outputs in `/nix/store`, manifests, ledgers, and logs.
@@ -25,7 +26,7 @@ just check
 
 ### T3 Code Releases (`.github/workflows/bump-t3.yml`)
 
-This workflow checks for a new upstream T3 Code release every 30 minutes. A read-only job pins and verifies the release, regenerates the compiled example manifests, and runs `nix flake check`. A separate job opens the pull request with a token from a GitHub App and enables squash auto-merge. The pull request merges once all four required checks on `main` pass.
+This workflow is scheduled every 30 minutes (GitHub may delay or skip scheduled runs) to check for a new upstream T3 Code release. A read-only job pins and verifies the release, regenerates the compiled example manifests, and runs `nix flake check`. A separate job opens the pull request with a token from a GitHub App and enables squash auto-merge. The pull request merges once all four required checks on `main` pass.
 
 Scheduled runs skip the bump when an open `chore/bump-t3` pull request already pins the same release on top of the current `main` with squash auto-merge enabled. When digests from the GitHub API are available, this check runs before any tarball download or Nix install. If the check fails or finds a mismatch, the workflow continues with the full bump.
 

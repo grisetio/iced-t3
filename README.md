@@ -16,11 +16,11 @@
   <a href="https://github.com/grisetio/iced-t3/actions/workflows/ci.yml"><img src="https://github.com/grisetio/iced-t3/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
-`iced-t3` is a declarative Nix adapter for T3 Code across Home Manager, NixOS, and nix-darwin. It requires zero patches to T3 Code. At build time, it validates every declared setting against the pinned `t3` binary. At runtime, it reconciles profile files on disk without overwriting user tweaks or breaking model selections.
+`iced-t3` is a declarative Nix adapter for T3 Code across Home Manager, NixOS, and nix-darwin. It requires zero patches to T3 Code. At build time, it validates declared server settings and managed policy against the pinned `t3` binary, checks provider and role references, and type-checks known desktop and client settings. At runtime, it reconciles profile files on disk without overwriting user tweaks or breaking model selections.
 
 ## Why iced-t3
 
-- **Build-time validation against the pinned binary.** During Nix evaluation, `iced-t3` rejects plaintext secrets before any manifest can enter `/nix/store`. During the Nix build, `t3-oracle` runs `t3 policy settings` and `t3 policy check` against the pinned `t3` binary and confirms that every `*ModelSelection` points to an enabled provider instance.
+- **Build-time validation against the pinned binary.** During Nix evaluation, `iced-t3` rejects plaintext secrets before any manifest can enter `/nix/store`. During the Nix build, `t3-oracle` runs `t3 policy settings` and `t3 policy check` against the pinned `t3` binary for declared server settings and managed policy, confirms that every `*ModelSelection` points to an enabled provider instance, and type-checks known desktop and client settings.
 - **Three-way reconciliation for sparse saves.** T3 writes `settings.json`, `desktop-settings.json`, `client-settings.json`, and `keybindings.json` at runtime, and omits keys that match built-in defaults. `iced-t3` never symlinks store paths over those files. Instead, `t3-reconcile` locks the profile, records previously applied forms in a ledger, and commits changes in two phases with `O_NOFOLLOW` and regular-file checks.
 - **Atomic `ModelSelection` updates.** Every `*ModelSelection` object couples `instanceId`, `model`, and `options`. `iced-t3` replaces the whole object at once so a Nix update never mixes a provider from disk with a model slug or option list from another provider.
 - **Cross-platform server management.** The modules configure a `launchd` agent on macOS, a `systemd` user service on Linux, or an isolated system service on NixOS. They also write native managed policies on NixOS and nix-darwin.
@@ -32,15 +32,17 @@ Supported systems: `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux`.
 
 | Capability | `iced-t3` | Home Manager `programs.t3code` | `caniko/nix-t3code` |
 | --- | --- | --- | --- |
-| Build-time validation | Validates settings against pinned `t3` (`t3 policy check`) and rejects plaintext secrets during Nix evaluation | None (freeform JSON; no `t3 policy check`) | None (no `t3 policy check`) |
+| Build-time validation | Validates server settings and managed policy against pinned `t3` (`t3 policy check`), type-checks known UI keys, and rejects plaintext secrets during Nix evaluation | None (freeform JSON; no `t3 policy check`) | None (no `t3 policy check`) |
 | Settings reconciliation | Reconciles sparse saves three ways (`default`, `enforce`, `seedOnce`) with two-phase commits | Defaults to mutable JSON (`mutableUserSettings`, `mutableKeybindings`, `mutableClientSettings`) and merges Nix values over live JSON on activation (`jq`, Nix wins; no three-way tracking for sparse saves) | Home Manager module with enforced keys and seeded defaults on writable settings files (no three-way updates for sparse saves or two-phase commits) |
 | Models and shared roles | Updates `*ModelSelection` atomically with shared `models`, `roles`, and `resolvedRoles` | Raw JSON keys | Raw config |
-| Platforms and managed policy | Supports Home Manager, NixOS (`services.t3` and `/etc/t3code/policy.json`), and nix-darwin (`/Library/Application Support/T3Code/policy.json`) | Home Manager only (includes `server` for `systemd` or `launchd` and themes with checks for reserved IDs; no managed policy on NixOS or nix-darwin) | Home Manager only (no managed policy on NixOS or nix-darwin) |
+| Platforms and managed policy | Supports Home Manager, NixOS (`services.t3` and `/etc/t3code/policy.json`), and nix-darwin (`/Library/Application Support/T3Code/policy.json`) | Home Manager only (includes `server` for `systemd` or `launchd` and themes with checks for reserved IDs; no managed policy on NixOS or nix-darwin) | Home Manager and NixOS (`nixosModules.t3codeServer` with an unvalidated `policyFile` for `/etc/t3code/policy.json`; no nix-darwin managed policy) |
 | CLI for drift and capture | Ships the `iced-t3` CLI (`settings`, `freeze`, `diff`, `adopt`) and an agent skill | None | None |
 
 ## Quickstarts
 
-Scaffold a starter flake with `nix flake init -t github:grisetio/iced-t3`, or add `iced-t3` as a flake input:
+Scaffold a starter flake with `nix flake init -t github:grisetio/iced-t3`. Edit `username` in `flake.nix` (it defaults to `"alice"`), validate with `nix flake check` (which builds `checks.<system>.t3`), and switch with `home-manager switch --flake .#<system>` (`aarch64-darwin`, `x86_64-linux`, `aarch64-linux`, or `.#default` on `aarch64-darwin`).
+
+Or add `iced-t3` directly as a flake input:
 
 ```nix
 {
@@ -64,6 +66,8 @@ The module snippets below assume you pass `iced-t3` through `extraSpecialArgs` (
 ### Home Manager (macOS and Linux)
 
 Import `iced-t3.homeManagerModules.default` in your Home Manager configuration. It installs the `iced-t3` CLI, runs the T3 server as a `launchd` agent on macOS or a `systemd` user service on Linux, and reconciles the profile before server startup (or during activation when you declare non-server targets or disable the server).
+
+`pkgs.claude-code` is unfree in nixpkgs, so evaluating the example below requires `nixpkgs.config.allowUnfree = true;` (or replacing it with a free provider package).
 
 ```nix
 { iced-t3, pkgs, ... }:
@@ -256,7 +260,7 @@ Example `iced-t3 freeze` output:
 | `runtime.requiredFeatures` | `[ ]` | Feature names such as `"environmentTags"` or `"elevation"`, or `{ name; markers; }` checks verified against the binary at build time. |
 | `runtime.introspection` | `null` | Optional prebuilt derivation holding introspection JSON. Built from `runtime.package` when `null`. |
 | `reconcilerPackage` | `iced-t3.packages.${system}.t3-reconcile` | Reconciler binary applied at activation and before server startup. |
-| `baseDir` | `"${config.home.homeDirectory}/.t3"` (or `"/var/lib/t3"`) | Base directory for T3 Code (`T3CODE_HOME`). |
+| `baseDir` | `"${config.home.homeDirectory}/.t3"` | Base directory for T3 Code (`T3CODE_HOME`). |
 | `stateDir` | `"${baseDir}/userdata"` | Profile directory holding JSON settings and themes. |
 | `exportHomeEnv` | `true` | Export `T3CODE_HOME = baseDir` to the session and server environment. |
 | `helpers.enable` | `enable && reconcilerPackage != null` | Install `iced-t3`, `iced-t3-diff`, and `iced-t3-adopt` on Home Manager. |
@@ -334,9 +338,9 @@ just regenerate-examples
 nix flake check
 ```
 
-The scheduled `bump-t3.yml` workflow runs the same steps every 30 minutes. When a new release appears, it opens a pull request that auto-merges once all CI checks pass.
+The `bump-t3.yml` workflow is scheduled every 30 minutes (GitHub may delay or skip scheduled runs) and runs the same steps. When a new release appears, it opens a pull request that auto-merges once all CI checks pass.
 
-Downstream flakes that pin their own release (for example `releases/fork.json`) have no compiled example manifests. They run `nix run --inputs-from . iced-t3#t3-bump` with `--repo` and `--output` as shown below, then `nix flake check`.
+Downstream flakes that pin their own release (for example `releases/fork.json`) have no compiled example manifests. They run `nix run --inputs-from . iced-t3#t3-bump` with `--repo` and `--output` as shown below, then run `nix flake check` (if the flake exports a T3 check such as `checks.<system>.t3`, as `templates/default` does) or build the Home Manager, NixOS, or nix-darwin activation package (or `compiledManifest`).
 
 Useful `t3-bump` options:
 
@@ -353,7 +357,7 @@ nix run --inputs-from . iced-t3#t3-bump -- \
 
 Pass a custom release pin to `programs.t3.runtime.package` with `iced-t3.lib.mkT3Runtime { inherit pkgs; release = ./releases/fork.json; extraFeatures = [ "environmentTags" ]; }`.
 
-During `nix flake check`, `t3-oracle` introspects the new `t3` binary (`t3 policy settings`) and validates every declared setting (`t3 policy check`) plus all provider and role references. New T3 settings work without module changes. Renamed or removed keys fail the build and print the offending `programs.t3.*` option path.
+During validation (via `nix flake check` when your flake exports a T3 check, or when building your activation package or `compiledManifest`), `t3-oracle` introspects the new `t3` binary (`t3 policy settings`) and validates declared server settings and managed policy (`t3 policy check`) plus all provider and role references. New T3 server settings work without module changes, and renamed or removed server keys fail the build and print the offending `programs.t3.*` option path. `desktopSettings` and `clientSettings` receive type checks for known schema keys; unknown or renamed keys in those two targets are not rejected by `t3 policy check`.
 
 ## Agent skill integration
 
@@ -367,8 +371,8 @@ in
 {
   home.file = {
     ".claude/skills/iced-t3".source = icedT3Skill;
-    ".codex/skills/iced-t3".source = icedT3Skill;
-    ".gemini/antigravity/skills/iced-t3".source = icedT3Skill;
+    ".agents/skills/iced-t3".source = icedT3Skill;
+    ".gemini/config/skills/iced-t3".source = icedT3Skill;
   };
 }
 ```
