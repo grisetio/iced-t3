@@ -174,14 +174,24 @@
       "source": "programs.t3.settings.seedOnce.sidebarAutoSettleAfterDays"
     },
     {
-      "id": "desktop.confirmQuit",
+      "id": "desktop.updateChannel",
       "target": "desktopSettings",
+      "path": ["updateChannel"],
+      "mode": "default",
+      "strategy": "atomic",
+      "value": "latest",
+      "retire": "removeKey",
+      "source": "programs.t3.desktopSettings.default.updateChannel"
+    },
+    {
+      "id": "client.confirmQuit",
+      "target": "clientSettings",
       "path": ["confirmQuit"],
       "mode": "default",
       "strategy": "atomic",
       "value": "hold",
       "retire": "removeKey",
-      "source": "programs.t3.desktopSettings.default.confirmQuit"
+      "source": "programs.t3.clientSettings.default.confirmQuit"
     },
     {
       "id": "client.timestampFormat",

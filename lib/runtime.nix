@@ -5,6 +5,7 @@ let
     mcpServers = [ "mcpServers" ];
     keybindings = [ "keybindings.json" ];
     themes = [ "t3-chat-dark" ];
+    serverClientSettingsSync = [ "clientSettingsUpdated" ];
 
     environmentTags = [ "environmentTags" ];
     sensitiveProviderInstances = [ "T3CODE_SENSITIVE_PROVIDER_INSTANCES" ];
@@ -25,6 +26,69 @@ let
 
   resolveT3Binary =
     runtime: runtime.passthru.binary or "${runtime}/bin/${runtime.meta.mainProgram or "t3"}";
+
+  withCustomClient =
+    {
+      pkgs,
+      runtime,
+      clientDir,
+    }:
+    pkgs.runCommand "t3-custom-client"
+      {
+        inherit clientDir;
+        binary = resolveT3Binary runtime;
+        passthru.unwrapped = runtime;
+        meta.mainProgram = "t3";
+      }
+      ''
+        client=$(realpath -e "$clientDir")
+        index=$(realpath -e "$client/index.html")
+        if [[ ! -f "$index" || "$index" != "$client/"* ]]; then
+          echo "iced-t3: clientDir must contain index.html" >&2
+          exit 1
+        fi
+        dest="$out/libexec/t3"
+        mkdir -p "$dest" "$out/bin"
+        test -d "${runtime}/libexec/t3"
+        for item in "${runtime}"/libexec/t3/*; do
+          case "''${item##*/}" in
+            client|t3) continue ;;
+          esac
+          ln -s "$item" "$dest/"
+        done
+        install -m755 "$binary" "$dest/t3"
+        ln -s "$client" "$dest/client"
+        ln -s ../libexec/t3/t3 "$out/bin/t3"
+      '';
+
+  serverArgs =
+    lib: baseDir: server:
+    [
+      "serve"
+      "--base-dir"
+      baseDir
+      "--host"
+      server.host
+      "--port"
+      (toString server.port)
+    ]
+    ++ lib.optional server.tailscaleServe "--tailscale-serve"
+    ++ lib.optionals (server.tailscaleServePort != null) [
+      "--tailscale-serve-port"
+      (toString server.tailscaleServePort)
+    ]
+    ++ lib.optional server.lan "--lan"
+    ++ server.extraArgs;
+
+  systemdAssignment =
+    lib: name: value:
+    let
+      entry = "${name}=${value}";
+    in
+    if builtins.match "[[:alnum:]_.,:/@+=-]+" entry != null then
+      entry
+    else
+      builtins.toJSON (lib.replaceString "%" "%%" entry);
 
   isNonEmptyStringList =
     xs: builtins.isList xs && xs != [ ] && builtins.all (x: builtins.isString x && x != "") xs;
@@ -430,6 +494,9 @@ in
   inherit
     defaultFeatureMarkers
     resolveT3Binary
+    withCustomClient
+    serverArgs
+    systemdAssignment
     featureScanner
     mkT3Runtime
     checkRuntimeFeatures

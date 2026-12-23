@@ -28,7 +28,7 @@ let
   jsonObject = types.attrsOf jsonValue;
 
   policyLib = import ./policy.nix { inherit runtimeLib oracleLib; };
-  compilerLib = import ./compiler.nix { inherit lib pkgs oracleLib; };
+  compilerLib = import ./compiler.nix { inherit lib pkgs; };
 
   modeType = types.enum [
     "enforce"
@@ -147,6 +147,21 @@ let
     };
   };
 
+  entryValueType = types.either types.str (
+    types.submodule {
+      options = {
+        provider = mkOption {
+          type = types.nonEmptyStr;
+          description = "T3 secret provider id.";
+        };
+        reference = mkOption {
+          type = types.nonEmptyStr;
+          description = "Secret reference resolved by T3 at runtime.";
+        };
+      };
+    }
+  );
+
   envEntrySubmodule = types.submodule {
     options = {
       name = mkOption {
@@ -154,8 +169,8 @@ let
         description = "Variable or header name.";
       };
       value = mkOption {
-        type = types.str;
-        description = "Value. Secrets must stay empty here and be filled in at runtime.";
+        type = entryValueType;
+        description = "Non-secret value or a reference resolved at runtime.";
       };
       sensitive = mkOption {
         type = types.bool;
@@ -294,7 +309,7 @@ let
         description = "Stdio shorthand: arguments.";
       };
       env = mkOption {
-        type = types.nullOr (types.either (types.attrsOf types.str) (types.listOf envEntrySubmodule));
+        type = types.nullOr (types.either (types.attrsOf entryValueType) (types.listOf envEntrySubmodule));
         default = null;
         description = "Stdio shorthand: environment. Secret-looking names must have empty values.";
       };
@@ -304,7 +319,7 @@ let
         description = "HTTP shorthand: server URL.";
       };
       headers = mkOption {
-        type = types.nullOr (types.either (types.attrsOf types.str) (types.listOf envEntrySubmodule));
+        type = types.nullOr (types.either (types.attrsOf entryValueType) (types.listOf envEntrySubmodule));
         default = null;
         description = "HTTP shorthand: headers. Credential headers must have empty values.";
       };
@@ -339,6 +354,21 @@ let
         default = null;
         description = "Theme JSON as a Nix attrset.";
       };
+      css = mkOption {
+        type = types.nullOr types.lines;
+        default = null;
+        description = "Local CSS to add to this theme instead of cssFile or embedded CSS.";
+      };
+      cssFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = "File containing local CSS for this theme.";
+      };
+      background = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = "Background image (WebP, PNG or JPEG), at most 16 MiB.";
+      };
       mode = mkOption {
         type = modeType;
         default = "enforce";
@@ -360,6 +390,9 @@ let
   themeSubmoduleKeys = [
     "source"
     "settings"
+    "css"
+    "cssFile"
+    "background"
     "mode"
     "retire"
   ];
@@ -614,6 +647,7 @@ let
           "importLegacySeedLedger"
           "removeKey"
           "removeRecordEntry"
+          "reconcileDenseDefaults"
         ];
         description = "Migration kind.";
       };
@@ -704,14 +738,64 @@ in
       file = "settings.json";
       withSetMembers = true;
     };
+    desktop = {
+      enable = lib.mkEnableOption "T3 Desktop reconciliation with deferral while Desktop is open";
+      allowUnknownClientKeys = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Allow client settings not present in the selected runtime's catalog.";
+      };
+      customFrontend.directory = mkOption {
+        type = types.nullOr (types.either types.path types.str);
+        default = null;
+        description = "Local Desktop frontend directory containing index.html. Managed in default mode only.";
+      };
+      lockPath = mkOption {
+        type = types.str;
+        internal = true;
+        readOnly = true;
+        default =
+          let
+            home = config.home.homeDirectory;
+            xdg = config.home.sessionVariables.XDG_CONFIG_HOME or (config.xdg.configHome or "${home}/.config");
+            root =
+              if pkgs.stdenv.hostPlatform.isDarwin then
+                "${home}/Library/Application Support"
+              else if xdg == "" then
+                "${home}/.config"
+              else
+                xdg;
+          in
+          "${root}/t3code-v2/SingletonLock";
+      };
+    };
+    allowServerOnlyClientSettings = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Allow writing Desktop and client files even when only the server is enabled. This does not enable Web sync.";
+    };
     desktopSettings = settingsOptions {
       file = "desktop-settings.json";
       withSetMembers = false;
     };
-    clientSettings = settingsOptions {
-      file = "client-settings.json";
-      withSetMembers = false;
-    };
+    clientSettings =
+      settingsOptions {
+        file = "client-settings.json";
+        withSetMembers = false;
+      }
+      // {
+        migrateDenseDefaults = mkOption {
+          type = types.bool;
+          default =
+            cfg.clientSettings.default != { }
+            || lib.any (e: e.mode == "default") (lib.attrValues cfg.clientSettings.leaves)
+            || lib.any (
+              op: (op.target or null) == "clientSettings" && (op.mode or null) == "default"
+            ) cfg.extraOperations;
+          defaultText = lib.literalMD "true when a client setting is managed in default mode";
+          description = "Once, treat previously tracked built-in client defaults as unset. Disable to preserve deliberate resets made before upgrading.";
+        };
+      };
 
     keybindings = {
       enforce = mkOption {
@@ -763,7 +847,8 @@ in
       default = { };
       description = ''
         Custom themes. Each entry is a theme JSON path, a raw theme attrset
-        (`{ name; appearance; ... }`), or `{ source | settings; mode; retire; }`.
+        (`{ name; appearance; ... }`), or a structured theme with source or settings,
+        optional css or cssFile, background, mode and retire.
       '';
     };
 
@@ -777,6 +862,33 @@ in
       type = modeType;
       default = "default";
       description = "Ownership mode for `defaultTheme`.";
+    };
+
+    defaultAppearance = mkOption {
+      type = types.nullOr (
+        types.enum [
+          "light"
+          "dark"
+          "system"
+        ]
+      );
+      default = null;
+      description = "Server-seeded appearance for T3 clients.";
+    };
+    defaultAppearanceMode = mkOption {
+      type = modeType;
+      default = "default";
+      description = "Ownership mode for defaultAppearance and its timestamp.";
+    };
+    defaultSidebarRowLayout = mkOption {
+      type = types.nullOr (types.attrsOf (types.listOf types.str));
+      default = null;
+      description = "Server-seeded sidebar layout by row. An empty object requests the stock layout.";
+    };
+    defaultSidebarRowLayoutMode = mkOption {
+      type = modeType;
+      default = "default";
+      description = "Ownership mode for defaultSidebarRowLayout and its timestamp.";
     };
 
     migrations = mkOption {

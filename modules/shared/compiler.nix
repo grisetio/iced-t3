@@ -1,7 +1,8 @@
 {
   lib,
   pkgs,
-  oracleLib,
+  upstreamRuntime ? null,
+  ...
 }:
 let
   inherit (builtins)
@@ -18,34 +19,27 @@ let
     length
     ;
 
-  secrets = import ./secrets.nix { inherit lib oracleLib; };
-
-  maxThemeBytes = 616384;
-
-  defaultDisabledDrivers = [
-    "cursor"
-    "fx"
-    "kiro"
-    "muse"
-    "pi"
-    "opencode"
-    "antigravity"
-  ];
-  alwaysDisabledDrivers = [ "grok" ];
+  secrets = import ./secrets.nix { inherit lib; };
+  facts = builtins.fromJSON (builtins.readFile ../../releases/upstream.facts.json);
+  inherit (facts.providers) defaultDisabledDrivers alwaysDisabledDrivers;
 
   targets = {
     serverSettings = {
       relativePath = "settings.json";
+      consumer = "server";
+      persistence = "sparse";
       format = "json-object";
       permissions = "0600";
     };
     desktopSettings = {
       relativePath = "desktop-settings.json";
+      persistence = "sparse";
       format = "json-object";
       permissions = "0600";
     };
     clientSettings = {
       relativePath = "client-settings.json";
+      persistence = "dense";
       format = "json-object";
       permissions = "0600";
     };
@@ -59,6 +53,7 @@ let
       format = "theme-files";
       permissions = "0644";
       dirPermissions = "0755";
+      themeBackgroundPrecedence = facts.themes.backgroundExtensions;
     };
   };
 
@@ -294,7 +289,9 @@ let
       typedConfig =
         lib.optionalAttrs (binaryPath != null) { inherit binaryPath; }
         // lib.optionalAttrs (p.launchArgs != null) {
-          launchArgs = if isList p.launchArgs then lib.escapeShellArgs p.launchArgs else p.launchArgs;
+          launchArgs =
+            assert secrets.assertNoSecretsAt [ "providerInstances" id "config" "launchArgs" ] p.launchArgs;
+            if isList p.launchArgs then lib.escapeShellArgs p.launchArgs else p.launchArgs;
         }
         // lib.optionalAttrs (p.homePath != null) { inherit (p) homePath; }
         // lib.optionalAttrs (p.customModels != [ ]) { inherit (p) customModels; };
@@ -462,7 +459,14 @@ let
       ];
       fromSettings = t.settings != null;
       fromSource = t.source != null;
-      jsonText = builtins.toJSON t.settings + "\n";
+      sourceOk = !fromSource || isPath t.source;
+      original = if fromSource && sourceOk then builtins.readFile t.source else null;
+      document = if original != null then builtins.fromJSON original else t.settings;
+      css = if t.cssFile != null then builtins.readFile t.cssFile else t.css;
+      withCss = document // lib.optionalAttrs (css != null) { inherit css; };
+      keepSource = fromSource && css == null;
+      jsonText = if keepSource then original else builtins.toJSON withCss + "\n";
+      size = builtins.stringLength jsonText;
       retire =
         if t.retire != null then
           t.retire
@@ -470,45 +474,50 @@ let
           "none"
         else
           "removeFile";
-      sourceOk = !fromSource || isPath t.source;
-      size =
-        if fromSettings then
-          builtins.stringLength jsonText
-        else if fromSource && sourceOk then
-          builtins.stringLength (builtins.readFile t.source)
-        else
-          0;
+      extension = lib.toLower (lib.last (lib.splitString "." (baseNameOf t.background)));
       assertions = [
+        (check (
+          builtins.match "[a-z0-9][a-z0-9-]{0,47}" id != null && !elem id facts.themes.reservedIds
+        ) "${where}: invalid or reserved T3 theme id")
         (check (fromSettings != fromSource) "${where}: set exactly one of source or settings")
         (check sourceOk "${where}.source must be a Nix path literal (for example ./themes/${id}.json), so its hash is known at evaluation time")
+        (check (isAttrs document) "${where}: theme JSON must be an object")
+        (check (t.css == null || t.cssFile == null) "${where}: set only one of css and cssFile")
         (check (
-          size <= maxThemeBytes
-        ) "${where}: theme JSON is ${toString size} bytes; T3 accepts at most ${toString maxThemeBytes}")
+          css == null || !(document ? css)
+        ) "${where}: do not declare CSS both in the theme JSON and separately")
+        (check (
+          t.background == null
+          || (lib.hasInfix "." (baseNameOf t.background) && elem extension facts.themes.backgroundExtensions)
+        ) "${where}: unsupported background image extension")
+        (check (
+          !isAttrs document || size <= facts.themes.maxFileBytes
+        ) "${where}: theme JSON exceeds ${toString facts.themes.maxFileBytes} bytes")
         (check (
           !(t.mode == "seedOnce" && retire != "none")
         ) "${where}: mode = \"seedOnce\" requires retire = \"none\"")
       ];
       valid = lib.all (a: a.assertion) assertions;
-      spec =
-        if fromSettings then
-          {
-            contentHash = "sha256:${builtins.hashString "sha256" jsonText}";
-            sourcePath = "${pkgs.writeText "t3-theme-${id}.json" jsonText}";
-          }
-        else
-          {
-            contentHash = "sha256:${builtins.hashFile "sha256" t.source}";
-            sourcePath = "${t.source}";
-          };
-    in
-    {
-      inherit assertions;
-      theme = lib.optionalAttrs valid {
-        ${id} = spec // {
-          inherit (t) mode;
-          inherit retire;
+      spec = {
+        inherit (t) mode;
+        inherit retire;
+        contentHash = "sha256:${builtins.hashString "sha256" jsonText}";
+        sourcePath =
+          if keepSource then "${t.source}" else "${pkgs.writeText "t3-theme-${id}.json" jsonText}";
+      }
+      // lib.optionalAttrs (t.background != null) {
+        background = {
+          inherit extension;
+          sourcePath = "${t.background}";
+          contentHash = "sha256:${builtins.hashFile "sha256" t.background}";
         };
       };
+    in
+    assert secrets.assertNoSecretsAt [ "themes" id ] document;
+    assert secrets.assertNoSecretsAt [ "themes" id "css" ] css;
+    {
+      inherit assertions;
+      theme = lib.optionalAttrs valid { ${id} = spec; };
     };
 
   instanceDisabled =
@@ -580,30 +589,60 @@ let
       themeResults = lib.mapAttrs compileTheme cfg.themes;
       compiledThemes = lib.foldl' (acc: r: acc // r.theme) { } (lib.attrValues themeResults);
 
-      defaultThemeOps =
+      stamped =
+        key: metadata:
         let
-          name = cfg.defaultTheme;
-          basis =
-            if compiledThemes ? ${name} then
-              "${name}:${compiledThemes.${name}.contentHash}"
-            else
-              "builtin:${name}";
-          op =
-            key: value:
-            mkOp {
-              target = "serverSettings";
-              path = [ key ];
-              mode = cfg.defaultThemeMode;
-              strategy = "atomic";
-              inherit value;
-              retire = defaultRetire "atomic" cfg.defaultThemeMode;
-              source = "programs.t3.defaultTheme";
-            };
+          value = cfg.${key};
+          mode = cfg."${key}Mode";
+          stampPath = [ "${key}SetAt" ];
         in
-        lib.optionals (name != null && name != "") [
-          (op "defaultTheme" name)
-          (op "defaultThemeSetAt" "nix:${builtins.substring 0 16 (builtins.hashString "sha256" basis)}")
-        ];
+        lib.optional (value != null) (
+          mkOp {
+            target = "serverSettings";
+            path = [ key ];
+            inherit mode value;
+            strategy = "atomic";
+            retire = defaultRetire "atomic" mode;
+            source = "programs.t3.${key}";
+          }
+          // {
+            inherit stampPath;
+          }
+          // metadata
+        );
+      appearanceGroup = {
+        coupledGroup = "appearance-theme";
+      };
+      themeDependency =
+        let
+          id = cfg.defaultTheme;
+          theme = compiledThemes.${id} or { };
+        in
+        builtins.toJSON {
+          inherit id;
+          json = theme.contentHash or null;
+          background = theme.background.contentHash or null;
+        };
+      seedOps =
+        stamped "defaultTheme" (
+          appearanceGroup
+          // {
+            dependencyHash = "sha256:${builtins.hashString "sha256" themeDependency}";
+            absorbLegacyUnitPaths = [ [ "defaultThemeSetAt" ] ];
+          }
+        )
+        ++ stamped "defaultAppearance" appearanceGroup
+        ++ stamped "defaultSidebarRowLayout" { };
+      frontend = cfg.desktop.customFrontend.directory;
+      frontendOps = lib.optional (frontend != null) (mkOp {
+        target = "desktopSettings";
+        path = [ "customFrontend" ];
+        mode = "default";
+        strategy = "atomic";
+        value.directory = "${frontend}";
+        retire = "removeKey";
+        source = "programs.t3.desktop.customFrontend.directory";
+      });
 
       serverFreeform = compileFreeform {
         target = "serverSettings";
@@ -645,7 +684,8 @@ let
         providerOps
         ++ preferenceOps
         ++ mcpOps
-        ++ defaultThemeOps
+        ++ seedOps
+        ++ frontendOps
         ++ serverFreeform.operations
         ++ desktopFreeform.operations
         ++ clientFreeform.operations
@@ -822,24 +862,113 @@ let
 
       operations = baseOperations ++ roleOps;
 
+      stamps = filter (op: op ? stampPath) operations;
+      stampAvailable =
+        op:
+        let
+          overlaps = path: lib.lists.hasPrefix path op.stampPath || lib.lists.hasPrefix op.stampPath path;
+          sameTarget = other: (other.target or null) == op.target;
+          used =
+            other:
+            sameTarget other
+            && (overlaps (other.path or [ ]) || lib.any (leaf: overlaps leaf.path) (other.leafUnits or [ ]));
+          migrated =
+            m:
+            sameTarget m
+            && ((m.params ? path && overlaps m.params.path) || lib.any overlaps (m.params.paths or [ ]));
+        in
+        !lib.any used operations
+        && !lib.any migrated migrations
+        && lib.count (other: sameTarget other && overlaps other.stampPath) stamps == 1;
+
       opIds = map (op: op.id or "") operations;
       duplicateIds = lib.unique (filter (id: lib.count (x: x == id) opIds > 1) opIds);
       sourcesOf =
         id:
         map (op: op.source or "programs.t3.extraOperations") (filter (op: (op.id or "") == id) operations);
 
-      migrations = map (m: {
-        inherit (m)
-          id
-          version
-          target
-          kind
-          params
-          ;
-      }) cfg.migrations;
+      migrations =
+        map (m: {
+          inherit (m)
+            id
+            version
+            target
+            kind
+            params
+            ;
+        }) cfg.migrations
+        ++
+          lib.optional
+            (
+              cfg.clientSettings.migrateDenseDefaults
+              && !lib.any (m: m.id == "reconcile-dense-defaults") cfg.migrations
+            )
+            {
+              id = "reconcile-dense-defaults";
+              version = 1;
+              target = "clientSettings";
+              kind = "reconcileDenseDefaults";
+              params.target = "clientSettings";
+            };
+
+      pinned =
+        upstreamRuntime != null
+        && cfg.runtime.package.outPath == upstreamRuntime.outPath
+        && upstreamRuntime.source.repo == facts.sourceRepo
+        && upstreamRuntime.source.tag == facts.sourceTag
+        && upstreamRuntime.version == facts.runtimeVersion;
+      sync =
+        if !pinned then
+          "unknown"
+        else if facts.capabilities.serverClientSettingsSync then
+          "supported"
+        else
+          "unsupported";
+      desktopTarget = lib.optionalAttrs cfg.desktop.enable {
+        consumer = "desktop";
+        deferLocks = [ cfg.desktop.lockPath ];
+      };
+      declares = target: lib.any (op: (op.target or null) == target) operations;
+      syncOptIn = elem "serverClientSettingsSync" (cfg.runtime.requiredFeatures or [ ]);
+      serverOnly =
+        (cfg.server.enable or false) && !cfg.desktop.enable && !cfg.allowServerOnlyClientSettings;
+      validConsumer =
+        !serverOnly || (!declares "desktopSettings" && (!declares "clientSettings" || syncOptIn));
+      consumerMessage = "programs.t3: clientSettings and desktopSettings are not consumed by a standalone server. Set programs.t3.desktop.enable = true, use server seeds (defaultTheme, defaultAppearance, defaultSidebarRowLayout), or explicitly set programs.t3.allowServerOnlyClientSettings = true to write files only.";
+      validFrontend = lib.all (
+        op:
+        (op.target or null) != "desktopSettings"
+        || (op.path or [ ]) == [ ]
+        || builtins.head op.path != "customFrontend"
+        || op.mode == "default"
+      ) operations;
+      frontendMessage = "programs.t3.desktopSettings.customFrontend must use default mode so Desktop can recover from a broken frontend.";
+
+      manifestAssertions = [
+        (check validConsumer consumerMessage)
+        (check validFrontend frontendMessage)
+        (check
+          (lib.all (
+            m:
+            if m.kind == "reconcileDenseDefaults" then
+              m.id == "reconcile-dense-defaults"
+              && m.version == 1
+              && m.target == "clientSettings"
+              && (m.params.target or null) == m.target
+            else
+              m.id != "reconcile-dense-defaults"
+          ) migrations)
+          "programs.t3.migrations: reconcile-dense-defaults is reserved for reconcileDenseDefaults version 1 with target and params.target set to clientSettings"
+        )
+      ]
+      ++ map (
+        op:
+        check (stampAvailable op) "programs.t3: the timestamp path of ${op.id} overlaps another operation, timestamp or migration"
+      ) stamps;
 
       requiredFeatures = lib.unique (
         (cfg.runtime.requiredFeatures or [ ])
+        ++ lib.optional (sync == "supported") "serverClientSettingsSync"
         ++ lib.optional (sensitiveInstances != [ ]) "sensitiveProviderInstances"
         ++ lib.optional (selfTextGenerationInstances != [ ]) "selfTextGeneration"
       );
@@ -853,6 +982,7 @@ let
         ++ serverFreeform.assertions
         ++ desktopFreeform.assertions
         ++ clientFreeform.assertions
+        ++ manifestAssertions
         ++ [
           (check (
             !(kb.enforce != [ ] && kb.default != [ ])
@@ -865,8 +995,25 @@ let
         ) duplicateIds;
 
       manifest = {
-        schemaVersion = 1;
-        inherit targets operations migrations;
+        schemaVersion = 2;
+        inherit operations migrations;
+        capabilities.serverClientSettingsSync = sync;
+        targets = targets // {
+          desktopSettings = targets.desktopSettings // desktopTarget;
+          clientSettings =
+            targets.clientSettings
+            // desktopTarget
+            //
+              lib.optionalAttrs
+                (
+                  !lib.any (
+                    op: (op.target or null) == "clientSettings" && (op.path or [ ]) == [ "settings" ]
+                  ) operations
+                )
+                {
+                  legacyWrapperKey = "settings";
+                };
+        };
         themes = compiledThemes;
       };
     in
@@ -878,13 +1025,14 @@ let
         requiredFeatures
         assertions
         ;
-      rawManifest = assertManifestSafe manifest;
+      rawManifest =
+        assert lib.all (a: lib.assertMsg a.assertion a.message) manifestAssertions;
+        assertManifestSafe manifest;
       hasNonServerTargets =
         compiledThemes != { } || lib.any (op: (op.target or null) != "serverSettings") operations;
     };
 
-  assertManifestSafe =
-    manifest: builtins.seq (secrets.assertNoManifestExtraSecrets manifest) manifest;
+  assertManifestSafe = manifest: builtins.seq (secrets.assertNoManifestSecrets manifest) manifest;
 in
 {
   inherit

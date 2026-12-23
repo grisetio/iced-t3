@@ -14,7 +14,7 @@ let
   inherit (lib) mkIf mkOption types;
   cfg = config.services.t3;
   packages = self.packages.${pkgs.stdenv.hostPlatform.system};
-  secrets = import ./shared/secrets.nix { inherit lib oracleLib; };
+  secrets = import ./shared/secrets.nix { inherit lib; };
   policyLib = import ./shared/policy.nix { inherit runtimeLib oracleLib; };
   policyOptions = policyLib.mkPolicyOptions {
     inherit lib pkgs;
@@ -60,22 +60,12 @@ let
     "serverOwnerDb"
     "extraArgs"
   ];
+  serverArgs = runtimeLib.serverArgs lib cfg.baseDir cfg;
   validEnvironment =
-    secrets.assertNoServiceEnvSecrets "services.t3.environment" cfg.environment
-    && secrets.assertSafeEnvironmentFile "services.t3.environmentFile" cfg.environmentFile
+    secrets.assertNoServiceSecrets "services.t3" cfg
     &&
       lib.assertMsg (!(cfg.extraServiceConfig ? Environment || cfg.extraServiceConfig ? EnvironmentFile))
         "services.t3: use environment or environmentFile instead of extraServiceConfig for environment variables.";
-
-  systemdAssignment =
-    name: value:
-    let
-      entry = "${name}=${value}";
-    in
-    if builtins.match "[[:alnum:]_.,:/@+=-]+" entry != null then
-      entry
-    else
-      builtins.toJSON (lib.replaceString "%" "%%" entry);
 
   tmpfilesPath =
     dir:
@@ -101,21 +91,8 @@ let
   ++ [
     "--"
     (runtimeLib.resolveT3Binary cfg.runtimePackage)
-    "serve"
-    "--base-dir"
-    cfg.baseDir
-    "--host"
-    cfg.host
-    "--port"
-    (toString cfg.port)
   ]
-  ++ lib.optional cfg.tailscaleServe "--tailscale-serve"
-  ++ lib.optionals (cfg.tailscaleServePort != null) [
-    "--tailscale-serve-port"
-    (toString cfg.tailscaleServePort)
-  ]
-  ++ lib.optional cfg.lan "--lan"
-  ++ cfg.extraArgs;
+  ++ serverArgs;
 
   option =
     type: default: description:
@@ -259,7 +236,7 @@ in
                 RestartSec = cfg.restartSec;
                 StandardOutput = if cfg.logStdout then "journal" else "null";
                 StandardError = "journal";
-                Environment = lib.mapAttrsToList systemdAssignment cfg.environment;
+                Environment = lib.mapAttrsToList (runtimeLib.systemdAssignment lib) cfg.environment;
               }
               // lib.optionalAttrs (cfg.slice != null) { Slice = cfg.slice; }
               // lib.optionalAttrs (cfg.environmentFile != null) { EnvironmentFile = cfg.environmentFile; }
