@@ -1,0 +1,53 @@
+namespace iced_t3
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    provide { std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } { start(std.os.args_bytes()) }
+}
+
+priv fn start(args: Vec<std.bytes.Bytes>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.os.Libc,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} {
+    let outcome: reconcile_cli.Outcome = route(args, std.time.wall_ns() / 1_000_000)
+    try {
+        std.sys.Stdio.write_err_bytes(outcome.err)?
+        std.sys.Stdio.write_out(outcome.out)?
+    } catch { std.sys.IoError { .. } => return errors.exit_code(.General) }
+    if outcome.command.is_empty() { return outcome.code }
+    try { sys_posix.exec_program(outcome.command)? } catch {
+        errors.Error { kind, detail } => {
+            std.sys.Stdio.eprintln("t3-reconcile: ${errors.message(errors.Error { kind, detail })}")
+            return errors.exit_code(kind)
+        }
+    }
+    errors.exit_code(.General)
+}
+
+priv fn route(args: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} {
+    let word: str = if args.is_empty() { "" } else { args[0].to_str() ?? "" }
+    match word {
+        "reconcile" => reconcile_cli.run(args.view_of()[1..].to_vec(), now_ms),
+        "oracle" => oracle.run(args.view_of()[1..].to_vec()),
+        "bump" => bump.run(args.view_of()[1..].to_vec()),
+        "bump-ci" => bump_ci.run(args.view_of()[1..].to_vec()),
+        _ => iced_cli.run(args, now_ms),
+    }
+}

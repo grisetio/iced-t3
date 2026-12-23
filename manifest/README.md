@@ -1,10 +1,10 @@
-# Reconciler Manifest Contract (v1)
+# Reconciler manifest contract (v1 and v2)
 
-This directory defines the versioned JSON contract (`schemaVersion: 1`) between three layers of `iced-t3`:
+The Nix modules emit `schemaVersion: 2`. Version 1 remains valid for existing profiles and raw inputs.
 
-- **Nix module compiler (`modules/shared/compiler.nix`):** emits a **raw manifest** validated by `#/$defs/rawManifest` in `manifest/schema.json`.
-- **Build-time oracle (`t3-oracle`):** validates the raw manifest against the pinned `t3` binary (`t3 policy settings` and `t3 policy check`), checks referential and structural rules, and compiles a **compiled manifest** validated by the top-level schema in `manifest/schema.json`.
-- **Python reconciler (`reconciler/`):** consumes only the **compiled manifest** and updates profile files on disk.
+- Validate **raw manifests** against `#/$defs/rawManifest` in `schema.json`, or select `rawManifestV1` or `rawManifestV2` explicitly.
+- At build time, `t3-oracle` checks server settings against the selected runtime's `t3 policy settings` and `t3 policy check`. The Node 26 codec checks the merged client and Desktop documents, CSS, sidebar layout and keybindings. The top-level schema validates **compiled manifests**.
+- At activation, the native reconciler reads the compiled manifest and updates writable profile files. It does not need Node or Python. The v1 adapter supplies missing metadata before planning.
 
 ## 1. Raw vs Compiled Manifests and Zero Hardcoded Settings
 
@@ -12,7 +12,7 @@ The reconciler never hardcodes T3 setting names, built-in defaults, or version-s
 
 | Field | Raw manifest (`#/$defs/rawManifest`) | Compiled manifest (top-level schema) |
 | --- | --- | --- |
-| `schemaVersion` | Required (`1`) | Required (`1`) |
+| `schemaVersion` | Required (`1` or `2`) | Required (`1` or `2`) |
 | `runtimeVersion` | Optional (verified if present) | Required (populated from `t3 --version`) |
 | `targets` | Required (`minProperties: 1`) | Required (`minProperties: 1`) |
 | `operations` | Required (may be `[]`) | Required (may be `[]`) |
@@ -21,8 +21,19 @@ The reconciler never hardcodes T3 setting names, built-in defaults, or version-s
 | `themes` | Optional (defaults to `{}`) | Required |
 | `migrations` | Optional (defaults to `[]`) | Required |
 | `defaults` | Optional | Required (extracted from `t3 policy settings`) |
+| `nullableAncestors` | Optional in v2 | Required in v2, grouped by target |
+| `capabilities` | Optional in v2 | Required in v2 |
+| `themes.<id>.background.sizeBytes` | Optional in v2 | Required for each v2 background |
 
-Schema ID (`$id`): `https://iced-t3.griset.io/manifest/v1/schema.json` (JSON Schema Draft 2020-12).
+The Draft 2020-12 schema retains its original URI, `https://iced-t3.griset.io/manifest/v1/schema.json`. The version field selects the contract. Adding v2 fields to a v1 document is invalid.
+
+### Consumers and server support
+
+V2 targets can declare `consumer` (`server` or `desktop`) and `persistence` (`sparse` or `dense`). Set `programs.t3.desktop.enable = true` to manage a Desktop profile. A standalone Web server does not read Desktop settings or, by default, client preferences. Use the server seeds `defaultTheme`, `defaultAppearance` and `defaultSidebarRowLayout` instead. To prepare files deliberately for another consumer, set `programs.t3.allowServerOnlyClientSettings = true`. This does not enable Web sync or modify Web assets.
+
+`capabilities.serverClientSettingsSync` is `unsupported` on the current upstream pin and `unknown` on an external runtime. A `supported` build needs both catalog evidence and the `clientSettingsUpdated` binary marker. Explicitly requiring `serverClientSettingsSync` in `runtime.requiredFeatures` requests the marker check for server-only client settings, not for Desktop shell settings. Use `desktop.allowUnknownClientKeys` to allow uncatalogued client keys, not to skip value validation.
+
+`desktop.customFrontend.directory` emits one default-mode `customFrontend` object. The oracle checks that the resolved directory contains its own `index.html`. Freeform declarations must also use default mode so that Desktop can recover from a broken frontend. For the Web server, `lib.withCustomClient { inherit pkgs runtime clientDir; }` replaces the packaged client directory without rewriting the HTML.
 
 ## 2. Target Layout, Permissions, and Path Safety
 
@@ -35,6 +46,10 @@ All five standard targets live under one resolved profile root (`stateDir`, norm
 | `clientSettings` | `client-settings.json` | `json-object` | `0600` | n/a | UI and client preferences |
 | `keybindings` | `keybindings.json` | `json-array` | `0644` | n/a | Array of keybinding rules (max 256) |
 | `themes` | `themes` | `theme-files` | `0644` | `0755` | Directory of regular `<id>.json` files |
+
+In v2, `legacyWrapperKey` names a possible old envelope around a flat settings object. The v1 adapter uses `settings` for client preferences unless that name is managed directly. An ambiguous envelope is a conflict, not a reason to discard keys.
+
+Desktop targets use absolute `deferLocks` paths independent of the T3 profile. On Linux the lock is `$XDG_CONFIG_HOME/t3code-v2/SingletonLock` (default `~/.config/t3code-v2/SingletonLock`), and on macOS it is `~/Library/Application Support/t3code-v2/SingletonLock`. Inspect the Chromium symlink without following it. An active or indeterminate lock defers Desktop writes, recovery and migration completion. Server work may proceed when no unresolved journal prevents it. Home Manager watches for Desktop exit and retries a busy lock a bounded number of times.
 
 ### Path safety and symlink rejection
 
@@ -74,9 +89,27 @@ Each operation specifies an ownership `mode`, a merge `strategy`, a `path` as an
 - No two operations on the same target may share a path or nest one path inside another. For `leaves` operations, this check includes every expanded path in `leafUnits`.
 - The sentinel object `{"__iced_t3_absent__": true}` is reserved for `expectedPersistedForms`. Literal `{"__iced_t3_absent__": true}` is forbidden anywhere inside an operation's `value`, including nested objects and arrays.
 
-## 4. Three-Way Reconciliation for Sparse Saves (`mode: "default"`)
+### Stamped server seeds (v2)
 
-T3 writes settings sparsely. When a setting equals its built-in default, T3 omits the key from disk. When a user resets a setting back to its built-in default in the UI, T3 also removes the key from disk. A naive two-way reconciler cannot tell "never configured" apart from "the user reset this setting back to default".
+An atomic operation can own a companion timestamp at `stampPath`. A stamp must not overlap any operation, leaf, migration or other stamp on the target. For example, the `defaultTheme` operation has these additional fields:
+
+```json
+{
+  "stampPath": ["defaultThemeSetAt"],
+  "coupledGroup": "appearance-theme",
+  "absorbLegacyUnitPaths": [["defaultThemeSetAt"]]
+}
+```
+
+`absorbLegacyUnitPaths` is an array of segment arrays. Absorb the old standalone unit before retiring obsolete operations. Leave an unchanged legacy `nix:` stamp alone. The optional `dependencyHash` covers the theme id, JSON and background hashes. Updating an asset does not by itself reselect a user's theme.
+
+`defaultAppearance` and `defaultTheme` share the `appearance-theme` group. A changed seed or explicit reset uses the same UTC millisecond stamp for all active members, strictly newer than the greatest timestamp on disk or in the ledger. `defaultSidebarRowLayout` has an independent `defaultSidebarRowLayoutSetAt`. Freeze the chosen timestamps in the journal so recovery replays the same bytes. Retire a default-mode pair only if both the primary value and its stamp still match.
+
+## 4. Three-way reconciliation (`mode: "default"`)
+
+T3 writes server and Desktop shell settings sparsely. When a setting equals its built-in default, T3 can omit the key from disk. A missing key can also mean the user deliberately reset the setting.
+
+Desktop client preferences are **dense**. In v2 the oracle can supply `unsetForms` on an operation or leaf, for example `["locale"]` for `timestampFormat`. Only on first management, with no ledger record or prior seed, these forms count as unset. They do not become ownership evidence in `expectedPersistedForms`. A later reset to `locale` must survive. See the one-time upgrade exception in section 9.
 
 ### `expectedPersistedForms` and the absent sentinel
 
@@ -161,7 +194,7 @@ The two shapes overlap, so one manifest cannot use both. T3 rejects a policy tha
 
 ### Null ancestors
 
-The reconciler treats a `null` ancestor of a managed path as an empty object only when the manifest's `defaults` give that ancestor (by its dotted name) `{"hasDefault": true, "value": null}`. Only the `serverSettings` target has runtime defaults. Reads, retirement, and `removeRecordEntry` migrations then see the entry as absent, and the first write below it replaces `null` with an object. Every other non-object ancestor, including `null` where the runtime default is not `null`, is a conflict.
+V2 lists the permitted paths by target, for example `"nullableAncestors": {"serverSettings": [["providerModelPreferences"]]}`. The v1 adapter derives those server paths from dotted defaults with `{"hasDefault": true, "value": null}`. Reads, retirement and `removeRecordEntry` migrations see entries below those null ancestors as absent. The first write replaces the null with an object. Any other non-object ancestor is a conflict.
 
 By contrast, preference objects in `clientSettings` (`client-settings.json`) default to `{}` when unset. Do not conflate the two targets.
 
@@ -171,7 +204,7 @@ The `keybindings` target (`keybindings.json`) has `format: "json-array"`, `permi
 
 - `value` is an array of at most **256** rule objects, each matching `{ "key": non-empty string, "command": non-empty string, "when"?: non-empty string }` with no extra keys.
 - **Canonical identity:** two rules represent the same binding if they have the same normalized `key`, the same `command`, and the same normalized `when` clause:
-  - Normalize `key` by trimming whitespace, lowercasing all tokens, and sorting modifier tokens in canonical order (`mod`, `ctrl`, `alt`, `shift`, `meta`) before the primary key token. Apply this to every chord segment in space-separated multi-chord shortcuts.
+  - Normalize `key` by trimming whitespace, lowercasing all tokens, and sorting modifier tokens in canonical order (`mod`, `ctrl`, `alt`, `shift`, `meta`) before the primary key token. The v2 codec rejects incomplete shortcuts such as `ctrl+` and unsupported multi-chord sequences.
   - Normalize `when` by trimming leading and trailing whitespace and collapsing internal whitespace. Treat an absent `when` as distinct from a non-empty `when`.
 - **Conflicts and startup backfill:** T3 loads `keybindings.json` at startup and backfills built-in default bindings that are not overridden. The reconciler must:
   - Preserve user-authored rules already present in `keybindings.json`.
@@ -186,9 +219,13 @@ Custom themes live in the `themes` target (`<stateDir>/themes`, `format: "theme-
 - The reconciler copies each declared theme from `sourcePath` as a **regular file** at `<stateDir>/themes/<id>.json` after checking that the source bytes match `contentHash` (SHA-256). It never creates a symlink to the Nix store.
 - Theme IDs must match `^[a-z0-9][a-z0-9-]{0,47}$` and must not collide with any of T3's **14 reserved built-in theme IDs**:
   `system`, `light`, `dark`, `t3-code`, `t3-chat`, `grove`, `ocean`, `ember`, `iris`, `t3-chat-dark`, `t3-grove`, `t3-ocean`, `t3-ember`, `t3-iris`.
-- Hard limits: at most **32** custom themes and at most **2 MiB** (`2097152` bytes) total theme data across all declared themes.
+- Hard limits: at most **32** custom themes and at most **2 MiB** (`2097152` bytes) total theme JSON across all declared themes.
 - Default `mode` is `"enforce"`. Default `retire` is `"removeFile"` for `"enforce"` and `"default"`, and `"none"` for `"seedOnce"`. The schema rejects `mode: "seedOnce"` with `retire: "removeFile"`.
 - For `mode: "default"`, the reconciler compares the SHA-256 hash of `<stateDir>/themes/<id>.json` against the ledger's recorded `contentHash` to detect user edits before updating or retiring.
+
+In v2, supply either `themes.<id>.css` or `cssFile` alongside `source` or `settings`. CSS becomes part of the JSON before hashing. The oracle rejects remote loads and CSS longer than 100,000 characters. Reserved IDs and format limits come from the upstream catalog.
+
+A `background` has `extension`, `sourcePath` and `contentHash` in raw input. The oracle verifies the file signature and SHA-256, measures the file, rejects images over 16 MiB and adds `sizeBytes`. The theme target must declare `"themeBackgroundPrecedence": ["webp", "png", "jpg", "jpeg"]`. In default mode a user change to either the JSON or image protects the entire bundle. Remove an old owned extension before ledger commit. An unowned higher-priority image that would shadow the new image is a conflict. Never remove an unowned file.
 
 Example `themes` entry (note that `manifest/examples/full-raw.json` keeps `"themes": {}` so CI can compile it without host-specific file paths):
 
@@ -216,6 +253,9 @@ Every migration specifies `id`, `version`, `target` (which must exist in `target
 | `importLegacySeedLedger` | Any non-`theme-files` target | `{ "legacyRelativePath": <relativePath>, "deleteAfterImport"?: boolean (default false) }` | Reads a legacy seed ledger (such as `.nix-defaults-seeded.json` under `stateDir`) with `O_NOFOLLOW` and `S_ISREG` checks. Imports previously seeded keys into the `iced-t3` ledger so `seedOnce` and `default` transitions preserve user edits. When `deleteAfterImport` is `true`, unlinks the legacy file after the new ledger commits. |
 | `removeKey` | `json-object` | `{ "path": string[] (minItems: 1), "onlyIfValueEquals"?: any }` | Removes the key at `path` once. If `onlyIfValueEquals` is set, removes the key only when the live value canonically equals `onlyIfValueEquals`. |
 | `removeRecordEntry` | `json-object` | `{ "path": string[] (minItems: 2), "onlyIfValueEquals"?: any }` | Removes the record entry at `path` once. If `onlyIfValueEquals` is set, removes the entry only when the live entry canonically equals `onlyIfValueEquals`. |
+| `reconcileDenseDefaults` (v2) | Dense `json-object` | `{ "target": "clientSettings", "paths"?: string[][] }` | Reconsiders matching built-in values at previously tracked default-mode paths once. Both target fields must agree. |
+
+The reserved migration `reconcile-dense-defaults`, version 1, defaults on when client preferences include default-mode operations. On upgrade, a v1 profile cannot distinguish an untouched built-in value from a reset to that value. This migration may replace that reset once. Review affected paths with `iced-t3 diff` and set `programs.t3.clientSettings.migrateDenseDefaults = false` to preserve them. Seeded and legacy-seeded units are excluded. Record completion even on fresh eligible profiles, but never while the target is deferred.
 
 ## 10. Crash-Safe Two-Phase Commit, Profile Locking, and Ledger Schema
 
@@ -226,13 +266,17 @@ The reconciler keeps target files, theme files, and its own ledger consistent ac
 - Acquire an exclusive advisory lock on `<stateDir>/.iced-t3.lock` (`fcntl.flock(LOCK_EX)`) before reading any target file or ledger. Hold the lock until all commits finish.
 - Create `<stateDir>` with mode `0700` if absent, and open `.iced-t3.lock` with `O_NOFOLLOW`.
 
+If configured, pass `--server-owner-db` to activation, apply, adopt and exec. Hold the SQLite guard with the profile lock through recovery and commit. Release both before starting the server.
+
 ### Two-phase commit protocol
 
 1. **Plan and stage (Phase 1):** Read the ledger and every referenced target file with `O_NOFOLLOW` and `S_ISREG`. Compute all migrations, operation updates, retirements, theme copies, and the next ledger in memory. Write each modified target file, theme file, and the next ledger to a unique staged file (`.iced-t3-stage.<token>.<index>`) in its destination directory with the target permissions (`0600` or `0644`), then `fsync` each staged file. Write the commit journal to `.iced-t3-commit.<token>.tmp`, rename it atomically to `.iced-t3-commit.json`, and `fsync` `<stateDir>`.
-2. **Commit and finalize (Phase 2):** Replace each staged target and theme file into place with `os.replace`, `fsync` each affected directory, and apply pre-ledger theme removals. Replace the staged ledger into `<stateDir>/.iced-t3-ledger.json`, `fsync` `<stateDir>`, apply post-ledger legacy removals, and unlink `.iced-t3-commit.json`.
+2. **Commit and finalize (Phase 2):** Atomically rename each staged target and theme file into place, `fsync` each affected directory, and apply pre-ledger theme removals. Replace the staged ledger into `<stateDir>/.iced-t3-ledger.json`, `fsync` `<stateDir>`, apply post-ledger legacy removals, and unlink `.iced-t3-commit.json`.
 3. **Crash recovery:** If a crash occurs before the reconciler writes `.iced-t3-commit.json`, only unreferenced staged files remain, and the next run cleans them up. If a crash occurs after `.iced-t3-commit.json` is in place, the next run validates the journal, rolls forward any remaining replacements or removals, and commits the ledger before starting a new pass.
 
 ### Ledger state schema (`<stateDir>/.iced-t3-ledger.json`, mode `0600`)
+
+Manifest and ledger versions are independent. Read both generations of ledgers and journals. Emit a v1 ledger and journal with only v1 target fields if all active, historical and deferred state fits. Otherwise emit v2, including for Desktop lock metadata (`deferLocks`) on targets with owned state, companion stamps, background ownership, or retained deferred work. Commit journals emit v2 whenever any staged replacement or removal touches a target with `deferLocks`, independently of the resulting ledger version. Older reconcilers must reject v2 rather than lose that state. This is a v1 example:
 
 ```json
 {
@@ -298,3 +342,5 @@ Key ledger invariants:
 ## 11. Security Invariant
 
 Credentials, API keys, server passwords, OAuth secrets, agent tokens, and secret environment variables or headers **must never** appear in raw manifests, compiled manifests, outputs in `/nix/store`, reconciler ledgers, commit journals, or logs. Nix modules and `t3-oracle` reject plaintext secrets at evaluation and build time. The reconciler also never prints setting values to stdout or stderr.
+
+The module and public library use one evaluation guard driven by `data/secret-rules.json`. Test every allow and reject fixture through both entry points with `nix eval --raw .#checks.x86_64-linux.secret-corpus.text`.

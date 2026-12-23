@@ -1,4 +1,5 @@
 .work/
+.blood/
 .direnv/
 result
 result-*

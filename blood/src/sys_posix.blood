@@ -1,0 +1,564 @@
+namespace sys_posix
+
+const TYPE_MASK: u16 = 0xf000
+const TYPE_DIR: u16 = 0x4000
+const TYPE_REGULAR: u16 = 0x8000
+const TYPE_LINK: u16 = 0xa000
+const ENXIO: i32 = 6
+const EMLINK: i32 = 31
+const DARWIN_EOPNOTSUPP: i32 = 102
+const SQLITE_BUSY: i32 = 5
+const SQLITE_LOCKED: i32 = 6
+const SQLITE_READONLY: i32 = 8
+const SQLITE_CANTOPEN: i32 = 14
+const SQLITE_OPEN_READONLY: i32 = 1
+const SQLITE_OPEN_READWRITE: i32 = 2
+const DATABASE: str = "server database"
+const WAL_VERSION_BYTE: u64 = 19
+const WAL_WRITE_LOCK: u64 = 120
+const SQLITE_LOCK_START: u64 = 0x40000000
+const SQLITE_LOCK_LEN: u64 = 512
+pub const LOCK_FILE: str = ".iced-t3.lock"
+
+pub extern service Sqlite {
+    fn open_v2(path: std.ffi.CStr, mut db: DbHandle, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close(db: u64) -> i32 = "sqlite3_close";
+    fn exec(db: u64, sql: std.ffi.CStr, callback: u64, context: u64, message: u64) -> i32 = "sqlite3_exec";
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode";
+}
+
+pub extern service Proc {
+    fn execvp(file: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execvp";
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn gethostname(mut name: [u8]) -> i32 fails { std.os.Errno } = "gethostname";
+    fn unsetenv(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unsetenv";
+}
+
+@derive(Copy)
+@repr(C)
+pub struct DbHandle { addr: u64 }
+
+@derive(Copy, Eq)
+struct Inode {
+    device: u64
+    number: u64
+}
+
+pub linear struct DbGuard { priv addr: u64 }
+
+pub linear struct ProfileLock { priv file: std.os.Fd }
+
+@derive(Copy, Eq)
+pub enum LockState {
+    Absent
+    Stale
+    Active
+    Indeterminate
+}
+
+@derive(Copy, Eq)
+pub enum Availability {
+    Absent
+    Free
+    Busy
+}
+
+pub struct FileState {
+    pub exists: bool
+    pub digest: Option<str>
+}
+
+pub fn Availability.name(state: Availability) -> str {
+    match state {
+        .Absent => "absent",
+        .Free => "free",
+        .Busy => "busy",
+    }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let out: str = ""
+    for byte in std.crypto.sha256(data) { out.push_hex_u64(byte.to_u64(), 2) }
+    out
+}
+
+pub fn clean_path(path: str) -> str {
+    let out: str = if path.starts_with("/") { "/" } else { "" }
+    let first: bool = true
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if !first { out.push("/") }
+        first = false
+        out.push(part)
+    }
+    if out == "" { "." } else { out }
+}
+
+pub fn resolve_path(path: str) -> str needs { std.sys.Fs } fails { errors.Error } {
+    let clean: str = clean_path(path)
+    let found: Option<str> = try { .Some(std.path.resolve(clean)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail errors.general("cannot resolve a path") }
+            .None
+        }
+    }
+    if found is .Some(resolved) { return resolved }
+    let parts: std.text.Pair = std.text.rsplit_once(clean, "/") catch {
+        std.NotFound { .. } => fail errors.general("cannot resolve a relative path"),
+    }
+    let parent: str = resolve_path(if parts.before == "" { "/" } else { parts.before })?
+    if parent == "/" { "/${parts.after}" } else { "$parent/${parts.after}" }
+}
+
+pub fn open_state_dir(path: str, create: bool) -> Option<std.os.DirFd> needs { std.os.Libc } fails { errors.Error } {
+    let clean: str = clean_path(path)
+    if open_path(clean, "stateDir", true)? is .Some(fd) { return .Some(as_dir(move fd)) }
+    if !create { return .None }
+    let parent: str = std.path.parent(clean) ?? "."
+    try { std.os.mkdir_all(parent)? } catch { std.os.Errno { code } => fail refusal(code, "stateDir parent") }
+    let made: bool = try {
+        std.os.mkdir_bytes(clean, 0o700)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EEXIST { fail refusal(code, "stateDir") }
+            false
+        }
+    }
+    let .Some(fd) = open_path(clean, "stateDir", true)? else { fail errors.general("stateDir disappeared") }
+    let dir: std.os.DirFd = as_dir(move fd)
+    if made {
+        errdefer std.os.DirFd.close_quiet(move dir)
+        try {
+            std.os.fchmod(dir.raw_fd(), 0o700)?
+            std.os.sync_dir(parent)?
+        } catch { std.os.Errno { code } => fail refusal(code, "stateDir") }
+    }
+    .Some(dir)
+}
+
+pub fn read_file(root: std.os.DirFd, path: str) -> Option<Vec<u8>> needs { std.os.Libc } fails { errors.Error } {
+    let at: Location = locate(path)
+    let .Some(dir) = open_dir(root, at.dir, .None, mut [])? else { return .None }
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(fd) = open_entry(dir, at.name, std.os.O_RDONLY, path, false)? else { return .None }
+    defer std.os.close_quiet(move fd)
+    .Some(read_all(fd, path, std.u64.MAX)?)
+}
+
+pub fn stat_file(root: std.os.DirFd, path: str) -> FileState needs { std.os.Libc } fails { errors.Error } {
+    match read_file(root, path)? {
+        .None => FileState { exists: false, digest: .None },
+        .Some(data) => FileState { exists: true, digest: .Some(sha256_hex(data)) },
+    }
+}
+
+pub fn list_names(root: std.os.DirFd, dir_path: str) -> Vec<str> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(dir) = open_dir(root, dir_path, .None, mut [])? else { return [] }
+    defer std.os.DirFd.close_quiet(move dir)
+    let names: Vec<str> = []
+    try {
+        for entry in dir.list_dir()? { names.push(entry.name.clone()) }
+    } catch { std.os.Errno { code } => fail refusal(code, dir_path) }
+    names.sort()
+    names
+}
+
+pub fn sync_dir(root: std.os.DirFd, dir_path: str) needs { std.os.Libc } fails { errors.Error } {
+    let .Some(dir) = open_dir(root, dir_path, .None, mut [])? else { fail errors.general("$dir_path: directory is missing") }
+    defer std.os.DirFd.close_quiet(move dir)
+    try { dir.sync()? } catch { std.os.Errno { code } => fail refusal(code, dir_path) }
+}
+
+pub fn write_staged(root: std.os.DirFd, path: str, data: [u8], mode: u32, dir_mode: u32) needs { std.os.Libc } fails { errors.Error } {
+    let at: Location = locate(path)
+    let created: Vec<str> = []
+    let .Some(dir) = open_dir(root, at.dir, .Some(dir_mode), mut created)? else { fail errors.general("$path: directory is missing") }
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd: std.os.Fd = try { dir.open_at_bytes(at.name, flags, mode)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { fail errors.security("$path: staged file already exists") }
+            fail refusal(code, path)
+        }
+    }
+    let failure: i32 = try {
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), mode)?
+        std.os.write_all(fd, data)?
+        std.os.sync(fd)?
+        0
+    } catch { std.os.Errno { code } => code }
+    if failure != 0 {
+        try { dir.unlink_at_bytes(at.name, 0)? } catch { std.os.Errno { code } => fail refusal(code, path) }
+        fail refusal(failure, path)
+    }
+    try { dir.sync()? } catch { std.os.Errno { code } => fail refusal(code, path) }
+    created.reverse()
+    for prefix in created { sync_dir(root, locate(prefix).dir)? }
+}
+
+pub fn replace_file(root: std.os.DirFd, staged: str, path: str, mode: u32) needs { std.os.Libc } fails { errors.Error } {
+    let from: Location = locate(staged)
+    let to: Location = locate(path)
+    if from.dir != to.dir { fail errors.security("staged file and destination must share a directory") }
+    let .Some(dir) = open_dir(root, from.dir, .None, mut [])? else { fail errors.general("$path: directory is missing") }
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(source) = open_entry(dir, from.name, std.os.O_RDONLY, staged, false)? else {
+        fail errors.general("$staged: staged file is missing")
+    }
+    defer std.os.close_quiet(move source)
+    if open_entry(dir, to.name, std.os.O_RDONLY, path, false)? is .Some(old) { std.os.close_quiet(move old) }
+    let placed: bool = try {
+        std.os.fchmod(source.borrow().raw_fd(), mode)?
+        std.os.sync(source)?
+        let before: Inode = inode_of(source.fstat()?)
+        dir.rename_at_bytes(from.name, dir, to.name)?
+        let after: Inode = inode_of(dir.fstatat_bytes(to.name, std.os.AT_SYMLINK_NOFOLLOW)?)
+        dir.sync()?
+        before == after
+    } catch { std.os.Errno { code } => fail refusal(code, path) }
+    if !placed { fail errors.security("$path: file changed during replace") }
+}
+
+pub fn unlink_file(root: std.os.DirFd, path: str, missing_ok: bool) needs { std.os.Libc } fails { errors.Error } {
+    let at: Location = locate(path)
+    let .Some(dir) = open_dir(root, at.dir, .None, mut [])? else {
+        if missing_ok { return }
+        fail errors.general("$path: file is missing")
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(fd) = open_entry(dir, at.name, std.os.O_RDONLY, path, false)? else {
+        if missing_ok { return }
+        fail errors.general("$path: file is missing")
+    }
+    std.os.close_quiet(move fd)
+    try {
+        dir.unlink_at_bytes(at.name, 0)?
+        dir.sync()?
+    } catch { std.os.Errno { code } => fail refusal(code, path) }
+}
+
+pub fn read_external(path: str, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { errors.Error } {
+    let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0) catch {
+        std.os.Errno { code } => fail errors.validation("$path: cannot open file (${std.os.Errno.name(std.os.Errno { code })})"),
+    }
+    defer std.os.close_quiet(move fd)
+    check_kind(fd, path, TYPE_REGULAR)?
+    let probe: u64 = if limit == std.u64.MAX { limit } else { limit + 1 }
+    let data: Vec<u8> = read_all(fd, path, probe)?
+    if data.len() > limit { fail errors.validation("$path: file exceeds the size limit") }
+    data
+}
+
+pub fn lock_profile(root: std.os.DirFd) -> ProfileLock needs { std.os.Libc } fails { errors.Error } {
+    let flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd: std.os.Fd = root.open_at_bytes(LOCK_FILE, flags, 0o600) catch { std.os.Errno { code } => fail refusal(code, LOCK_FILE) }
+    errdefer std.os.close_quiet(move fd)
+    check_kind(fd, LOCK_FILE, TYPE_REGULAR)?
+    check_single_link(fd)?
+    try { std.os.fchmod(fd.borrow().raw_fd(), 0o600)? } catch { std.os.Errno { code } => fail refusal(code, LOCK_FILE) }
+    try { std.os.flock(fd, .Exclusive)? } catch { std.os.Errno { .. } => fail errors.lock("cannot take the profile lock") }
+    check_single_link(fd)?
+    ProfileLock { file: fd }
+}
+
+pub fn probe_profile_lock(root: std.os.DirFd) -> Availability needs { std.os.Libc } fails { errors.Error } {
+    let .Some(fd) = open_entry(root, LOCK_FILE, std.os.O_RDONLY, LOCK_FILE, false)? else { return .Absent }
+    defer std.os.close_quiet(move fd)
+    check_single_link(fd)?
+    try_lock(fd, .SharedNonBlocking, LOCK_FILE)?
+}
+
+pub fn unlock_profile(move lock: ProfileLock) needs { std.os.Libc } {
+    let ProfileLock { file } = lock
+    std.os.close_quiet(move file)
+}
+
+pub fn lock_database(path: str, timeout_ms: i32) -> Option<DbGuard> needs { std.os.Libc, Sqlite } fails { errors.Error } {
+    let name: str = database_name(path)
+    let .Some(identity) = database_inode(name)? else { return .None }
+    let addr: u64 = open_database(name, SQLITE_OPEN_READWRITE, timeout_ms)?
+    let code: i32 = Sqlite.exec(addr, c"BEGIN EXCLUSIVE", 0, 0, 0)
+    if code == SQLITE_READONLY || code == SQLITE_CANTOPEN {
+        close_database(addr)
+        addr = open_database(name, SQLITE_OPEN_READONLY, timeout_ms)?
+        code = Sqlite.exec(addr, c"BEGIN", 0, 0, 0)
+        if code == 0 { code = Sqlite.exec(addr, c"SELECT name FROM sqlite_schema LIMIT 1", 0, 0, 0) }
+    }
+    if code != 0 {
+        let extended: i32 = Sqlite.extended_errcode(addr)
+        close_database(addr)
+        if code == SQLITE_BUSY || code == SQLITE_LOCKED { fail errors.lock("T3 server database is busy; stop T3 and retry") }
+        fail errors.lock("cannot lock the T3 server database (SQLite code $extended)")
+    }
+    let guard: DbGuard = DbGuard { addr }
+    errdefer unlock_database(move guard)
+    let .Some(current) = database_inode(name)? else { fail errors.security("server database was replaced while locking") }
+    if current != identity { fail errors.security("server database was replaced while locking") }
+    .Some(guard)
+}
+
+pub fn probe_database(path: str) -> Availability needs { std.os.Libc, Sqlite } fails { errors.Error } {
+    let name: str = database_name(path)
+    let wal: bool = {
+        let .Some(fd) = open_path(name, DATABASE, false)? else { return .Absent }
+        defer std.os.close_quiet(move fd)
+        let header: Vec<u8> = read_all(fd, DATABASE, WAL_VERSION_BYTE + 1)?
+        let is_wal: bool = header.len() > WAL_VERSION_BYTE && header[WAL_VERSION_BYTE] == 2
+        if !is_wal && try_lock(fd, .RangeTestExclusive { start: SQLITE_LOCK_START, len: SQLITE_LOCK_LEN }, DATABASE)? is .Busy {
+            return .Busy
+        }
+        is_wal
+    }
+    if wal { return probe_wal_writer("$name-shm")? }
+    let addr: u64 = open_database(name, SQLITE_OPEN_READONLY, 0)?
+    defer close_database(addr)
+    let code: i32 = Sqlite.exec(addr, c"SELECT name FROM sqlite_schema LIMIT 1", 0, 0, 0)
+    if code == SQLITE_BUSY || code == SQLITE_LOCKED { return .Busy }
+    if code != 0 { fail errors.lock("cannot read the T3 server database (SQLite code ${Sqlite.extended_errcode(addr)})") }
+    .Free
+}
+
+pub fn unlock_database(move guard: DbGuard) needs { Sqlite } {
+    let DbGuard { addr } = guard
+    close_database(addr)
+}
+
+pub fn inspect_lock(path: str) -> LockState needs { std.os.Libc, Proc } {
+    let clean: str = clean_path(path)
+    let parent: str = std.path.parent(clean) ?? "."
+    let name: str = locate(clean).name
+    let target: str = try {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(parent)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if !is_type(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?, TYPE_LINK) { return .Indeterminate }
+        let buffer: [u8; 1024] = [0; 1024]
+        let length: u64 = std.os.readlinkat(dir, name, mut buffer)?
+        std.text.from_utf8_slice(buffer[0..length])?
+    } catch {
+        std.os.Errno { code } => return if code == std.os.ENOENT || code == std.os.ENOTDIR { .Absent } else { .Indeterminate },
+        std.Malformed { .. } => return .Indeterminate,
+    }
+    let owner: std.text.Pair = std.text.rsplit_once(target, "-") catch { std.NotFound { .. } => return .Indeterminate }
+    let pid: i64 = std.num.parse_i64(owner.after) catch {
+        std.Malformed { .. } => return .Indeterminate,
+        std.Overflow { .. } => return .Indeterminate,
+    }
+    if pid < 1 || pid > 0x7fffffff { return .Indeterminate }
+    if !(host_name() is .Some(host) && host == owner.before) { return .Indeterminate }
+    try {
+        Proc.kill(pid.to_i32(), 0)?
+        .Active
+    } catch { std.os.Errno { code } => if code == std.os.ESRCH { .Stale } else { .Active } }
+}
+
+pub fn unset_variable(name: str) needs { Proc } fails { errors.Error } {
+    provide { std.mem.Arena } {
+        try { let _ = Proc.unsetenv(std.ffi.CStr.from_bytes(std.bytes.of_str(name))?)? } catch {
+            std.Malformed { .. } => fail errors.general("cannot unset $name"),
+            std.os.Errno { .. } => fail errors.general("cannot unset $name"),
+        }
+    }
+}
+
+pub fn exec_program(command: Vec<std.bytes.Bytes>) needs { Proc } fails { errors.Error } {
+    provide { std.mem.Arena } {
+        try {
+            let argv: Vec<u64> = []
+            for word in command { argv.push(std.ffi.CStr.from_bytes(word)?.as_ptr()) }
+            argv.push(0)
+            let _ = Proc.execvp(std.ffi.CStr.from_bytes(command[0])?, argv)?
+        } catch {
+            std.Malformed { .. } => fail errors.usage("exec arguments must not contain NUL bytes"),
+            std.os.Errno { code } => fail errors.general("cannot run the command (${std.os.Errno.name(std.os.Errno { code })})"),
+        }
+    }
+}
+
+struct Location {
+    dir: str
+    name: str
+}
+
+priv fn locate(path: str) -> Location {
+    try {
+        let parts: std.text.Pair = std.text.rsplit_once(path, "/")?
+        Location { dir: parts.before, name: parts.after }
+    } catch { std.NotFound { .. } => Location { dir: "", name: path.clone() } }
+}
+
+priv fn refusal(code: i32, label: str) -> errors.Error {
+    if code == std.os.ELOOP || code == EMLINK || code == std.os.ENOTDIR || code == ENXIO || code == std.os.ENOTSUP
+        || (std.os.macos() && code == DARWIN_EOPNOTSUPP)
+    {
+        return errors.security("$label: symlink or unexpected file type")
+    }
+    errors.general("$label: ${std.os.Errno.name(std.os.Errno { code })}")
+}
+
+priv fn is_type(st: std.sys.CStat, kind: u16) -> bool { std.sys.stat_mode(st) & TYPE_MASK == kind }
+
+priv fn inode_of(st: std.sys.CStat) -> Inode { Inode { device: std.sys.stat_dev(st), number: std.sys.stat_ino(st) } }
+
+priv fn check_kind(fd: std.os.Fd, label: str, kind: u16) needs { std.os.Libc } fails { errors.Error } {
+    let st: std.sys.CStat = fd.fstat() catch { std.os.Errno { code } => fail refusal(code, label) }
+    if !is_type(st, kind) { fail errors.security("$label: unexpected file type") }
+}
+
+priv fn check_single_link(fd: std.os.Fd) needs { std.os.Libc } fails { errors.Error } {
+    let st: std.sys.CStat = fd.fstat() catch { std.os.Errno { code } => fail refusal(code, LOCK_FILE) }
+    if std.sys.stat_nlink(st) != 1 { fail errors.security("$LOCK_FILE: unexpected hard link") }
+}
+
+priv fn as_dir(move fd: std.os.Fd) -> std.os.DirFd needs { std.os.Libc } { std.os.DirFd.from_raw(std.os.into_raw(move fd)) }
+
+priv fn guard_flags(want_dir: bool) -> i32 {
+    let flags: i32 = std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    if want_dir { flags | std.os.o_directory() } else { flags }
+}
+
+priv fn open_path(path: str, label: str, want_dir: bool) -> Option<std.os.Fd> needs { std.os.Libc } fails { errors.Error } {
+    let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_RDONLY | guard_flags(want_dir), 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail refusal(code, label)
+        }
+    }
+    errdefer std.os.close_quiet(move fd)
+    check_kind(fd, label, if want_dir { TYPE_DIR } else { TYPE_REGULAR })?
+    .Some(fd)
+}
+
+priv fn open_entry(dir: std.os.DirFd, name: str, access: i32, label: str, want_dir: bool) -> Option<std.os.Fd> needs { std.os.Libc } fails { errors.Error } {
+    let fd: std.os.Fd = dir.open_at_bytes(name, access | guard_flags(want_dir), 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail refusal(code, label)
+        }
+    }
+    errdefer std.os.close_quiet(move fd)
+    check_kind(fd, label, if want_dir { TYPE_DIR } else { TYPE_REGULAR })?
+    .Some(fd)
+}
+
+priv fn open_dir(root: std.os.DirFd, path: str, create_mode: Option<u32>, mut created: Vec<str>) -> Option<std.os.DirFd> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(first) = open_entry(root, ".", std.os.O_RDONLY, ".", true)? else { fail errors.general("stateDir disappeared") }
+    let current: std.os.DirFd = as_dir(move first)
+    if path == "" { return .Some(current) }
+    let prefix: str = ""
+    for segment in path.split("/") {
+        if !prefix.is_empty() { prefix.push("/") }
+        prefix.push(segment)
+        let next: Option<std.os.DirFd> = enter(current, segment, prefix, create_mode, mut created) catch {
+            errors.Error { kind, detail } => {
+                std.os.DirFd.close_quiet(move current)
+                fail errors.Error { kind, detail }
+            }
+        }
+        std.os.DirFd.close_quiet(move current)
+        let .Some(dir) = next else { return .None }
+        current = dir
+    }
+    .Some(current)
+}
+
+priv fn enter(parent: std.os.DirFd, segment: str, prefix: str, create_mode: Option<u32>, mut created: Vec<str>) -> Option<std.os.DirFd> needs { std.os.Libc } fails { errors.Error } {
+    if segment == "" || segment == "." || segment == ".." { fail errors.security("unsafe path segment") }
+    if open_entry(parent, segment, std.os.O_RDONLY, prefix, true)? is .Some(fd) { return .Some(as_dir(move fd)) }
+    let .Some(mode) = create_mode else { return .None }
+    let made: bool = try {
+        parent.mkdir_at_bytes(segment, mode)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EEXIST { fail refusal(code, prefix) }
+            false
+        }
+    }
+    let .Some(fd) = open_entry(parent, segment, std.os.O_RDONLY, prefix, true)? else { fail errors.general("$prefix: directory disappeared") }
+    if made {
+        errdefer std.os.close_quiet(move fd)
+        try { std.os.fchmod(fd.borrow().raw_fd(), mode)? } catch { std.os.Errno { code } => fail refusal(code, prefix) }
+        created.push(prefix.clone())
+    }
+    .Some(as_dir(move fd))
+}
+
+priv fn read_all(fd: std.os.Fd, label: str, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { errors.Error } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        while data.len() < limit {
+            if data.read_from_fd_upto(fd, std.num.min(limit - data.len(), 65536))? == 0 { break }
+        }
+    } catch { std.os.Errno { code } => fail refusal(code, label) }
+    data.into_vec()
+}
+
+priv fn try_lock(fd: std.os.Fd, mode: std.os.FlockMode, label: str) -> Availability needs { std.os.Libc } fails { errors.Error } {
+    try {
+        std.os.flock(fd, mode)?
+        .Free
+    } catch { std.os.Errno { code } => {
+        if code != std.os.EAGAIN { fail refusal(code, label) }
+        .Busy
+    } }
+}
+
+priv fn database_name(path: str) -> str {
+    let clean: str = clean_path(path)
+    if clean.starts_with("/") { clean } else { "./$clean" }
+}
+
+priv fn probe_wal_writer(index: str) -> Availability needs { std.os.Libc } fails { errors.Error } {
+    let .Some(fd) = open_path(index, DATABASE, false)? else { return .Free }
+    defer std.os.close_quiet(move fd)
+    try_lock(fd, .RangeTestExclusive { start: WAL_WRITE_LOCK, len: 1 }, DATABASE)?
+}
+
+priv fn database_inode(path: str) -> Option<Inode> needs { std.os.Libc } fails { errors.Error } {
+    let st: std.sys.CStat = std.os.lstat_bytes(path) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail refusal(code, DATABASE)
+        }
+    }
+    if !is_type(st, TYPE_REGULAR) { fail errors.security("$DATABASE: expected a regular file") }
+    .Some(inode_of(st))
+}
+
+priv fn open_database(path: str, flags: i32, timeout_ms: i32) -> u64 needs { Sqlite } fails { errors.Error } {
+    let handle: DbHandle = DbHandle { addr: 0 }
+    let code: i32 = provide { std.mem.Arena } {
+        try { Sqlite.open_v2(std.ffi.CStr.from_str(path)?, mut handle, flags, 0) } catch {
+            std.Malformed { .. } => fail errors.security("$DATABASE: unsafe path"),
+        }
+    }
+    if code == 0 { code = Sqlite.busy_timeout(handle.addr, timeout_ms) }
+    if code != 0 {
+        close_database(handle.addr)
+        if code == SQLITE_BUSY || code == SQLITE_LOCKED { fail errors.lock("T3 server database is busy; stop T3 and retry") }
+        fail errors.lock("cannot open the T3 server database (SQLite code $code)")
+    }
+    handle.addr
+}
+
+priv fn close_database(addr: u64) needs { Sqlite } {
+    if addr == 0 { return }
+    let _ = Sqlite.exec(addr, c"ROLLBACK", 0, 0, 0)
+    let _ = Sqlite.close(addr)
+}
+
+priv fn host_name() -> Option<str> needs { Proc } {
+    let buffer: [u8; 256] = [0; 256]
+    try {
+        Proc.gethostname(mut buffer)?
+        let end: u64 = 0
+        while end < 256 && buffer[end] != 0 { end += 1 }
+        .Some(std.text.from_utf8_slice(buffer[0..end])?)
+    } catch {
+        std.os.Errno { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}

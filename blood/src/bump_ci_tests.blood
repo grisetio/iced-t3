@@ -1,0 +1,235 @@
+namespace bump_ci
+
+const HERE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const HEAD: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const REPLIES: str = r##"#!/bin/sh
+dir=${0%/*}
+for word in "$@"; do url=$word; done
+printf '%s\n' "$*" >> "$dir/argv"
+while IFS= read -r line; do printf '%s\n' "$line" >> "$dir/stdin"; done
+while IFS= read -r known && IFS= read -r body; do
+  case "$url" in *"$known"*) printf '%s' "$body"; exit 0 ;; esac
+done < "$dir/table"
+echo 'curl: (22) The requested URL returned error: 500' >&2
+exit 22
+"##
+const PULL: str = r##"{"number":7,"head":{"ref":"@REF@","sha":"@HEAD@"},"base":{"ref":"main"},"auto_merge":@MERGE@}"##
+const CANDIDATE: str = r##"{"tag":"v1.2.3","assets":{"x":"y"}}"##
+
+priv fn ask(base: str, line: str, token: str) -> reconcile_cli.Outcome needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(sandbox.environment(base, [("GITHUB_TOKEN", token.clone())])?) } { run(sandbox.words(line.replace("@BASE@", base))) }
+}
+
+priv fn pull(ref: str, merge: str) -> str { "[${PULL.replace("@REF@", ref).replace("@HEAD@", HEAD).replace("@MERGE@", merge)}]" }
+
+priv fn contents(text: str) -> str { "{\"encoding\":\"base64\",\"content\":\"${std.enc.base64_str(std.bytes.of_str(text), .Standard)}\\n\"}" }
+
+priv fn row(key: str, body: str) -> str { "$key\n$body\n" }
+
+priv fn verdict(base: str, table: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.os.Libc,
+} fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+    sandbox.script("$base/bin/curl", REPLIES)?
+    sandbox.put("$base/bin/table", table)?
+    sandbox.put("$base/candidate.json", CANDIDATE)?
+    let outcome: reconcile_cli.Outcome = ask(base, "dedupe --repository o/r --main-sha $HERE --candidate @BASE@/candidate.json", "TOPSECRET")?
+    assert outcome.code == 0 && !outcome.err.contains("TOPSECRET")
+    "${outcome.out}${outcome.err}"
+}
+
+test "dedupe recognises a pull request that already pins the candidate" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-dedupe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let open: str = "head=o%3Achore%2Fbump-t3&"
+        let held: str = "head=o%3Achore%2Fbump-t3-held&"
+        let ready: str = pull("chore/bump-t3", r#"{"merge_method":"squash"}"#)
+        let parents: str = "{\"parents\":[{\"sha\":\"$HERE\"}]}"
+        let commit: str = row("commits/$HEAD", parents)
+        let place: str = "contents/releases/upstream.json?ref=$HEAD"
+        let pinned: str = row(place, contents(CANDIDATE))
+        let same: str = verdict(base, "${row(open, ready)}$commit$pinned")?
+        assert same == "duplicate\nbump-t3 dedupe: pull request #7 already pins 'v1.2.3' on top of main $HERE\n"
+        let argv: str = sandbox.text_of("$base/bin/argv")
+        assert argv.contains("-q --proto =https --fail --silent --show-error --location --max-redirs 5 ") && argv.contains("https://api.github.com/repos/o/r/pulls?state=open&head=o%3Achore%2Fbump-t3&base=main")
+        assert !argv.contains("TOPSECRET") && sandbox.text_of("$base/bin/stdin").contains("header = \"Authorization: Bearer TOPSECRET\"\nmax-redirs = 0\n")
+        assert verdict(base, "${row(open, "[]")}${row(held, pull("chore/bump-t3-held", "null"))}$commit$pinned")?.starts_with("duplicate\n")
+        for case in [
+            ("[]", parents.clone(), "no open bump pull request on chore/bump-t3"),
+            (pull("feature", "null"), parents.clone(), "does not merge chore/bump-t3 into main"),
+            (pull("chore/bump-t3", "null"), parents.clone(), "does not have squash auto-merge enabled"),
+            (pull("chore/bump-t3", r#"{"merge_method":"merge"}"#), parents.clone(), "does not have squash auto-merge enabled"),
+            (ready.replace(HEAD, "../../evil"), parents.clone(), "has an invalid head SHA"),
+            (ready.clone(), parents.replace(HERE, HEAD), "has parents ['$HEAD'], not current main $HERE"),
+            (ready.clone(), "{\"parents\":[{\"sha\":\"$HERE\"},{\"sha\":\"$HEAD\"}]}", "not current main"),
+        ] {
+            let said: str = verdict(base, "${row(open, case.0)}${row(held, "[]")}${row("commits/$HEAD", case.1)}$pinned")?
+            assert said.starts_with("proceed\n") && sandbox.mention(said, case.2) == case.2
+        }
+        let other: str = verdict(base, "${row(open, ready)}${row(held, "[]")}$commit${row(place, contents(r#"{"tag":"v1.2.2"}"#))}")?
+        assert sandbox.mention(other, "pins 'v1.2.2', candidate pins 'v1.2.3'") == "pins 'v1.2.2', candidate pins 'v1.2.3'"
+        assert verdict(base, "")? == "proceed\nbump-t3 dedupe: check failed, continuing with the bump: GET https://api.github.com/repos/o/r/pulls?state=open&head=o%3Achore%2Fbump-t3&base=main failed: HTTP 500\n"
+        let silent: reconcile_cli.Outcome = ask(base, "dedupe --repository o/r --main-sha $HERE --candidate @BASE@/candidate.json", "")?
+        assert silent.code == 0 && silent.out == "proceed\n" && silent.err.contains("GITHUB_TOKEN is not set")
+        for line in ["--repository noslash --main-sha $HERE", "--repository o/r --main-sha abc"] {
+            let failed: reconcile_cli.Outcome = ask(base, "dedupe $line --candidate @BASE@/candidate.json", "t")?
+            assert failed.code == 0 && failed.out == "proceed\n" && failed.err.contains("check failed")
+        }
+        assert ask(base, "dedupe --repository o/r", "t")?.code == 2
+    }
+}
+
+test "write-output appends a safe tag and nothing else" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-output")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let line: str = "write-output --pin @BASE@/pin.json --github-output @BASE@/out"
+        sandbox.put("$base/out", "existing=1\n")?
+        for tag in ["\"v1\\nchanged=false\"", "\"-v1\"", "\"v1 2\"", "\"\"", "\"v1;rm\"", "\"../v1\"", "12", "null"] {
+            sandbox.put("$base/pin.json", "{\"tag\":$tag}")?
+            let refused: reconcile_cli.Outcome = ask(base, line, "")?
+            assert refused.code == 1 && refused.err.starts_with("bump-t3 write-output: refusing unsafe release tag: ") && refused.err.ends_with("\n")
+            assert [part.clone() for part in refused.err.split("\n")].len() == 2
+        }
+        for text in ["[\"v1\"]", "\"v1\"", "{"] {
+            sandbox.put("$base/pin.json", text)?
+            assert ask(base, line, "")?.code == 1
+        }
+        assert sandbox.text_of("$base/out") == "existing=1\n"
+        sandbox.put("$base/pin.json", r#"{"tag":"v0.0.16-rc.1+build_2"}"#)?
+        assert ask(base, line, "")?.code == 0
+        assert sandbox.text_of("$base/out") == "existing=1\nchanged=true\nnew_tag=v0.0.16-rc.1+build_2\n"
+    }
+}
+
+priv fn stage(base: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let _ = (try std.sys.Fs.remove_tree("$base/artifact")).ok()
+    for rel in [bump.PIN, FACTS, OPTIONAL[0], OPTIONAL[1]] {
+        sandbox.put("$base/repo/$rel", "{\"old\":true}")?
+        sandbox.put("$base/artifact/$rel", if rel == bump.PIN { r#"{"tag":"v1.2.3"}"# } else { "{\"new\":\"$rel\"}" })?
+    }
+    sandbox.put("$base/repo/$CODEC", "export const old=1;")?
+    sandbox.put("$base/artifact/$CODEC", "export const fresh='//';")?
+}
+
+test "apply-artifact copies exactly the allowed files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let line: str = "apply-artifact --artifact @BASE@/artifact --dest @BASE@/repo --tag=v1.2.3"
+        stage(base)?
+        assert ask(base, line, "")?.code == 0
+        assert sandbox.text_of("$base/repo/${bump.PIN}") == r#"{"tag":"v1.2.3"}"# && sandbox.text_of("$base/repo/$CODEC") == "export const fresh='//';"
+        assert sandbox.text_of("$base/repo/${OPTIONAL[0]}").contains("new") && !std.sys.Fs.exists("$base/artifact")?
+        stage(base)?
+        for rel in OPTIONAL { std.os.unlink("$base/artifact/$rel")? }
+        assert ask(base, line, "")?.code == 0
+        assert sandbox.text_of("$base/repo/${OPTIONAL[0]}") == "{\"old\":true}" && sandbox.text_of("$base/repo/$FACTS").contains("new")
+        for case in [
+            ("extra.json", "{}", "unexpected=['extra.json'] missing=[]"),
+            (CODEC, "", "releases/upstream.codec.mjs is not an ES module"),
+            (CODEC, "export{a};//x", "releases/upstream.codec.mjs contains a comment"),
+            (FACTS, "[]", "releases/upstream.facts.json is not a JSON object"),
+            (OPTIONAL[0].clone(), "{", "manifest/examples/full-compiled.json is not valid JSON"),
+            (bump.PIN, r#"{"tag":"v9"}"#, "releases/upstream.json tag does not match the bump job output"),
+        ] {
+            stage(base)?
+            sandbox.put("$base/artifact/${case.0}", case.1)?
+            let refused: reconcile_cli.Outcome = ask(base, line, "")?
+            assert refused.code == 1 && sandbox.mention(refused.err, case.2) == case.2
+            assert std.sys.Fs.exists("$base/artifact")? && sandbox.text_of("$base/repo/${bump.PIN}") == "{\"old\":true}"
+        }
+        for rel in REQUIRED {
+            stage(base)?
+            std.os.unlink("$base/artifact/$rel")?
+            assert ask(base, line, "")?.err.contains("unexpected=[] missing=['$rel']")
+        }
+        assert ask(base, "apply-artifact --artifact @BASE@/artifact --dest @BASE@/repo --tag -v1", "")?.code == 2
+        assert ask(base, "apply-artifact --artifact @BASE@/artifact --dest @BASE@/repo --tag=v1;x", "")?.err.contains("refusing unsafe release tag: 'v1;x'")
+        stage(base)?
+        sandbox.put_bytes("$base/artifact/$CODEC", [0xff, 0xfe])?
+        assert ask(base, line, "")?.err.contains("is not valid UTF-8")
+    }
+}
+
+test "apply-artifact never follows a link in or out" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let line: str = "apply-artifact --artifact @BASE@/artifact --dest @BASE@/repo --tag=v1.2.3"
+        let victim: str = "$base/victim"
+        sandbox.put(victim, "untouched")?
+        stage(base)?
+        std.os.unlink("$base/artifact/$FACTS")?
+        std.sys.Fs.symlink(victim, "$base/artifact/$FACTS")?
+        assert ask(base, line, "")?.err.contains("artifact contains a symlink: $FACTS")
+        stage(base)?
+        std.sys.Fs.symlink("$base/repo", "$base/artifact/evil")?
+        assert ask(base, line, "")?.err.contains("artifact contains a symlink: evil")
+        std.sys.Fs.symlink("$base/artifact", "$base/alias")?
+        assert ask(base, "apply-artifact --artifact @BASE@/alias/ --dest @BASE@/repo --tag=v1.2.3", "")?.err.contains("alias is not a real directory")
+        stage(base)?
+        std.os.unlink("$base/repo/$FACTS")?
+        std.sys.Fs.symlink(victim, "$base/repo/$FACTS")?
+        assert ask(base, line, "")?.err.contains("refusing to overwrite symlink: $FACTS")
+        std.os.unlink("$base/repo/$FACTS")?
+        stage(base)?
+        std.sys.Fs.rename("$base/repo/manifest/examples", "$base/elsewhere")?
+        std.sys.Fs.symlink("$base/elsewhere", "$base/repo/manifest/examples")?
+        assert ask(base, line, "")?.err.contains("refusing to write through non-directory or symlink")
+        assert sandbox.text_of(victim) == "untouched" && sandbox.text_of("$base/elsewhere/full-compiled.json") == "{\"old\":true}"
+        assert sandbox.text_of("$base/repo/${bump.PIN}") == "{\"old\":true}"
+    }
+}
+
+priv fn hold(base: str, before: str, after: str, more: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.os.Libc,
+} fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+    sandbox.put("$base/before.json", before)?
+    sandbox.put("$base/after.json", after)?
+    sandbox.put("$base/out", "")?
+    let outcome: reconcile_cli.Outcome = ask(base, "check-hold --base-facts @BASE@/before.json --candidate-facts @BASE@/after.json --github-output @BASE@/out$more", "")?
+    assert outcome.code == 0 && outcome.err == "" && sandbox.text_of("$base/out") == outcome.out
+    outcome.out
+}
+
+test "check-hold holds a release whose sync capability or facts moved" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-hold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let now: str = sandbox.FACTS
+        let synced: str = now.replace("Sync\": false", "Sync\": true")
+        assert hold(base, now, now.replace("9.8.7", "9.9.0"), "")? == "hold=false\nhold_reason=\n"
+        assert hold(base, now, now, " --t3-bin @BASE@/bin/t3")? == "hold=false\nhold_reason=\n"
+        assert hold(base, now, synced, "")? == "hold=true\nhold_reason=serverClientSettingsSync changed from false to true (pingdotgg/t3code#58867)\n"
+        assert hold(base, synced, now, "")?.contains("changed from true to false")
+        assert hold(base, synced, synced, " --t3-bin @BASE@/bin/t3")?.contains("hold=true\nhold_reason=the T3 runtime lacks the client settings sync marker")
+        for case in [
+            (now.replace("\"serverClientSettingsSync\": false", "\"serverClientSettingsSync\": \"no\""), "do not state serverClientSettingsSync"),
+            (now.replace("[\"clientSettingsUpdated\", \"SparseClientSettings\"]", "[]"), "name no pr58867Markers"),
+            (now.replace("\"sourceTag\": \"v9.8.7\"", "\"sourceTag\": \"v1\\nhold=false\""), "were extracted from 'v1\\x0ahold=false'"),
+            (now.replace("\"cssHooks\"", "\"hooks\""), "themes.cssHooks shrank from 1 to 0 entries"),
+            (now.replace("\"providers\"", "\"drivers\""), "the candidate facts are unusable"),
+            ("{", "the candidate facts are unusable"),
+        ] {
+            let said: str = hold(base, now, case.0, "")?
+            assert said.starts_with("hold=true\nhold_reason=") && [part.clone() for part in said.split("\n")].len() == 3
+            assert sandbox.mention(said, case.1) == case.1
+        }
+        assert hold(base, "[]", now, "")?.contains("the base facts are unusable")
+        assert hold(base, now, now, " --t3-bin @BASE@/none")?.contains("the T3 runtime could not be inspected")
+        assert ask(base, "check-hold --base-facts x", "")?.code == 2
+        for line in ["", "other", "dedupe extra", "write-output"] { assert "$line ${ask(base, line, "")?.code}" == "$line 2" }
+        for line in ["--help", "dedupe --help", "write-output -h", "apply-artifact -h", "check-hold -h"] { assert ask(base, line, "")?.out.contains("check-hold --base-facts") }
+    }
+}

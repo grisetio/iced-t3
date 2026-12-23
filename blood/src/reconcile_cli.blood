@@ -1,0 +1,242 @@
+namespace reconcile_cli
+
+const PROGRAM: str = "t3-reconcile"
+const COMMANDS: [str; 4] = ["apply", "diff", "adopt", "exec"]
+const ACTIONS: [reconcile.Action; 5] = [.Applied, .PreservedUserEdit, .Retired, .Migrated, .Unchanged]
+const DEFERRED_NOTICE: str = "Desktop changes are deferred until T3 Code Desktop exits.\n"
+const RETRY_NOTICE: str = "$PROGRAM: T3 Code Desktop still holds its lock, so adopt did not overwrite every selected declaration, and later apply runs will not do it. Run the same adopt command again after T3 Code Desktop exits.\n"
+
+pub struct Outcome {
+    pub code: u8
+    pub out: str
+    pub err: str
+    pub command: Vec<std.bytes.Bytes>
+}
+
+struct Options {
+    state_dir: Option<str>
+    manifest: Option<str>
+    database: Option<str>
+    operations: Vec<str>
+    all: bool
+    json: bool
+    check: bool
+    verbose: bool
+    help: bool
+}
+
+pub fn is_command(word: str) -> bool { std.slice.any(COMMANDS, { name => name == word }) }
+
+pub fn run(args: Vec<std.bytes.Bytes>, now_ms: i64) -> Outcome needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} {
+    try { dispatch(args, now_ms)? } catch {
+        errors.Error { kind, detail } => failed(errors.Error { kind, detail }),
+        commit.Crash { .. } => failed(errors.general("interrupted")),
+    }
+}
+
+pub fn failed(error: errors.Error) -> Outcome {
+    Outcome { code: errors.exit_code(error.kind), out: "", err: "$PROGRAM: ${errors.message(error)}\n", command: [] }
+}
+
+pub fn encode(report: runner.Report) -> json.Value {
+    let events: Vec<json.Value> = [encode_event(event) for event in report.events]
+    let summary: Vec<json.Entry> = [json.field(action.name(), .Int(count(report, action))) for action in ACTIONS]
+    summary.push(json.field(reconcile.Action.Deferred.name(), .Int(count(report, .Deferred))))
+    .Object([
+        json.field("events", .List(events)),
+        json.field("summary", .Object(summary)),
+        json.field("hasChanges", .Bool(report.changed)),
+        json.field("pendingRecovery", .Bool(report.pending_recovery)),
+        json.field("recovered", .Bool(report.recovered)),
+        json.field("pendingDesktopExit", .Bool(report.pending_exit)),
+    ])
+}
+
+pub fn describe(report: runner.Report, verbose: bool) -> str {
+    if report.pending_recovery && !report.pending_exit { return "Pending recovery: run apply before comparing this profile.\n" }
+    let out: str = ""
+    if report.recovered { out.push("Recovered pending commit.\n") }
+    if report.pending_recovery { out.push("Recovery of a pending commit is deferred until T3 Code Desktop exits.\n") }
+    for event in report.events {
+        if !verbose && event.action is .Unchanged { continue }
+        out.push("${event.action.name()} ${event.kind} ")
+        json.push_string(mut out, event.id)
+        out.push(" ")
+        json.push_string(mut out, event.file)
+        out.push(" ${json.spaced(json.texts(event.path))}\n")
+    }
+    let totals: Vec<str> = ["${action.name()}=${count(report, action)}" for action in ACTIONS]
+    if report.pending_exit { totals.push("deferred=${count(report, .Deferred)}") }
+    out.push(std.text.join(totals, " "))
+    out.push("\n")
+    if report.pending_exit { out.push(DEFERRED_NOTICE) }
+    out
+}
+
+priv fn encode_event(event: reconcile.Event) -> json.Value {
+    let mode: json.Value = .Null
+    if event.mode is .Some(found) { mode = json.text(found.name()) }
+    .Object([
+        json.field("kind", json.text(event.kind)),
+        json.field("id", json.text(event.id)),
+        json.field("target", json.text(event.target)),
+        json.field("relativePath", json.text(event.file)),
+        json.field("path", json.texts(event.path)),
+        json.field("mode", mode),
+        json.field("strategy", json.text(event.strategy)),
+        json.field("action", json.text(event.action.name())),
+    ])
+}
+
+priv fn count(report: runner.Report, action: reconcile.Action) -> i64 {
+    let total: i64 = 0
+    for event in report.events {
+        if event.action == action { total += 1 }
+    }
+    total
+}
+
+priv fn help(command: str) -> str {
+    let required: str = "--state-dir STATE_DIR --manifest MANIFEST"
+    let locked: str = "[--server-owner-db SERVER_OWNER_DB] [--verbose]"
+    match command {
+        "apply" => "usage: $PROGRAM apply [-h] $required $locked\n",
+        "diff" => "usage: $PROGRAM diff [-h] $required [--json] [--check]\n\n--check exits ${errors.EXIT_PENDING} when changes, deferrals or conflicts are pending.\n",
+        "adopt" => "usage: $PROGRAM adopt [-h] $required $locked (--operation-id OPERATION_ID | --all)\n\nExits ${errors.EXIT_PENDING} when T3 Code Desktop blocks a selected declaration; run it again after Desktop exits.\n",
+        "exec" => "usage: $PROGRAM exec [-h] $required $locked\n\nAppend -- <command> [args ...] to run the command after applying.\n",
+        _ => "usage: $PROGRAM [-h] {apply,diff,adopt,exec} ...\n",
+    }
+}
+
+priv fn invalid(command: str) -> errors.Error {
+    let place: str = if command == "" { PROGRAM } else { "$PROGRAM $command" }
+    errors.usage("invalid arguments; see $place --help")
+}
+
+priv fn parse(command: str, args: [std.bytes.Bytes]) -> Options fails { errors.Error } {
+    let options: Options = Options {
+        state_dir: .None,
+        manifest: .None,
+        database: .None,
+        operations: [],
+        all: false,
+        json: false,
+        check: false,
+        verbose: false,
+        help: false,
+    }
+    let at: u64 = 0
+    while at < args.len() {
+        let word: str = args[at].to_str() catch { std.Malformed { .. } => fail invalid(command) }
+        at += 1
+        if word == "-h" || word == "--help" {
+            options.help = true
+            return options
+        }
+        if command != "diff" && word == "--verbose" {
+            options.verbose = true
+            continue
+        }
+        if command == "adopt" && word == "--all" {
+            options.all = true
+            continue
+        }
+        if command == "diff" && (word == "--json" || word == "--check") {
+            if word == "--json" { options.json = true } else { options.check = true }
+            continue
+        }
+        let name: str = word.clone()
+        let value: str = ""
+        if (try std.text.split_once(word, "=")).ok() is .Some(pair) {
+            name = pair.before.clone()
+            value = pair.after.clone()
+        } else {
+            if at >= args.len() { fail invalid(command) }
+            value = args[at].to_str() catch { std.Malformed { .. } => fail invalid(command) }
+            if value.starts_with("-") && value.len() > 1 { fail invalid(command) }
+            at += 1
+        }
+        match name {
+            "--state-dir" => { options.state_dir = .Some(value) }
+            "--manifest" => { options.manifest = .Some(value) }
+            "--server-owner-db" if command != "diff" => { options.database = .Some(value) }
+            "--operation-id" if command == "adopt" => options.operations.push(value),
+            _ => fail invalid(""),
+        }
+    }
+    options
+}
+
+priv fn dispatch(args: Vec<std.bytes.Bytes>, now_ms: i64) -> Outcome needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { errors.Error, commit.Crash } {
+    if args.is_empty() { fail invalid("") }
+    let command: str = args[0].to_str() catch { std.Malformed { .. } => fail invalid("") }
+    if command == "-h" || command == "--help" { return Outcome { code: errors.EXIT_OK, out: help(""), err: "", command: [] } }
+    if !is_command(command) { fail invalid("") }
+    let end: u64 = args.len()
+    let child: Vec<std.bytes.Bytes> = []
+    if command == "exec" {
+        for i in 1..args.len() {
+            if args[i].len() == 2 && args[i].byte(0) == '-' && args[i].byte(1) == '-' {
+                end = i
+                break
+            }
+        }
+        for i in end + 1..args.len() { child.push(args[i].clone()) }
+    }
+    let options: Options = parse(command, args.view_of()[1..end])?
+    if options.help { return Outcome { code: errors.EXIT_OK, out: help(command), err: "", command: [] } }
+    let .Some(state_dir) = options.state_dir else { fail invalid(command) }
+    let .Some(path) = options.manifest else { fail invalid(command) }
+    if command == "adopt" && options.all != options.operations.is_empty() { fail invalid(command) }
+    if command == "exec" && (child.is_empty() || child[0].len() == 0) { fail errors.usage("exec requires -- <command> [args ...]") }
+    let request: runner.Request = runner.Request {
+        state_dir: state_dir.clone(),
+        manifest: path.clone(),
+        database: options.database.clone(),
+        operations: options.operations.clone(),
+        all: options.all,
+        now_ms,
+    }
+    if command == "diff" { return compare(request, options)? }
+    let report: runner.Report = runner.apply(request)?
+    if command != "exec" {
+        let blocked: bool = command == "adopt" && (report.unadopted || report.pending_recovery)
+        return Outcome {
+            code: if blocked { errors.EXIT_PENDING } else { errors.EXIT_OK },
+            out: describe(report, options.verbose),
+            err: if blocked { RETRY_NOTICE } else { "" },
+            command: [],
+        }
+    }
+    if report.pending_recovery { fail errors.recovery("a pending commit waits for T3 Code Desktop to exit") }
+    let err: str = ""
+    if options.verbose { err = describe(report, true) } else if report.pending_exit { err = DEFERRED_NOTICE }
+    Outcome { code: errors.EXIT_OK, out: "", err, command: child }
+}
+
+priv fn compare(request: runner.Request, options: Options) -> Outcome needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } fails { errors.Error } {
+    let report: runner.Report = try { runner.preview(request)? } catch {
+        errors.Error { kind, detail } => {
+            let error: errors.Error = errors.Error { kind, detail }
+            if !options.check || !(kind is .Conflict) { fail error }
+            return Outcome { code: errors.EXIT_PENDING, out: "", err: failed(error).err, command: [] }
+        }
+    }
+    let pending: bool = report.changed || report.pending_recovery || report.pending_exit
+    let out: str = if options.json { "${json.spaced(encode(report))}\n" } else { describe(report, true) }
+    Outcome { code: if options.check && pending { errors.EXIT_PENDING } else { errors.EXIT_OK }, out, err: "", command: [] }
+}

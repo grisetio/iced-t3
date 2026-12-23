@@ -21,27 +21,11 @@ let
       };
 
   rootCheckScript = ''
-    import json
-    import sys
-
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        introspection = json.load(handle)
-    with open(sys.argv[2], encoding="utf-8") as handle:
-        policy = json.load(handle)
-
-    known = {name.split(".", 1)[0] for name in introspection["defaults"]}
-    unknown = sorted(
-        key for key in policy.get("settings", {}) if key.split(".", 1)[0] not in known
-    )
-    if unknown:
-        sys.stderr.write(
-            "iced-t3: managed policy names setting(s) that T3 %s does not manage "
-            "(retired or misspelled; t3 policy check ignores them silently):\n"
-            % introspection["runtimeVersion"]
-        )
-        for key in unknown:
-            sys.stderr.write("  - %s\n" % key)
-        sys.exit(1)
+    ($runtime[0].defaults | keys | map(split(".")[0]) | unique) as $known
+    | [.settings // {} | keys[] | select((split(".")[0] as $root | $known | index($root)) == null)] as $unknown
+    | if $unknown == [] then true
+      else error("iced-t3: retired or misspelled policy settings for T3 \($runtime[0].runtimeVersion): \($unknown | join(", "))")
+      end
   '';
 
   buildPolicyFile =
@@ -56,7 +40,7 @@ let
       limits ? { },
     }:
     let
-      secrets = import ./secrets.nix { inherit lib oracleLib; };
+      secrets = import ./secrets.nix { inherit lib; };
       normalizedSettings = lib.mapAttrs normalizeSetting settings;
       badKeys = builtins.filter (key: builtins.any (segment: segment == "") (lib.splitString "." key)) (
         builtins.attrNames normalizedSettings
@@ -72,10 +56,9 @@ let
     assert lib.assertMsg (organization != "") "iced-t3: policy.organization must be non-empty";
     assert lib.assertMsg (badKeys == [ ])
       "iced-t3: policy.settings has empty setting path segment(s) in: ${lib.concatStringsSep ", " badKeys}";
-    assert secrets.assertNoPolicySecrets "policy.settings" normalizedSettings;
+    assert secrets.assertNoPolicySecrets document;
     pkgs.runCommand "iced-t3-policy.json"
       {
-        nativeBuildInputs = [ pkgs.python3 ];
         preferLocalBuild = true;
         featureReport = runtimeLib.checkRuntimeFeatures {
           inherit pkgs runtime;
@@ -88,11 +71,11 @@ let
             introspection;
         t3Binary = runtimeLib.resolveT3Binary runtime;
         policySrc = pkgs.writeText "iced-t3-policy-src.json" (builtins.toJSON document);
-        rootCheck = pkgs.writeText "iced-t3-policy-roots.py" rootCheckScript;
+        rootCheck = pkgs.writeText "iced-t3-policy-roots.jq" rootCheckScript;
       }
       ''
         test -s "$featureReport"
-        python3 "$rootCheck" "$introspectionFile" "$policySrc"
+        ${pkgs.jq}/bin/jq -e --slurpfile runtime "$introspectionFile" -f "$rootCheck" "$policySrc" >/dev/null
 
         scratch="$(mktemp -d)"
         mkdir "$scratch/home" "$scratch/config" "$scratch/data"

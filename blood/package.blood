@@ -1,0 +1,21 @@
+Package {
+    name: "iced_t3"
+    version: "0.1.0"
+    entry: "iced_t3.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "sqlite3_open_v2",
+            "sqlite3_close",
+            "sqlite3_exec",
+            "sqlite3_busy_timeout",
+            "sqlite3_extended_errcode",
+            "execvp",
+            "kill",
+            "gethostname",
+            "unsetenv",
+            "mkfifo",
+        ]
+        common: Link { libs: ["sqlite3"] }
+    }
+}

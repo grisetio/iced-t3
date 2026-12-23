@@ -1,123 +1,36 @@
 {
+  lib,
   runtimeLib,
+  packages ? { },
   schemaPath ? ../manifest/schema.json,
-  oracleScript ? ../scripts/t3_oracle.py,
 }:
 let
-  isSecretProviderRef =
-    v:
-    builtins.isAttrs v
-    &&
-      builtins.attrNames v == [
-        "provider"
-        "reference"
-      ]
-    && builtins.isString v.provider
-    && v.provider != ""
-    && builtins.isString v.reference
-    && v.reference != "";
-
-  checkValue =
-    path: value:
+  inherit (import ../modules/shared/secrets.nix { inherit lib; }) assertNoManifestSecrets;
+  oracle =
+    pkgs: oraclePackage:
     let
-      ws =
-        "("
-        + builtins.concatStringsSep "|" (
-          [ "[[:space:]]" ]
-          ++ builtins.fromJSON ''
-            [
-              "\u001c", "\u001d", "\u001e", "\u001f",
-              "\u0085", "\u00a0", "\u1680",
-              "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
-              "\u2006", "\u2007", "\u2008", "\u2009", "\u200a",
-              "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff"
-            ]
-          ''
-        )
-        + ")*";
-      authHeaderRegex = "${ws}([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn])${ws}";
-      secret = builtins.any (pattern: builtins.match pattern path != null) [
-        "cloudSpeechCredentials[.].+"
-        "providerInstances[.].+[.]config[.](serverPassword|apiKey|accessToken|apiToken|token)"
-        "mcpServers[.].+[.]transport[.]oauth[.]clientSecret([.]value)?"
-        "mcpServers[.].+[.]headers[.]${authHeaderRegex}"
-        "textGenerators[.].+[.]apiKey"
-        "usageLimitSources[.].+[.]managementKey"
-        "easDeviceHosts[.].+[.](accessToken|token|apiToken)"
-        "simlockDeviceHosts[.].+[.]agentToken"
-        "sourceControlHosts[.].+[.](token|accessToken|apiToken|personalAccessToken|appPassword|password)"
-        "sourceControlHosts[.].+[.](tokens|signIns)[.].+"
-      ];
-      hasUrlUserinfo =
-        v: builtins.isString v && builtins.match "${ws}[Hh][Tt][Tt][Pp][Ss]?://[^/?#@]+@.*" v != null;
-      isAuthHeader =
-        builtins.isAttrs value
-        && builtins.match "mcpServers[.].+[.]headers[.][^.]+" path != null
-        && builtins.isString (value.name or null)
-        && builtins.match authHeaderRegex value.name != null;
-      populatedPlaintext = v: v != null && v != "" && v != [ ] && v != { } && !(isSecretProviderRef v);
-      reject = field: throw "iced-t3: plaintext secret forbidden at ${field}";
+      package =
+        if oraclePackage != null then
+          oraclePackage
+        else
+          packages.${pkgs.stdenv.hostPlatform.system}.t3-oracle;
     in
-    if isSecretProviderRef value then
-      true
-    else if hasUrlUserinfo value then
-      reject path
-    else if secret && builtins.isString value && value != "" then
-      reject path
-    else if
-      secret && !(builtins.isAttrs value) && !(builtins.isList value) && populatedPlaintext value
-    then
-      reject path
-    else if isAuthHeader && populatedPlaintext (value.value or null) then
-      reject "${path}.value"
-    else if
-      builtins.isAttrs value
-      && (value.sensitive or false) == true
-      && populatedPlaintext (value.value or null)
-    then
-      reject "${path}.value"
-    else if builtins.isAttrs value && !(value ? outPath && (value.type or null) == "derivation") then
-      builtins.all (key: checkValue "${path}.${key}" value.${key}) (builtins.attrNames value)
-    else if builtins.isList value then
-      builtins.all (i: checkValue "${path}.${toString i}" (builtins.elemAt value i)) (
-        builtins.genList (i: i) (builtins.length value)
-      )
-    else
-      true;
+    "${package}/bin/t3-oracle";
 
-  checkUnit =
-    unit:
-    let
-      check = checkValue (builtins.concatStringsSep "." unit.path);
-    in
-    check unit.value
-    && builtins.all (form: form == { __iced_t3_absent__ = true; } || check form) (
-      unit.expectedPersistedForms or [ ]
-    );
-
-  assertNoManifestSecrets =
-    manifest:
-    builtins.all (op: checkUnit op && builtins.all checkUnit (op.leafUnits or [ ])) (
-      manifest.operations or [ ]
-    )
-    && builtins.all (key: checkValue key (manifest.defaults.${key}.value or null)) (
-      builtins.attrNames (manifest.defaults or { })
-    )
-    && builtins.all (
-      migration:
-      !(migration.params ? onlyIfValueEquals)
-      || checkValue (builtins.concatStringsSep "." migration.params.path) migration.params.onlyIfValueEquals
-    ) (manifest.migrations or [ ]);
+  inputs = "--codec ${../releases/upstream.codec.mjs} --facts ${../releases/upstream.facts.json} --secret-rules ${../data/secret-rules.json}";
 
   introspectRuntime =
-    { pkgs, runtime }:
+    {
+      pkgs,
+      runtime,
+      oraclePackage ? null,
+    }:
     pkgs.runCommand "iced-t3-introspection.json"
       {
-        nativeBuildInputs = [ pkgs.python3 ];
         t3Binary = runtimeLib.resolveT3Binary runtime;
       }
       ''
-        python3 ${oracleScript} introspect --t3-bin "$t3Binary" --output introspection.json
+        ${oracle pkgs oraclePackage} introspect --t3-bin "$t3Binary" ${inputs} --output introspection.json
         mv introspection.json "$out"
       '';
 
@@ -128,20 +41,18 @@ let
       runtime,
       manifest,
       introspection ? null,
+      oraclePackage ? null,
       requiredFeatures ? [ ],
       checkThemeFiles ? true,
+      allowUnknownClientKeys ? false,
     }:
     let
-      inherit (pkgs) lib;
       fromAttrs = builtins.isAttrs manifest && !lib.isDerivation manifest;
-      fromPath = builtins.isPath manifest;
       compile = command == "compile";
     in
-    assert !fromAttrs || assertNoManifestSecrets manifest;
-    assert !fromPath || assertNoManifestSecrets (builtins.fromJSON (builtins.readFile manifest));
+    assert assertNoManifestSecrets manifest;
     pkgs.runCommand "iced-t3-${if compile then "manifest" else "validation"}.json"
       {
-        nativeBuildInputs = [ pkgs.python3 ];
         featureReport =
           if requiredFeatures == [ ] then
             null
@@ -151,12 +62,16 @@ let
         manifestFile =
           if fromAttrs then pkgs.writeText "iced-t3-raw.json" (builtins.toJSON manifest) else manifest;
         introspectionFile =
-          if introspection == null then introspectRuntime { inherit pkgs runtime; } else introspection;
+          if introspection == null then
+            introspectRuntime { inherit pkgs runtime oraclePackage; }
+          else
+            introspection;
       }
       ''
-        python3 ${oracleScript} ${command} \
+        ${oracle pkgs oraclePackage} ${command} \
           --t3-bin "$t3Binary" --manifest "$manifestFile" \
-          --schema ${schemaPath} --introspection "$introspectionFile" \
+          --schema ${schemaPath} --introspection "$introspectionFile" ${inputs} \
+          ${lib.optionalString allowUnknownClientKeys "--allow-unknown-client-keys"} \
           ${lib.optionalString checkThemeFiles "--check-theme-files"} ${lib.optionalString compile "--output manifest.json"}
         ${if compile then ''mv manifest.json "$out"'' else ''echo '{"valid":true}' > "$out"''}
       '';

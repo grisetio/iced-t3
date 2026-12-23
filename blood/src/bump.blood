@@ -1,0 +1,258 @@
+namespace bump
+
+const PROGRAM: str = "t3-bump"
+const AGENT: str = "iced-t3-t3-bump"
+const DEFAULT_REPO: str = "pingdotgg/t3code"
+const DEFAULT_TOKEN: str = "GITHUB_TOKEN"
+pub const PIN: str = "releases/upstream.json"
+const CODE_STALE: u8 = 1
+const CODE_FAILED: u8 = 2
+const SYSTEMS: [str; 3] = ["aarch64-darwin", "aarch64-linux", "x86_64-linux"]
+const SUFFIXES: [str; 3] = ["darwin-arm64", "linux-arm64", "linux-x64"]
+const HELP: str = r##"usage: t3-bump [-h] [--repo OWNER/NAME] [--tag TAG] [--output PATH]
+               [--github-token-env VAR] [--verify-downloads] [--check]
+
+Pin a T3 Code GitHub release (URLs, SHA-256, Nix SRI) into a JSON file.
+
+options:
+  --repo OWNER/NAME       GitHub repository (default: pingdotgg/t3code)
+  --tag TAG               release tag to pin (default: latest release)
+  --output PATH           output JSON path (default: releases/upstream.json)
+  --github-token-env VAR  environment variable holding an optional GitHub API
+                          token (default: GITHUB_TOKEN)
+  --verify-downloads      download and hash every asset, and require it to
+                          match the API digest when one exists
+  --check                 exit 1 if --output differs from the generated pin,
+                          without writing
+
+exit codes: 0 current or updated, 1 stale under --check, 2 error
+"##
+
+struct Asset {
+    system: str
+    name: str
+    url: str
+    digest: Option<str>
+    size: Option<i64>
+}
+
+struct Release {
+    tag: str
+    version: str
+    published: Option<str>
+    assets: Vec<Asset>
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+} {
+    try { dispatch(args)? } catch {
+        errors.Error { kind, detail } => finish(CODE_FAILED, "", if kind is .Usage { detail } else { "$PROGRAM: error: $detail" }),
+    }
+}
+
+pub fn is_tag(text: str) -> bool {
+    let bare: str = strip_v(text)
+    !bare.is_empty() && std.text.is_ascii_alnum(bare.byte(0)) && has_only(bare, ".+_-")
+}
+
+pub fn version_of(tag: str) -> Option<str> { if is_tag(tag) { .Some(strip_v(tag)) } else { .None } }
+
+pub fn sri_of(digest: str) -> str fails { errors.Error } {
+    if !shape.is_hex(digest, 64) { fail errors.general("not a lowercase hex SHA-256 digest: ${unicode.quoted(digest)}") }
+    let raw: Vec<u8> = std.enc.hex_decode_vec(digest) catch { std.Malformed { .. } => fail errors.general("not a hex digest") }
+    "sha256-${std.enc.base64_str(raw, .Standard)}"
+}
+
+priv fn strip_v(tag: str) -> str { if tag.starts_with("v") || tag.starts_with("V") { tag[1..].clone() } else { tag.clone() } }
+
+priv fn has_only(text: str, extra: str) -> bool {
+    for byte in std.bytes.of_str(text) {
+        if !std.text.is_ascii_alnum(byte) && !std.slice.any(std.bytes.of_str(extra), { allowed => allowed == byte }) { return false }
+    }
+    true
+}
+
+priv fn finish(code: u8, out: str, err: str) -> reconcile_cli.Outcome {
+    reconcile_cli.Outcome { code, out: out.clone(), err: if err == "" || err.ends_with("\n") { err.clone() } else { "$err\n" }, command: [] }
+}
+
+priv fn dispatch(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+} fails { errors.Error } {
+    let grammar: flags.Grammar = flags.Grammar {
+        place: PROGRAM,
+        valued: ["--repo", "--tag", "--output", "--github-token-env"],
+        switches: ["--verify-downloads", "--check"],
+    }
+    let parsed: flags.Parsed = flags.parse(args, grammar)?
+    if parsed.help { return finish(errors.EXIT_OK, HELP, "") }
+    let repo: str = parsed.value("--repo") ?? DEFAULT_REPO
+    let output: str = parsed.value("--output") ?? PIN
+    let token: Option<str> = std.sys.Env.var(parsed.value("--github-token-env") ?? DEFAULT_TOKEN)
+    if token is .Some(secret) && secret.is_empty() { token = .None }
+    let release: Release = fetch(repo, parsed.value("--tag"), token)?
+    let text: str = json.readable(pin_of(release, repo, parsed.has("--verify-downloads"))?)
+    let label: str = "($repo ${release.tag})"
+    if !parsed.has("--check") {
+        let target: str = sys_posix.clean_path(output)
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? ".") catch { std.sys.IoError { .. } => fail errors.general("cannot create the directory of $output") }
+        place(target, std.bytes.of_str(text))?
+        return finish(errors.EXIT_OK, "", "$PROGRAM: wrote $output $label")
+    }
+    let .Some(existing) = read_existing(output)? else {
+        return finish(CODE_STALE, "", "$PROGRAM: $output does not exist; expected pin for $repo ${release.tag}")
+    }
+    if std.bytes.of_str(text) == existing { return finish(errors.EXIT_OK, "", "$PROGRAM: $output is up to date $label") }
+    let current: text_diff.Side = text_diff.Side { label: "$output (current)", text: std.text.from_utf8_lossy(existing) }
+    finish(CODE_STALE, "", "$PROGRAM: $output is stale:\n${text_diff.unified(current, text_diff.Side { label: "$output (generated)", text })}")
+}
+
+priv fn release_url(repo: str, tag: Option<str>) -> str fails { errors.Error } {
+    let parts: Vec<str> = [part.clone() for part in repo.split("/")]
+    let named: bool = std.slice.all(parts, { part => !part.is_empty() && part != "." && part != ".." && has_only(part, "_.-") })
+    if parts.len() != 2 || !named { fail errors.general("invalid --repo ${unicode.quoted(repo)}: expected OWNER/NAME") }
+    let base: str = "${github.API}/repos/$repo/releases"
+    let .Some(wanted) = tag else { return "$base/latest" }
+    if wanted == "" { fail errors.general("--tag must not be empty") }
+    let url: str = "$base/tags/"
+    std.enc.push_percent(mut url, wanted, .Component)
+    url
+}
+
+priv fn fetch(repo: str, tag: Option<str>, token: Option<str>) -> Release needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { errors.Error } {
+    let url: str = release_url(repo, tag)?
+    let reply: github.Reply = github.get(AGENT, url, token)?
+    if reply.redirected && token is .Some(_) { reply = github.get(AGENT, url, .None)? }
+    if !reply.ok { fail errors.general("GET $url failed: ${reply.reason}") }
+    let document: json.Value = json.parse(std.bytes.of_str(reply.body), url) catch { errors.Error { .. } => fail errors.general("GET $url returned invalid JSON") }
+    if !(document is .Object(_)) { fail errors.general("GET $url did not return a JSON object") }
+    if tag is .Some(wanted) && !(json.get(document, "tag_name") is .Some(found) && found is .Str(name) && name == wanted) {
+        fail errors.general("requested tag ${unicode.quoted(wanted)} but API returned ${json.shown(document, "tag_name")}")
+    }
+    read_release(document)?
+}
+
+priv fn read_release(document: json.Value) -> Release fails { errors.Error } {
+    let shown: str = json.shown(document, "tag_name")
+    let tag: str = text_of(document, "tag_name") ?? ""
+    if tag == "" { fail errors.general("release has no usable tag_name: $shown") }
+    let .Some(version) = version_of(tag) else { fail errors.general("cannot derive a version from tag_name $shown") }
+    if json.get(document, "draft") is .Some(draft) && !(draft is .Null) && !(draft is .Bool(flag) && !flag) { fail errors.general("release $shown is a draft") }
+    let listed: Vec<json.Value> = if json.get(document, "assets") is .Some(found) && found is .List(items) { items.clone() } else {
+        fail errors.general("release JSON has no 'assets' list")
+    }
+    let chosen: Vec<json.Value> = []
+    let missing: Vec<str> = []
+    for i in 0..SYSTEMS.len() {
+        let name: str = "t3-$version-${SUFFIXES[i]}.tar.gz"
+        let matching: Vec<json.Value> = [item.clone() for item in listed if text_of(item, "name") is .Some(label) && label == name]
+        if matching.is_empty() { missing.push("${SYSTEMS[i]} ($name)") } else { chosen.push(matching[matching.len() - 1].clone()) }
+    }
+    if !missing.is_empty() { fail errors.general("release $shown is missing required platform assets: ${std.text.join(missing, ", ")}") }
+    let published: Option<str> = text_of(document, "published_at")
+    if published is .Some(moment) && moment.is_empty() { published = .None }
+    let assets: Vec<Asset> = []
+    for i in 0..chosen.len() { assets.push(read_asset(chosen[i], SYSTEMS[i])?) }
+    Release { tag, version, published, assets }
+}
+
+priv fn read_asset(document: json.Value, system: str) -> Asset fails { errors.Error } {
+    let name: str = text_of(document, "name") ?? ""
+    let url: str = text_of(document, "browser_download_url") ?? ""
+    if !url.starts_with("https://") {
+        fail errors.general("asset $name: missing or non-HTTPS browser_download_url ${json.shown(document, "browser_download_url")}")
+    }
+    if json.get(document, "state") is .Some(state) && !(state is .Str(word) && word == "uploaded") {
+        fail errors.general("asset $name: upload state is ${json.shown(document, "state")}, expected 'uploaded'")
+    }
+    let digest: Option<str> = .None
+    if json.get(document, "digest") is .Some(found) && !(found is .Null) {
+        let text: str = text_of(document, "digest") ?? ""
+        let hex: str = std.text.strip_prefix(text, "sha256:") ?? ""
+        if !shape.is_hex(hex, 64) { fail errors.general("asset $name: malformed digest ${json.shown(document, "digest")} (expected 'sha256:<64 hex>')") }
+        digest = .Some(hex)
+    }
+    let size: Option<i64> = if json.get(document, "size") is .Some(found) && found is .Int(count) { .Some(count) } else { .None }
+    Asset { system: system.clone(), name, url, digest, size }
+}
+
+priv fn text_of(document: json.Value, key: str) -> Option<str> { if json.get(document, key) is .Some(found) && found is .Str(text) { .Some(text.clone()) } else { .None } }
+
+priv fn pin_of(release: Release, repo: str, verify: bool) -> json.Value needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+} fails { errors.Error } {
+    let platforms: Vec<json.Entry> = []
+    for asset in release.assets {
+        let digest: str = if asset.digest is .Some(known) && !verify { known.clone() } else { hash_download(asset)? }
+        platforms.push(json.field(asset.system, .Object([
+            json.field("asset", json.text(asset.name)),
+            json.field("hash", json.text(sri_of(digest)?)),
+            json.field("sha256", json.text(digest)),
+            json.field("url", json.text(asset.url)),
+        ])))
+    }
+    let fields: Vec<json.Entry> = [
+        json.field("platforms", .Object(platforms)),
+        json.field("repo", json.text(repo)),
+        json.field("tag", json.text(release.tag)),
+        json.field("version", json.text(release.version)),
+    ]
+    if release.published is .Some(moment) { fields.push(json.field("publishedAt", json.text(moment))) }
+    .Object(fields)
+}
+
+priv fn hash_download(asset: Asset) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { errors.Error } {
+    std.sys.Stdio.eprintln("$PROGRAM: ${if asset.digest is .Some(_) { "verifying" } else { "no API digest; hashing" }} ${asset.name} by download")
+    let scratch: str = process.scratch_dir()?
+    defer process.discard_dir(scratch)
+    let path: str = "$scratch/asset"
+    github.download(AGENT, asset.url, path)?
+    let actual: str = sha256_of(path)?
+    let stat: std.sys.Stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail errors.general("asset ${asset.name}: the download vanished") }
+    if asset.size is .Some(expected) && expected != stat.len.to_i64() {
+        fail errors.general("asset ${asset.name}: downloaded ${stat.len} bytes, API reports $expected")
+    }
+    if asset.digest is .Some(expected) && expected != actual {
+        fail errors.general("asset ${asset.name}: downloaded SHA-256 $actual does not match API digest $expected")
+    }
+    actual
+}
+
+priv fn sha256_of(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { errors.Error } {
+    let .Some(program) = process.find_program("sha256sum") else { fail errors.general("cannot find sha256sum on PATH") }
+    let finished: process.Finished = process.run(process.Job { program, args: [path.clone()] })?
+    let line: str = std.text.strip_prefix(finished.out, "\\") ?? finished.out.clone()
+    let digest: str = (std.text.split_once(line, " ") catch { std.NotFound { .. } => fail errors.general("sha256sum printed no digest") }).before.clone()
+    if !finished.ok || !shape.is_hex(digest, 64) { fail errors.general("sha256sum failed (exit ${finished.status})") }
+    digest
+}
+
+priv fn read_existing(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { errors.Error } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => {
+        if !(kind is .NotFound) { fail errors.general("cannot read $path") }
+        .None
+    } }
+}
+
+pub fn place(path: str, data: [u8]) needs { std.sys.Fs, std.os.Libc } fails { errors.Error } {
+    let file: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o644) catch { std.sys.IoError { .. } => fail errors.general("cannot write $path") }
+    let written: bool = (try file.write_all(data)).ok() is .Some(_) && (try std.os.fchmod(file.borrow_fd().raw_fd(), 0o644)).ok() is .Some(_)
+    if !written {
+        std.sys.AtomicFile.abort(move file)
+        fail errors.general("cannot write $path")
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable) catch { std.sys.IoError { .. } => fail errors.general("cannot write $path") }
+}

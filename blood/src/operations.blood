@@ -1,0 +1,115 @@
+namespace operations
+
+const UNSPECIFIED: str = "<unspecified>"
+
+pub struct Op {
+    pub id: str
+    pub target: str
+    pub path: Vec<str>
+    pub mode: str
+    pub strategy: str
+    pub value: json.Value
+    pub external: bool
+    pub source: str
+}
+
+pub struct Leaf {
+    pub path: Vec<str>
+    pub value: json.Value
+}
+
+struct Claim {
+    path: Vec<str>
+    owner: u64
+}
+
+pub fn Op.describe(op: Op) -> str { "operation ${op.id} (${op.target}) path=${json.spaced(json.texts(op.path))} [${std.text.join(op.path, ".")}] source=${op.source}" }
+
+pub fn Op.source_name(op: Op) -> Option<str> { if op.source == UNSPECIFIED { .None } else { .Some(op.source.clone()) } }
+
+pub fn Op.origin(op: Op) -> str { op.source_name() ?? op.id.clone() }
+
+pub fn describe_all(ops: Vec<Op>) -> str { std.text.join([op.describe() for op in ops], "; ") }
+
+pub fn fields(value: json.Value, where_: str, needed: Vec<str>, optional: Vec<str>) fails { errors.Error } {
+    let .Object(entries) = value else { fail errors.validation("$where_: expected an object") }
+    let missing: Vec<str> = [key.clone() for key in needed if !json.has(value, key)]
+    missing.sort()
+    shape.require(missing.is_empty(), "$where_: missing ${std.text.join(missing, ", ")}")?
+    let extra: Vec<str> = [entry.key.clone() for entry in entries if !needed.contains(entry.key) && !optional.contains(entry.key)]
+    extra.sort()
+    shape.require(extra.is_empty(), "$where_: unknown field(s) ${std.text.join(extra, ", ")}")?
+}
+
+pub fn read_all(document: json.Value) -> Vec<Op> fails { errors.Error } {
+    let ops: Vec<Op> = []
+    let listed: view Vec<json.Value> = shape.list(document, "operations", "manifest")?
+    for i in 0..listed.len() {
+        let where_: str = "operations[$i]"
+        let raw: view json.Value = listed[i]
+        let id: str = shape.name(raw, "id", where_)?
+        let source: str = if json.has(raw, "source") { shape.name(raw, "source", where_)? } else { UNSPECIFIED }
+        let op: Op = Op {
+            id,
+            target: shape.name(raw, "target", where_)?,
+            path: shape.segments(shape.member(raw, "path", where_)?, where_, 0)?,
+            mode: "",
+            strategy: "",
+            value: shape.member(raw, "value", where_)?.to_owned(),
+            external: false,
+            source,
+        }
+        let label: str = op.describe()
+        op.mode = shape.text(raw, "mode", label)?
+        op.strategy = shape.text(raw, "strategy", label)?
+        op.external = shape.flag(raw, "allowExternalInstance", label, false)?
+        ops.push(op)
+    }
+    ops
+}
+
+pub fn leaves(path: Vec<str>, value: json.Value) -> Vec<Leaf> {
+    let .Object(entries) = value else { return [Leaf { path: path.clone(), value: value.clone() }] }
+    if entries.is_empty() { return [Leaf { path: path.clone(), value: value.clone() }] }
+    let keys: Vec<str> = [entry.key.clone() for entry in entries]
+    keys.sort_by { a, b => json.compare_text(a, b) }
+    let out: Vec<Leaf> = []
+    for key in keys {
+        let .Some(child) = json.get(value, key) else { continue }
+        let below: Vec<str> = path.clone()
+        below.push(key.clone())
+        out.append_move(leaves(below, child))
+    }
+    out
+}
+
+pub fn assemble(ops: Vec<Op>, target: str) -> json.Value {
+    let document: json.Value = .Object([])
+    for op in ops {
+        if op.target == target { document = json.put(move document, op.path, 0, op.value.clone()) }
+    }
+    document
+}
+
+pub fn reject_overlaps(ops: Vec<Op>) fails { errors.Error } {
+    let claims: Vec<Claim> = []
+    for i in 0..ops.len() {
+        claims.push(Claim { path: ops[i].path.clone(), owner: i })
+        if ops[i].strategy != "leaves" { continue }
+        for leaf in leaves(ops[i].path, ops[i].value) { claims.push(Claim { path: leaf.path.clone(), owner: i }) }
+    }
+    claims.sort_by { a, b => if a.path.len() == b.path.len() { a.owner.cmp(b.owner) } else { a.path.len().cmp(b.path.len()) } }
+    let owners: Map<str, u64> = Map.new()
+    for claim in claims {
+        let target: str = ops[claim.owner].target.clone()
+        for length in 0..claim.path.len() + 1 {
+            let prefix: Vec<str> = claim.path.view_of()[0..length].to_vec()
+            let .Some(found) = owners.get_view(shape.path_key(target, prefix)) else { continue }
+            let other: u64 = found.to_owned()
+            if other != claim.owner {
+                fail errors.validation("overlapping paths: ${ops[other].describe()} conflicts with ${ops[claim.owner].describe()}")
+            }
+        }
+        owners.insert(shape.path_key(target, claim.path), claim.owner)
+    }
+}

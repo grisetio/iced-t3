@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://iced-t3.griset.io/manifest/v1/schema.json",
-  "title": "iced-t3 Compiled Reconciler Manifest (v1)",
-  "description": "Versioned contract for compiled iced-t3 reconciler manifests. Use #/$defs/rawManifest to validate raw manifests prior to t3-oracle compilation.",
+  "title": "iced-t3 compiled reconciler manifest (v1 and v2)",
+  "description": "Use #/$defs/rawManifest for uncompiled input. The original schema URI remains stable for v1 clients.",
   "type": "object",
   "required": [
     "schemaVersion",
@@ -15,31 +15,34 @@
   ],
   "properties": {
     "schemaVersion": {
-      "const": 1
+      "enum": [
+        1,
+        2
+      ]
     },
-    "runtimeVersion": {
-      "$ref": "#/$defs/nonEmptyString"
-    },
-    "targets": {
-      "$ref": "#/$defs/targetsMap"
-    },
-    "operations": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/compiledOperation"
-      }
-    },
-    "themes": {
-      "$ref": "#/$defs/themesMap"
-    },
-    "migrations": {
-      "$ref": "#/$defs/migrationsList"
-    },
-    "defaults": {
-      "$ref": "#/$defs/defaultsMap"
-    }
+    "runtimeVersion": true,
+    "targets": true,
+    "operations": true,
+    "themes": true,
+    "migrations": true,
+    "defaults": true,
+    "nullableAncestors": true,
+    "capabilities": true
   },
   "additionalProperties": false,
+  "if": {
+    "properties": {
+      "schemaVersion": {
+        "const": 2
+      }
+    }
+  },
+  "then": {
+    "$ref": "#/$defs/compiledManifestV2"
+  },
+  "else": {
+    "$ref": "#/$defs/compiledManifestV1"
+  },
   "$defs": {
     "nonEmptyString": {
       "type": "string",
@@ -688,6 +691,41 @@
       }
     },
     "rawManifest": {
+      "title": "iced-t3 raw reconciler manifest (v1 and v2)",
+      "type": "object",
+      "required": ["schemaVersion", "targets", "operations"],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "runtimeVersion": true,
+        "targets": true,
+        "operations": true,
+        "themes": true,
+        "migrations": true,
+        "defaults": true,
+        "nullableAncestors": true,
+        "capabilities": true
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "schemaVersion": {
+            "const": 2
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/rawManifestV2"
+      },
+      "else": {
+        "$ref": "#/$defs/rawManifestV1"
+      }
+    },
+    "rawManifestV1": {
       "title": "iced-t3 Raw Reconciler Manifest (v1)",
       "description": "Pre-compilation manifest emitted by Nix modules and validated/compiled by t3-oracle.",
       "type": "object",
@@ -719,6 +757,540 @@
         }
       },
       "additionalProperties": false
+    },
+    "compiledManifestV1": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "runtimeVersion",
+        "targets",
+        "operations",
+        "themes",
+        "migrations",
+        "defaults"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "runtimeVersion": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "targets": {
+          "$ref": "#/$defs/targetsMap"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/compiledOperation"
+          }
+        },
+        "themes": {
+          "$ref": "#/$defs/themesMap"
+        },
+        "migrations": {
+          "$ref": "#/$defs/migrationsList"
+        },
+        "defaults": {
+          "$ref": "#/$defs/defaultsMap"
+        }
+      },
+      "additionalProperties": false
+    },
+    "settingPath": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "settingPaths": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/settingPath"
+      },
+      "uniqueItems": true
+    },
+    "nullableAncestors": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/targetId"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/settingPaths"
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "required": ["serverClientSettingsSync"],
+      "properties": {
+        "serverClientSettingsSync": {
+          "enum": ["supported", "unsupported", "unknown"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "targetSpecV2": {
+      "type": "object",
+      "required": ["relativePath", "format", "permissions"],
+      "properties": {
+        "relativePath": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "format": {
+          "type": "string",
+          "enum": ["json-object", "json-array", "theme-files"]
+        },
+        "permissions": {
+          "$ref": "#/$defs/octalPermissions"
+        },
+        "dirPermissions": {
+          "$ref": "#/$defs/octalPermissions"
+        },
+        "consumer": {
+          "enum": ["server", "desktop"]
+        },
+        "persistence": {
+          "enum": ["sparse", "dense"]
+        },
+        "legacyWrapperKey": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "deferLocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/absoluteFilePath"
+          },
+          "uniqueItems": true
+        },
+        "themeBackgroundPrecedence": {
+          "const": ["webp", "png", "jpg", "jpeg"]
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "required": ["themeBackgroundPrecedence"]
+      },
+      "then": {
+        "properties": {
+          "format": {
+            "const": "theme-files"
+          }
+        }
+      }
+    },
+    "targetsMapV2": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/targetId"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/targetSpecV2"
+      },
+      "minProperties": 1
+    },
+    "leafUnitV2": {
+      "type": "object",
+      "required": ["path", "value", "expectedPersistedForms"],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/settingPath"
+        },
+        "value": {
+          "$ref": "#/$defs/operationValue"
+        },
+        "expectedPersistedForms": {
+          "type": "array",
+          "minItems": 1
+        },
+        "unsetForms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/operationValue"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "rawOperationV2": {
+      "type": "object",
+      "required": ["id", "target", "path", "mode", "strategy", "value", "retire"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "target": {
+          "$ref": "#/$defs/targetId"
+        },
+        "path": {
+          "$ref": "#/$defs/pathSegments"
+        },
+        "mode": {
+          "$ref": "#/$defs/operationMode"
+        },
+        "strategy": {
+          "$ref": "#/$defs/operationStrategy"
+        },
+        "value": {
+          "$ref": "#/$defs/operationValue"
+        },
+        "expectedPersistedForms": {
+          "type": "array"
+        },
+        "leafUnits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/leafUnitV2"
+          }
+        },
+        "retire": {
+          "$ref": "#/$defs/operationRetire"
+        },
+        "source": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "allowExternalInstance": {
+          "type": "boolean"
+        },
+        "unsetForms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/operationValue"
+          }
+        },
+        "stampPath": {
+          "$ref": "#/$defs/settingPath"
+        },
+        "coupledGroup": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "dependencyHash": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "absorbLegacyUnitPaths": {
+          "$ref": "#/$defs/settingPaths"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/operationStrategyConstraints"
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "not": {
+                  "const": "leaves"
+                }
+              }
+            },
+            "required": ["strategy"]
+          },
+          "then": {
+            "not": {
+              "required": ["leafUnits"]
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": ["coupledGroup"]
+              },
+              {
+                "required": ["dependencyHash"]
+              },
+              {
+                "required": ["absorbLegacyUnitPaths"]
+              }
+            ]
+          },
+          "then": {
+            "required": ["stampPath"]
+          }
+        },
+        {
+          "if": {
+            "required": ["stampPath"]
+          },
+          "then": {
+            "properties": {
+              "strategy": {
+                "const": "atomic"
+              },
+              "path": {
+                "$ref": "#/$defs/settingPath"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "compiledOperationV2": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/rawOperationV2"
+        },
+        {
+          "if": {
+            "properties": {
+              "strategy": {
+                "const": "leaves"
+              }
+            }
+          },
+          "then": {
+            "required": ["leafUnits"]
+          }
+        }
+      ],
+      "required": ["expectedPersistedForms"],
+      "properties": {
+        "expectedPersistedForms": {
+          "minItems": 1
+        }
+      }
+    },
+    "background": {
+      "type": "object",
+      "required": ["extension", "sourcePath", "contentHash"],
+      "properties": {
+        "extension": {
+          "enum": ["webp", "png", "jpg", "jpeg"]
+        },
+        "sourcePath": {
+          "$ref": "#/$defs/absoluteFilePath"
+        },
+        "contentHash": {
+          "$ref": "#/$defs/sha256Hash"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216
+        }
+      },
+      "additionalProperties": false
+    },
+    "themeSpecV2": {
+      "type": "object",
+      "required": ["sourcePath", "contentHash"],
+      "properties": {
+        "sourcePath": {
+          "$ref": "#/$defs/absoluteFilePath"
+        },
+        "contentHash": {
+          "$ref": "#/$defs/sha256Hash"
+        },
+        "mode": {
+          "$ref": "#/$defs/operationMode"
+        },
+        "retire": {
+          "type": "string",
+          "enum": ["none", "removeFile"]
+        },
+        "background": {
+          "$ref": "#/$defs/background"
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "seedOnce"
+          }
+        },
+        "required": ["mode"]
+      },
+      "then": {
+        "properties": {
+          "retire": {
+            "const": "none"
+          }
+        }
+      }
+    },
+    "themesMapV2": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,47}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/themeSpecV2"
+      }
+    },
+    "migrationReconcileDenseDefaults": {
+      "type": "object",
+      "required": ["id", "version", "target", "kind", "params"],
+      "properties": {
+        "id": {
+          "const": "reconcile-dense-defaults"
+        },
+        "version": {
+          "const": 1
+        },
+        "target": {
+          "$ref": "#/$defs/targetId"
+        },
+        "kind": {
+          "const": "reconcileDenseDefaults"
+        },
+        "params": {
+          "type": "object",
+          "required": ["target"],
+          "properties": {
+            "target": {
+              "$ref": "#/$defs/targetId"
+            },
+            "paths": {
+              "$ref": "#/$defs/settingPaths"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "migrationsListV2": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/migrationImportLegacySeedLedger"
+                  },
+                  {
+                    "$ref": "#/$defs/migrationRemoveKey"
+                  },
+                  {
+                    "$ref": "#/$defs/migrationRemoveRecordEntry"
+                  }
+                ]
+              },
+              {
+                "not": {
+                  "properties": {
+                    "id": {
+                      "const": "reconcile-dense-defaults"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "$ref": "#/$defs/migrationReconcileDenseDefaults"
+          }
+        ]
+      }
+    },
+    "rawManifestV2": {
+      "type": "object",
+      "required": ["schemaVersion", "targets", "operations"],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "runtimeVersion": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "targets": {
+          "$ref": "#/$defs/targetsMapV2"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rawOperationV2"
+          }
+        },
+        "themes": {
+          "$ref": "#/$defs/themesMapV2"
+        },
+        "migrations": {
+          "$ref": "#/$defs/migrationsListV2"
+        },
+        "defaults": {
+          "$ref": "#/$defs/defaultsMap"
+        },
+        "nullableAncestors": {
+          "$ref": "#/$defs/nullableAncestors"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/capabilities"
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "required": ["themes"],
+        "properties": {
+          "themes": {
+            "not": {
+              "additionalProperties": {
+                "not": {
+                  "required": ["background"]
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "targets": {
+            "not": {
+              "additionalProperties": {
+                "not": {
+                  "required": ["themeBackgroundPrecedence"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "compiledManifestV2": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/rawManifestV2"
+        }
+      ],
+      "required": [
+        "schemaVersion",
+        "runtimeVersion",
+        "targets",
+        "operations",
+        "themes",
+        "migrations",
+        "defaults",
+        "nullableAncestors",
+        "capabilities"
+      ],
+      "properties": {
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/compiledOperationV2"
+          }
+        },
+        "themes": {
+          "additionalProperties": {
+            "required": ["mode", "retire"],
+            "properties": {
+              "background": {
+                "required": ["sizeBytes"]
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

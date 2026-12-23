@@ -7,6 +7,10 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    blood-nix = {
+      url = "github:grisetio/blood-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -14,6 +18,7 @@
       self,
       nixpkgs,
       home-manager,
+      blood-nix,
     }:
     let
       supportedSystems = [
@@ -33,8 +38,41 @@
         );
 
       runtimeLib = import ./lib/runtime.nix;
-      oracleLib = import ./lib/oracle.nix { inherit runtimeLib; };
+      secrets = import ./modules/shared/secrets.nix { inherit (nixpkgs) lib; };
+      oracleLib = import ./lib/oracle.nix {
+        inherit runtimeLib;
+        inherit (nixpkgs) lib;
+        inherit (self) packages;
+      };
       skillDir = ./skills/iced-t3;
+
+      checkSecretCorpus =
+        pkgs:
+        let
+          corpus = builtins.fromJSON (builtins.readFile ./tests/fixtures/secret-corpus.json);
+          matches =
+            expected: case:
+            let
+              check =
+                guard:
+                let
+                  result = builtins.tryEval (guard {
+                    operations = [ case ];
+                  });
+                in
+                result.success == expected && (!expected || result.value);
+            in
+            check secrets.assertNoManifestSecrets && check self.lib.assertNoManifestSecrets;
+          failures =
+            builtins.filter (case: !matches true case) corpus.allow
+            ++ builtins.filter (case: !matches false case) corpus.reject;
+        in
+        if failures == [ ] then
+          pkgs.writeText "iced-t3-secret-corpus" "${toString (builtins.length corpus.allow)} allowed, ${toString (builtins.length corpus.reject)} rejected"
+        else
+          throw "iced-t3: secret guard disagrees with corpus: ${
+            pkgs.lib.concatMapStringsSep ", " (case: case.id) failures
+          }";
 
       modulesFor = path: rec {
         default = import path { inherit self runtimeLib oracleLib; };
@@ -47,8 +85,11 @@
           defaultFeatureMarkers
           resolveT3Binary
           mkT3Runtime
+          withCustomClient
           checkRuntimeFeatures
           ;
+        inherit (secrets) secretRules;
+        upstreamFacts = builtins.fromJSON (builtins.readFile ./releases/upstream.facts.json);
         featureMarkers = runtimeLib.defaultFeatureMarkers;
         inherit (oracleLib)
           introspectRuntime
@@ -65,7 +106,7 @@
       darwinModules = modulesFor ./modules/darwin.nix;
 
       packages = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, system }:
         import ./lib/packages.nix {
           inherit
             pkgs
@@ -73,6 +114,8 @@
             supportedSystems
             skillDir
             ;
+          bloodToolchain = blood-nix.packages.${system}.blood;
+          inherit (blood-nix.lib.${system}) buildBloodPackage;
         }
       );
 
@@ -99,10 +142,14 @@
       );
 
       devShells = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, system }:
         {
           default = pkgs.mkShell {
             packages = [
+              self.packages.${system}.blood-toolchain
+              pkgs.nodejs-slim_26
+              pkgs.sqlite
+              pkgs.curl
               pkgs.python3
               pkgs.gitMinimal
               pkgs.nixfmt
@@ -130,6 +177,9 @@
             runtimeLib
             oracleLib
             ;
+        }
+        // {
+          secret-corpus = checkSecretCorpus pkgs;
         }
       );
     };

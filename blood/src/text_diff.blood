@@ -1,0 +1,118 @@
+namespace text_diff
+
+const CONTEXT: u64 = 3
+
+pub struct Side {
+    pub label: str
+    pub text: str
+}
+
+struct Step {
+    mark: str
+    line: str
+    old: u64
+    new: u64
+}
+
+@derive(Copy)
+struct Span {
+    old_low: u64
+    old_high: u64
+    new_low: u64
+    new_high: u64
+}
+
+pub fn unified(before: Side, after: Side) -> str {
+    let steps: Vec<Step> = steps_between(lines_of(before.text), lines_of(after.text))
+    let changes: Vec<u64> = [i for i in 0..steps.len() if steps[i].mark != " "]
+    if changes.is_empty() { return "" }
+    let out: str = "--- ${before.label}\n+++ ${after.label}\n"
+    let first: u64 = 0
+    for i in 0..changes.len() {
+        if i + 1 < changes.len() && changes[i + 1] - changes[i] <= 2 * CONTEXT + 1 { continue }
+        let low: u64 = if changes[first] > CONTEXT { changes[first] - CONTEXT } else { 0 }
+        push_hunk(mut out, steps, low, std.num.min(changes[i] + CONTEXT + 1, steps.len()))
+        first = i + 1
+    }
+    out
+}
+
+priv fn push_hunk(mut out: str, steps: Vec<Step>, low: u64, high: u64) {
+    let removed: u64 = 0
+    let added: u64 = 0
+    for i in low..high {
+        if steps[i].mark != "+" { removed += 1 }
+        if steps[i].mark != "-" { added += 1 }
+    }
+    out.push("@@ -${range(steps[low].old, removed)} +${range(steps[low].new, added)} @@\n")
+    for i in low..high {
+        out.push(steps[i].mark)
+        out.push(steps[i].line)
+        if !steps[i].line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+    }
+}
+
+priv fn range(start: u64, length: u64) -> str {
+    match length {
+        0 => "$start,0",
+        1 => "${start + 1}",
+        _ => "${start + 1},$length",
+    }
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let parts: Vec<str> = [part.clone() for part in text.split("\n")]
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() { out.push("${parts[i]}\n") } else if parts[i] != "" { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+priv fn steps_between(old: Vec<str>, new: Vec<str>) -> Vec<Step> {
+    let partner: Vec<Option<u64>> = [.None for _ in old]
+    let pending: Vec<Span> = [Span { old_low: 0, old_high: old.len(), new_low: 0, new_high: new.len() }]
+    while !pending.is_empty() {
+        let span: Span = pending.pop() catch { std.NotFound { .. } => break }
+        let block: Span = longest_common(old, new, span)
+        if block.old_low == block.old_high { continue }
+        for i in block.old_low..block.old_high { partner[i] = .Some(block.new_low + i - block.old_low) }
+        pending.push(Span { old_low: span.old_low, old_high: block.old_low, new_low: span.new_low, new_high: block.new_low })
+        pending.push(Span { old_low: block.old_high, old_high: span.old_high, new_low: block.new_high, new_high: span.new_high })
+    }
+    let out: Vec<Step> = []
+    let at: u64 = 0
+    for i in 0..old.len() {
+        let .Some(match_) = partner[i] else {
+            out.push(Step { mark: "-", line: old[i].clone(), old: i, new: at })
+            continue
+        }
+        while at < match_ {
+            out.push(Step { mark: "+", line: new[at].clone(), old: i, new: at })
+            at += 1
+        }
+        out.push(Step { mark: " ", line: old[i].clone(), old: i, new: at })
+        at += 1
+    }
+    while at < new.len() {
+        out.push(Step { mark: "+", line: new[at].clone(), old: old.len(), new: at })
+        at += 1
+    }
+    out
+}
+
+priv fn longest_common(old: Vec<str>, new: Vec<str>, span: Span) -> Span {
+    let best: Span = Span { old_low: span.old_low, old_high: span.old_low, new_low: span.new_low, new_high: span.new_low }
+    let runs: Vec<u64> = [0 for _ in span.new_low..span.new_high]
+    for i in span.old_low..span.old_high {
+        let diagonal: u64 = 0
+        for j in span.new_low..span.new_high {
+            let slot: u64 = j - span.new_low
+            let length: u64 = if old[i] == new[j] { diagonal + 1 } else { 0 }
+            diagonal = runs[slot]
+            runs[slot] = length
+            if length > best.old_high - best.old_low { best = Span { old_low: i + 1 - length, old_high: i + 1, new_low: j + 1 - length, new_high: j + 1 } }
+        }
+    }
+    best
+}

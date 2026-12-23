@@ -1,0 +1,490 @@
+namespace settings
+
+const SERVER: str = "serverSettings"
+const CLIENT: str = "clientSettings"
+const DESKTOP: str = "desktopSettings"
+const KEYBINDINGS: str = "keybindings"
+const THEMES: str = "themes"
+const CHROME: str = "chrome"
+const EVERYTHING: [str; 6] = ["server", "client", "desktop", "keybindings", "themes", "chrome"]
+const OWNERSHIPS: [str; 5] = ["enforce", "default", "seedOnce", "mixed", "unmanaged"]
+const CHROME_SETTINGS: [(str, str); 4] = [
+    ("serverSettings", "defaultTheme"),
+    ("serverSettings", "defaultAppearance"),
+    ("serverSettings", "defaultSidebarRowLayout"),
+    ("desktopSettings", "customFrontend"),
+]
+const THEME_LIMITS: [str; 6] = ["backgroundExtensions", "maxBackgroundBytes", "maxCssLength", "maxFileBytes", "maxThemes", "maxTotalBytes"]
+const LAYOUT_LIMITS: [str; 6] = ["itemIds", "lines", "itemForms", "cannotHide", "repeatableItems", "maxSpacers"]
+const SPEC_LIMITS: [str; 6] = ["enum", "min", "max", "minWidth", "minHeight", "bookkeeping"]
+
+pub struct Request {
+    pub found: inputs.Inputs
+    pub catalog: Option<facts.Facts>
+    pub rules: secrets.Rules
+    pub state_dir: Option<str>
+    pub scope: str
+    pub filter: str
+    pub json: bool
+}
+
+pub struct Claim {
+    path: Vec<str>
+    owner: u64
+    covers: bool
+}
+
+struct Live {
+    document: json.Value
+    dropped: Vec<Vec<str>>
+}
+
+struct Row {
+    target: str
+    name: str
+    kind: Option<str>
+    default: Option<json.Value> = Option.None
+    reach: Option<str> = Option.None
+    shadowed_by: Option<str> = Option.None
+    deprecated: bool = false
+    modes: Vec<str> = []
+    ids: Vec<str> = []
+    sources: Vec<str> = []
+    live: Option<json.Value> = Option.None
+    withheld: bool = false
+    extra: Vec<json.Entry> = []
+}
+
+pub fn run(request: Request) -> str needs { std.os.Libc } fails { errors.Error } {
+    if request.scope == "server" { return server_only(request)? }
+    let .Some(catalog) = request.catalog else { fail errors.general("settings --target ${request.scope} needs --facts (or ICED_T3_FACTS)") }
+    let known: facts.Facts = facts.Facts { runtime: catalog.runtime.clone(), root: catalog.root.clone() }
+    if request.scope == "all" && request.found.defaults is .None { fail no_defaults() }
+    let root: Option<std.os.DirFd> = if request.state_dir is .Some(path) { sys_posix.open_state_dir(path, false)? } else { .None }
+    defer close(move root)
+    let rows: Vec<Row> = []
+    for section in EVERYTHING {
+        if request.scope != "all" && request.scope != section { continue }
+        match section {
+            "server" => rows.append_move(server_rows(request, read_live(request, view_of(root), SERVER)?)),
+            "client" => rows.append_move(catalog_rows(request, known, CLIENT, read_live(request, view_of(root), CLIENT)?)),
+            "desktop" => rows.append_move(catalog_rows(request, known, DESKTOP, read_live(request, view_of(root), DESKTOP)?)),
+            "keybindings" => rows.append_move(keybinding_rows(request, known, read_live(request, view_of(root), KEYBINDINGS)?)),
+            "themes" => rows.append_move(theme_rows(request, known, view_of(root))?),
+            _ => {
+                if request.scope == CHROME { rows.append_move(seed_rows(request, known, view_of(root))?) }
+                rows.append_move(chrome_rows(known))
+            }
+        }
+    }
+    let total: u64 = rows.len()
+    rows.retain { row => matches(row.name, request.filter) }
+    if request.json { return json.readable(encode_all(request, known, rows, total)) }
+    print_all(request, known, rows, total)
+}
+
+pub fn claims(ops: Vec<operations.Op>, target: str) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    for i in 0..ops.len() {
+        if ops[i].target != target { continue }
+        let split: bool = ops[i].strategy == "leaves"
+        out.push(Claim { path: ops[i].path.clone(), owner: i, covers: !split })
+        if !split { continue }
+        for leaf in operations.leaves(ops[i].path, ops[i].value) { out.push(Claim { path: leaf.path.clone(), owner: i, covers: true }) }
+    }
+    out
+}
+
+pub fn owners(held: Vec<Claim>, ops: Vec<operations.Op>, path: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for claim in held {
+        let above: bool = claim.covers && !claim.path.is_empty() && shape.is_prefix(claim.path, path)
+        let below: bool = path.len() < claim.path.len() && shape.is_prefix(path, claim.path)
+        if (above || below) && !out.contains(claim.owner) { out.push(claim.owner) }
+    }
+    out.sort_by { a, b => json.compare_text(ops[a].id, ops[b].id) }
+    out
+}
+
+pub fn ownership(modes: Vec<str>) -> str { if modes.is_empty() { "unmanaged" } else if modes.len() == 1 { modes[0].clone() } else { "mixed" } }
+
+pub fn matches(name: str, filter: str) -> bool {
+    if filter == "" { return true }
+    let text: str = unicode.lower(name)
+    let needle: str = unicode.lower(filter)
+    if !filter.contains("*") && !filter.contains("?") && !filter.contains("[") { return text.contains(needle) }
+    let pattern: Vec<u32> = json.code_points(needle)
+    let points: Vec<u32> = json.code_points(text)
+    glob(pattern, points)
+}
+
+priv fn no_defaults() -> errors.Error { errors.general("settings needs --introspection or --manifest (or the ICED_T3_* wrapper)") }
+
+priv fn close(move root: Option<std.os.DirFd>) needs { std.os.Libc } {
+    match move root {
+        .Some(dir) => std.os.DirFd.close_quiet(move dir),
+        .None => {}
+    }
+}
+
+priv fn view_of(root: Option<std.os.DirFd>) -> Option<view std.os.DirFd> from { root } {
+    match root {
+        .Some(dir) => .Some(dir),
+        .None => .None,
+    }
+}
+
+priv fn read_live(request: Request, root: Option<view std.os.DirFd>, target: str) -> Option<Live> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(document) = inputs.read_live(root, request.found, target, target != KEYBINDINGS)? else { return .None }
+    let clean: secrets.Scrubbed = secrets.scrub(request.rules, document)
+    let empty: json.Value = if target == KEYBINDINGS { .List([]) } else { .Object([]) }
+    .Some(Live { document: clean.value ?? empty, dropped: [item.path.clone() for item in clean.dropped] })
+}
+
+priv fn glob(pattern: [u32], text: [u32]) -> bool {
+    if pattern.is_empty() { return text.is_empty() }
+    if pattern[0] == '*' {
+        for i in 0..text.len() + 1 {
+            if glob(pattern[1..], text[i..]) { return true }
+        }
+        return false
+    }
+    if text.is_empty() { return false }
+    if pattern[0] == '?' { return glob(pattern[1..], text[1..]) }
+    if pattern[0] == '[' && class_end(pattern) is .Some(end) {
+        let negated: bool = pattern[1] == '!'
+        let from: u64 = if negated { 2 } else { 1 }
+        return class_holds(pattern[from..end], text[0]) != negated && glob(pattern[end + 1..], text[1..])
+    }
+    pattern[0] == text[0] && glob(pattern[1..], text[1..])
+}
+
+priv fn class_end(pattern: [u32]) -> Option<u64> {
+    let at: u64 = if pattern.len() > 1 && pattern[1] == '!' { 3 } else { 2 }
+    while at < pattern.len() {
+        if pattern[at] == ']' { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn class_holds(class: [u32], c: u32) -> bool {
+    let at: u64 = 0
+    while at < class.len() {
+        if at + 2 < class.len() && class[at + 1] == '-' {
+            if c >= class[at] && c <= class[at + 2] { return true }
+            at += 3
+            continue
+        }
+        if class[at] == c { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn claim_row(mut row: Row, ops: Vec<operations.Op>, owned: Vec<u64>) {
+    for i in owned {
+        row.ids.push(ops[i].id.clone())
+        if !row.modes.contains(ops[i].mode) { row.modes.push(ops[i].mode.clone()) }
+        if ops[i].source_name() is .Some(source) && !row.sources.contains(source) { row.sources.push(source) }
+    }
+    row.modes.sort()
+    row.sources.sort()
+}
+
+priv fn attach_live(mut row: Row, live: Option<Live>, path: Vec<str>) {
+    let .Some(found) = live else { return }
+    row.withheld = std.slice.any(found.dropped, { gone => shape.overlaps(gone, path) })
+    let node: json.Value = found.document.clone()
+    for segment in path {
+        let .Some(child) = json.get(node, segment) else { return }
+        node = child.to_owned()
+    }
+    row.live = .Some(node)
+}
+
+priv fn server_rows(request: Request, live: Option<Live>) -> Vec<Row> {
+    let .Some(defaults) = request.found.defaults else { return [] }
+    let .Object(entries) = defaults else { return [] }
+    let ops: Vec<operations.Op> = inputs.ops_of(request.found)
+    let held: Vec<Claim> = claims(ops, SERVER)
+    let rows: Vec<Row> = []
+    for entry in entries {
+        let path: Vec<str> = [part.clone() for part in entry.key.split(".")]
+        let row: Row = Row { target: SERVER, name: entry.key.clone(), kind: .None }
+        if json.get(entry.value, "value") is .Some(value) { row.default = .Some(value.to_owned()) }
+        claim_row(mut row, ops, owners(held, ops, path))
+        attach_live(mut row, live, path)
+        rows.push(row)
+    }
+    sort_rows(mut rows)
+    rows
+}
+
+priv fn catalog_rows(request: Request, catalog: facts.Facts, target: str, live: Option<Live>) -> Vec<Row> {
+    let ops: Vec<operations.Op> = inputs.ops_of(request.found)
+    let held: Vec<Claim> = claims(ops, target)
+    let names: Vec<str> = [entry.key.clone() for entry in catalog.settings(target)]
+    for op in ops {
+        if op.target == target && !op.path.is_empty() && !names.contains(op.path[0]) { names.push(op.path[0].clone()) }
+    }
+    if live is .Some(found) && found.document is .Object(entries) {
+        for entry in entries {
+            if !names.contains(entry.key) { names.push(entry.key.clone()) }
+        }
+    }
+    let rows: Vec<Row> = []
+    for name in names {
+        let row: Row = spec_row(catalog, target, name)
+        claim_row(mut row, ops, owners(held, ops, [name.clone()]))
+        attach_live(mut row, live, [name.clone()])
+        rows.push(row)
+    }
+    sort_rows(mut rows)
+    rows
+}
+
+priv fn spec_row(catalog: facts.Facts, target: str, name: str) -> Row {
+    let known: json.Value = catalog.section(target)
+    let .Some(spec) = json.get(known, name) else { return Row { target: target.clone(), name: name.clone(), kind: .Some("unknown") } }
+    let row: Row = Row { target: target.clone(), name: name.clone(), kind: text_of(spec, "type"), reach: text_of(spec, "reach"), shadowed_by: text_of(spec, "shadowedBy") }
+    if json.get(spec, "default") is .Some(default) { row.default = .Some(default.to_owned()) }
+    if json.get(spec, "deprecated") is .Some(flag) && flag is .Bool(old) { row.deprecated = old }
+    for limit in SPEC_LIMITS {
+        if json.get(spec, limit) is .Some(found) { row.extra.push(json.field(limit, found.to_owned())) }
+    }
+    row
+}
+
+priv fn keybinding_rows(request: Request, catalog: facts.Facts, live: Option<Live>) -> Vec<Row> {
+    let ops: Vec<operations.Op> = [op.clone() for op in inputs.ops_of(request.found) if op.target == KEYBINDINGS]
+    let commands: Vec<str> = catalog.names(KEYBINDINGS, "commands")
+    let known: u64 = commands.len()
+    for op in ops { add_commands(op.value, mut commands) }
+    if live is .Some(found) { add_commands(found.document, mut commands) }
+    let rows: Vec<Row> = []
+    for i in 0..commands.len() {
+        let row: Row = Row { target: KEYBINDINGS, name: commands[i].clone(), kind: .Some(if i < known { "command" } else { "dynamic-command" }) }
+        claim_row(mut row, ops, [at for at in 0..ops.len() if !rules_for(ops[at].value, commands[i]).is_empty()])
+        if live is .Some(found) {
+            let rules: Vec<json.Value> = rules_for(found.document, commands[i])
+            if !rules.is_empty() { row.live = .Some(.List(rules)) }
+        }
+        rows.push(row)
+    }
+    sort_rows(mut rows)
+    rows
+}
+
+priv fn add_commands(rules: json.Value, mut commands: Vec<str>) {
+    let .List(items) = rules else { return }
+    for rule in items {
+        if text_of(rule, "command") is .Some(command) && !commands.contains(command) { commands.push(command) }
+    }
+}
+
+priv fn rules_for(rules: json.Value, command: str) -> Vec<json.Value> {
+    let .List(items) = rules else { return [] }
+    [rule.clone() for rule in items if text_of(rule, "command") == .Some(command.clone())]
+}
+
+priv fn theme_rows(request: Request, catalog: facts.Facts, root: Option<view std.os.DirFd>) -> Vec<Row> needs { std.os.Libc } fails { errors.Error } {
+    let rows: Vec<Row> = [Row { target: THEMES, name: id.clone(), kind: .Some("built-in-theme") } for id in catalog.names(THEMES, "builtInIds")]
+    if request.found.declared is .Some(declared) {
+        for theme in declared.plan.themes {
+            rows.push(Row {
+                target: THEMES,
+                name: theme.id.clone(),
+                kind: .Some("theme"),
+                modes: [theme.mode.name()],
+                ids: ["themes.${theme.id}"],
+                sources: ["programs.t3.themes.${theme.id}"],
+            })
+        }
+    }
+    let .Some(dir) = root else { return rows }
+    for file in theme_files.list(dir, inputs.file_of(request.found, THEMES), catalog.names(THEMES, "backgroundExtensions"))? {
+        let at: Option<u64> = rows.find_index({ row => row.name == file.id })
+        if at is .None {
+            rows.push(Row { target: THEMES, name: file.id.clone(), kind: .Some("theme") })
+            at = .Some(rows.len() - 1)
+        }
+        let .Some(index) = at else { continue }
+        rows[index].live = .Some(theme_files.summary(file, request.rules))
+    }
+    sort_rows(mut rows)
+    rows
+}
+
+priv fn seed_rows(request: Request, catalog: facts.Facts, root: Option<view std.os.DirFd>) -> Vec<Row> needs { std.os.Libc } fails { errors.Error } {
+    let ops: Vec<operations.Op> = inputs.ops_of(request.found)
+    let rows: Vec<Row> = []
+    for seed in CHROME_SETTINGS {
+        let row: Row = spec_row(catalog, seed.0, seed.1)
+        if seed.0 == SERVER {
+            row.kind = .None
+            if request.found.defaults is .Some(defaults) && json.get(defaults, seed.1) is .Some(entry) && json.get(entry, "value") is .Some(value) {
+                row.default = .Some(value.to_owned())
+            }
+        }
+        if seed.1 == "defaultSidebarRowLayout" && json.get(catalog.section("sidebarRowLayout"), "defaultLayout") is .Some(stock) {
+            row.extra.push(json.field("stockLayout", stock.to_owned()))
+        }
+        claim_row(mut row, ops, owners(claims(ops, seed.0), ops, [seed.1.clone()]))
+        attach_live(mut row, read_live(request, root, seed.0)?, [seed.1.clone()])
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn chrome_rows(catalog: facts.Facts) -> Vec<Row> {
+    let themes: json.Value = catalog.section(THEMES)
+    let rows: Vec<Row> = []
+    if json.get(themes, "cssHooks") is .Some(found) && found is .List(hooks) {
+        for hook in hooks {
+            let row: Row = Row { target: CHROME, name: text_of(hook, "selector") ?? "", kind: .Some("css-hook") }
+            if json.get(hook, "styles") is .Some(styles) { row.extra.push(json.field("styles", styles.to_owned())) }
+            rows.push(row)
+        }
+    }
+    for role in catalog.names(THEMES, "colorRoles") { rows.push(Row { target: CHROME, name: role.clone(), kind: .Some("color-role") }) }
+    push_limits(themes, THEMES, THEME_LIMITS, mut rows)
+    push_limits(catalog.section("sidebarRowLayout"), "sidebarRowLayout", LAYOUT_LIMITS, mut rows)
+    rows
+}
+
+priv fn push_limits(section: json.Value, prefix: str, keys: [str], mut rows: Vec<Row>) {
+    for key in keys {
+        if json.get(section, key) is .Some(value) {
+            rows.push(Row { target: CHROME, name: "$prefix.$key", kind: .Some("limit"), extra: [json.field("value", value.to_owned())] })
+        }
+    }
+}
+
+priv fn sort_rows(mut rows: Vec<Row>) { rows.sort_by { a, b => json.compare_text(a.name, b.name) } }
+
+priv fn text_of(value: json.Value, key: str) -> Option<str> { if json.get(value, key) is .Some(found) && found is .Str(text) { .Some(text.clone()) } else { .None } }
+
+priv fn optional(text: Option<str>) -> json.Value { if text is .Some(found) { json.text(found) } else { .Null } }
+
+priv fn owned_fields(row: Row) -> Vec<json.Entry> {
+    let out: Vec<json.Entry> = [json.field("name", json.text(row.name)), json.field("hasDefault", .Bool(row.default is .Some(_)))]
+    if row.default is .Some(value) { out.push(json.field("default", value.clone())) }
+    out.push(json.field("ownership", json.text(ownership(row.modes))))
+    out.push(json.field("modes", json.texts(row.modes)))
+    out.push(json.field("operationIds", json.texts(row.ids)))
+    out.push(json.field("sources", json.texts(row.sources)))
+    out
+}
+
+priv fn encode_all(request: Request, catalog: facts.Facts, rows: Vec<Row>, total: u64) -> json.Value {
+    let items: Vec<json.Value> = []
+    for row in rows {
+        let entries: Vec<json.Entry> = owned_fields(row)
+        entries.push(json.field("target", json.text(row.target)))
+        entries.push(json.field("type", optional(row.kind)))
+        entries.push(json.field("reach", optional(row.reach)))
+        entries.push(json.field("shadowedBy", optional(row.shadowed_by)))
+        entries.push(json.field("deprecated", .Bool(row.deprecated)))
+        entries.push(json.field("catalogVersion", json.text(catalog.runtime)))
+        if row.live is .Some(value) { entries.push(json.field("scrubbedLiveValue", value.clone())) }
+        if row.withheld { entries.push(json.field("liveValueWithheld", .Bool(true))) }
+        for extra in row.extra { entries.push(extra.clone()) }
+        items.push(.Object(entries))
+    }
+    .Object([
+        json.field("runtimeVersion", optional(request.found.runtime)),
+        json.field("catalogVersion", json.text(catalog.runtime)),
+        json.field("settingCount", .Int(total.to_i64())),
+        json.field("matchedCount", .Int(rows.len().to_i64())),
+        json.field("settings", .List(items)),
+    ])
+}
+
+priv fn heading(request: Request, version: str, rows: Vec<Row>, total: u64) -> str {
+    let counts: Vec<str> = []
+    for name in OWNERSHIPS {
+        let count: u64 = 0
+        for row in rows {
+            if ownership(row.modes) == name { count += 1 }
+        }
+        if count > 0 { counts.push("$name $count") }
+    }
+    let out: str = "T3 ${display(version)}: ${rows.len()} of $total settings shown"
+    if !counts.is_empty() { out.push(" (${std.text.join(counts, ", ")})") }
+    if request.found.declared is .None { out.push("; no compiled manifest, so ownership is unknown") }
+    out.push("\n")
+    if rows.is_empty() { out.push("No settings match the filter.\n") }
+    out
+}
+
+priv fn server_only(request: Request) -> str fails { errors.Error } {
+    if request.found.defaults is .None { fail no_defaults() }
+    let rows: Vec<Row> = server_rows(request, .None)
+    let total: u64 = rows.len()
+    let version: str = request.found.runtime ?? "unknown"
+    rows.retain { row => matches(row.name, request.filter) }
+    if request.json {
+        return json.readable(.Object([
+            json.field("runtimeVersion", json.text(version)),
+            json.field("settingCount", .Int(total.to_i64())),
+            json.field("matchedCount", .Int(rows.len().to_i64())),
+            json.field("settings", .List([.Object(owned_fields(row)) for row in rows])),
+        ]))
+    }
+    let out: str = heading(request, version, rows, total)
+    if rows.is_empty() { return out }
+    let lines: Vec<Vec<str>> = [["SETTING", "OWNERSHIP", "DEFAULT"]]
+    for row in rows { lines.push([display(row.name), ownership(row.modes), shown(row.default, "(no default)")]) }
+    out.push(table(lines))
+    out
+}
+
+priv fn print_all(request: Request, catalog: facts.Facts, rows: Vec<Row>, total: u64) -> str {
+    let version: str = request.found.runtime ?? catalog.runtime.clone()
+    let out: str = heading(request, version, rows, total)
+    if version != catalog.runtime { out.push("The catalog describes T3 ${display(catalog.runtime)}, so its types and defaults may differ.\n") }
+    if rows.is_empty() { return out }
+    let lines: Vec<Vec<str>> = [["TARGET", "SETTING", "TYPE", "OWNERSHIP", "DEFAULT", "LIVE"]]
+    for row in rows {
+        let default: Option<json.Value> = row.default.clone()
+        for extra in row.extra {
+            if extra.key == "value" || extra.key == "styles" { default = .Some(extra.value.clone()) }
+        }
+        let live: str = shown(row.live, "-")
+        if row.withheld { live.push(" (withheld)") }
+        let kind: str = if row.kind is .Some(found) { found.clone() } else { "-" }
+        lines.push([row.target.clone(), display(row.name), kind, ownership(row.modes), shown(default, "-"), live])
+    }
+    out.push(table(lines))
+    out
+}
+
+priv fn shown(value: Option<json.Value>, missing: str) -> str { if value is .Some(found) { json.readable_line(found) } else { missing.clone() } }
+
+priv fn display(text: str) -> str {
+    let printable: bool = std.slice.all(json.code_points(text), { c => c == ' ' || (c > ' ' && c < 0x7f) || (c > 0xa0 && !unicode.is_space(c) && !(c >= 0xd800 && c < 0xe000)) })
+    if printable { text.clone() } else { json.canonical(json.text(text)) }
+}
+
+priv fn width(text: str) -> u64 { json.code_points(text).len() }
+
+priv fn table(lines: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = [width(cell) for cell in lines[0]]
+    for line in lines {
+        for i in 0..line.len() {
+            let size: u64 = width(line[i])
+            if size > widths[i] { widths[i] = size }
+        }
+    }
+    let out: str = ""
+    for line in lines {
+        for i in 0..line.len() {
+            out.push(line[i])
+            if i + 1 == line.len() { break }
+            for _ in width(line[i])..widths[i] + 2 { out.push(" ") }
+        }
+        out.push("\n")
+    }
+    out
+}

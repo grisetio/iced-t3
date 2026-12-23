@@ -1,0 +1,89 @@
+namespace ledger
+
+const V1: str = r#"{
+  "schemaVersion": 1,
+  "runtimeVersion": "8.0",
+  "targets": {"server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"}},
+  "themeTarget": {"targetId": "themes", "relativePath": "themes", "permissions": "0644", "dirPermissions": "0755"},
+  "units": {"[\"server\",[\"a\"]]": {"target": "server", "path": ["a"], "operationId": "o", "mode": "default", "strategy": "atomic", "retire": "removeKey", "expectedPersistedForms": [1, 1.0]}},
+  "seededUnits": {},
+  "legacySeeded": [["server", ["s"]]],
+  "themes": {"sea": {"contentHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "default", "retire": "removeFile"}},
+  "completedMigrations": [{"id": "m", "version": 1}],
+  "createdParents": {"server": [["p"]]}
+}"#
+const STAMP: str = r#""expectedPersistedForms": [1, 1.0], "stamp": {"path": ["aAt"], "expectedPersistedForms": ["nix:x"], "coupledGroup": "g", "dependencyHash": "h"}"#
+const BACKGROUND: str = r#""retire": "removeFile", "background": {"extension": "png", "contentHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+
+priv fn as_v2(text: str) -> str {
+    text.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 2, "deferredTargets": []"#)
+}
+
+priv fn verdict(text: str) -> str {
+    try { json.canonical(encode(decode(json.parse(text, "test")?)?)) } catch { errors.Error { kind, .. } => "exit ${errors.exit_code(kind)}" }
+}
+
+priv fn canonical(text: str) -> str fails { errors.Error } { json.canonical(json.parse(text, "test")?) }
+
+test "a v1 ledger survives a round trip unchanged" {
+    assert verdict(V1) == canonical(V1)?
+    assert version(decode(json.parse(V1, "test")?)?) == 1
+}
+
+test "a v2 ledger keeps new fields and returns to v1 once they are gone" {
+    let stamped: str = as_v2(V1).replace(r#""expectedPersistedForms": [1, 1.0]"#, STAMP)
+    let backed: str = as_v2(V1).replace(r#""retire": "removeFile""#, BACKGROUND)
+    let locked: str = as_v2(V1).replace(r#""permissions": "0600"}"#, r#""permissions": "0600", "deferLocks": ["/x/Lock"]}"#)
+    let deferred: str = locked.replace(r#""deferredTargets": []"#, r#""deferredTargets": ["server"]"#)
+    for full in [stamped, backed, deferred, locked] { assert verdict(full) == canonical(full)? }
+    assert verdict(as_v2(V1)) == canonical(V1)?
+}
+
+test "desktop locks matter only while their target owns something" {
+    for owner in ["units", "seededUnits", "legacySeeded", "themes"] {
+        let full: Ledger = decode(json.parse(V1, "test")?)?
+        full.targets.push(manifest.Target { id: "themes", path: "themes", format: .Themes, mode: 0o644, dir_mode: .None, defer_locks: [], backgrounds: [] })
+        full.seeded.push(Seed { target: "server", path: ["a"], forms: [], record: unit_value(full.units[0]) })
+        let state: Ledger = Ledger { targets: full.targets.clone(), theme_target: full.theme_target.clone(), ..empty("8.0") }
+        for i in 0..2 { state.targets[i].defer_locks = ["/x/Lock"] }
+        assert "$owner ${version(state)}" == "$owner 1"
+        match owner {
+            "units" => { state.units = full.units.clone() }
+            "seededUnits" => { state.seeded = full.seeded.clone() }
+            "legacySeeded" => { state.legacy = full.legacy.clone() }
+            _ => { state.themes = full.themes.clone() }
+        }
+        assert "$owner ${version(state)}" == "$owner 2"
+        for i in 0..2 { state.targets[i].defer_locks = [] }
+        assert "$owner ${version(state)}" == "$owner 1"
+    }
+}
+
+test "a ledger that mixes versions or carries bad data is refused" {
+    let wrong: Vec<str> = []
+    for bad in [
+        "[]",
+        "{}",
+        V1.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 2"#),
+        V1.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 3, "deferredTargets": []"#),
+        V1.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 1.0"#),
+        V1.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 1, "deferredTargets": []"#),
+        V1.replace(r#""expectedPersistedForms": [1, 1.0]"#, STAMP),
+        V1.replace(r#""retire": "removeFile""#, BACKGROUND),
+        V1.replace(r#""permissions": "0600"}"#, r#""permissions": "0600", "deferLocks": ["/x/Lock"]}"#),
+        V1.replace(r#""path": ["a"]"#, r#""path": ["b"]"#),
+        V1.replace(r#""target": "server""#, r#""target": "client""#),
+        V1.replace(r#""relativePath": "settings.json""#, r#""relativePath": "../settings.json""#),
+        V1.replace(r#""themeTarget": {"targetId""#, r#""themeTarget": {"id""#),
+        V1.replace(r#""sea": {"#, r#""../sea": {"#),
+        V1.replace(r#"[{"id": "m", "version": 1}]"#, r#"[{"id": "m", "version": 1}, {"id": "m", "version": 1}]"#),
+        as_v2(V1).replace(r#""retire": "removeFile""#, BACKGROUND.replace("png", "json")),
+        as_v2(V1).replace(r#""retire": "removeFile""#, BACKGROUND.replace("png", "JSON")),
+        as_v2(V1).replace(r#""retire": "removeFile""#, BACKGROUND.replace("png", "a/b")),
+        as_v2(V1).replace(r#""expectedPersistedForms": [1, 1.0]"#, STAMP.replace(r#"["aAt"]"#, "[]")),
+        as_v2(V1).replace(r#""deferredTargets": []"#, r#""deferredTargets": ["../x"]"#),
+    ] {
+        if bad == V1 || verdict(bad) != "exit 7" { wrong.push(bad.clone()) }
+    }
+    assert wrong == []
+}

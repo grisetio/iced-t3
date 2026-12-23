@@ -1,0 +1,109 @@
+namespace json
+
+priv fn checked_parse(source: str) -> Value fails { errors.Error } { parse(std.bytes.of_str(source), "test")? }
+
+priv fn refused(source: str) -> bool {
+    try {
+        parse(std.bytes.of_str(source), "test")?
+        false
+    } catch {
+        errors.Error { kind, .. } => kind is .Validation,
+    }
+}
+
+priv fn round(source: str) -> str fails { errors.Error } { canonical(checked_parse(source)?) }
+
+test "strict parsing refuses ambiguous or non-finite documents" {
+    for source in [
+        "", " ", "{", "[1,]", "{\"a\":1,}", "{\"a\":1,\"a\":2}", "[{\"a\":{\"b\":1,\"b\":1}}]",
+        "NaN", "Infinity", "-Infinity", "[1e400]", "[-1e999]", "01", "-", "1.", ".5", "+1", "1 2",
+        "\"\u{1}\"", "'a'", "nul", "tru", "\"\\x\"", "\"\\u12g4\"", "\u{feff}{}", "{a:1}", "[1 2]", "\"abc",
+    ] {
+        assert refused(source)
+    }
+    let bad: [u8; 3] = b"\"\xff\""
+    assert (try { parse(bad, "x")?; false } catch { errors.Error { kind, .. } => kind is .Validation })
+}
+
+test "duplicate keys are found in large unsorted objects" {
+    let source: str = "{"
+    for i in 0..400 {
+        source.push("\"k${(i * 7919) % 401}\":$i,")
+    }
+    let unique: str = source.clone()
+    unique.push("\"z\":0}")
+    assert !refused(unique)
+    source.push("\"k5\":0}")
+    assert refused(source)
+}
+
+test "numbers keep their exact identity" {
+    assert checked_parse("1")? is .Int(1)
+    assert checked_parse("-0")? is .Int(0)
+    assert checked_parse("1.0")? is .Float(_)
+    assert checked_parse("true")? is .Bool(true)
+    assert checked_parse("9223372036854775807")? is .Int(_)
+    assert checked_parse("9223372036854775808")? is .BigInt(_)
+    assert !equal(checked_parse("2")?, checked_parse("2.0")?)
+    assert !equal(checked_parse("1")?, checked_parse("true")?)
+    assert !equal(checked_parse("0.0")?, checked_parse("-0.0")?)
+    assert equal(checked_parse("{\"a\":1,\"b\":[2]}")?, checked_parse("{\"b\":[2],\"a\":1}")?)
+    assert !equal(checked_parse("{\"a\":1}")?, checked_parse("{\"a\":2}")?)
+}
+
+test "number normalization is exact and only folds integral floats" {
+    assert canonical(normalized(checked_parse("[2.0,2.5,-0.0,1e20,1e22,-1e19]")?)) == "[2,2.5,0,100000000000000000000,10000000000000000000000,-10000000000000000000]"
+    assert canonical(normalized(checked_parse("{\"a\":{\"b\":[3.0]}}")?)) == "{\"a\":{\"b\":[3]}}"
+}
+
+test "floats print the way Python prints them" {
+    let source: str = "[1.0,0.1,1e16,1e15,123456789012345680.0,1e-5,0.0001,1e21,5e-324,1.7976931348623157e308,-0.0,100.0,1.5e-7,12345.678]"
+    assert round(source)? == "[1.0,0.1,1e+16,1000000000000000.0,1.2345678901234568e+17,1e-05,0.0001,1e+21,5e-324,1.7976931348623157e+308,-0.0,100.0,1.5e-07,12345.678]"
+}
+
+test "canonical text sorts keys and escapes like Python" {
+    assert round("{\"b\":1, \"a\":[true,null,\"\\u00e9\\n\\u007f\\/\"]}")? == "{\"a\":[true,null,\"\\u00e9\\n\\u007f/\"],\"b\":1}"
+    assert round("\"\u{1f600}\"")? == "\"\\ud83d\\ude00\""
+    assert round("{\"\u{ffff}\":1,\"\u{10000}\":2}")? == "{\"\\uffff\":1,\"\\ud800\\udc00\":2}"
+}
+
+test "lone surrogates and the escape scalar survive a round trip" {
+    assert round("\"\\ud800x\\udfff\"")? == "\"\\ud800x\\udfff\""
+    assert round("\"\\udbff\\udffe\"")? == "\"\\udbff\\udffe\""
+    assert round("\"\u{10fffe}\u{e000}\"")? == "\"\\udbff\\udffe\\ue000\""
+    assert round("{\"\\ue000\":1,\"\\ud800\":2}")? == "{\"\\ud800\":2,\"\\ue000\":1}"
+    assert checked_parse("\"\\ud800\"")? is .Str(s) && has_lone_surrogate(s)
+    assert checked_parse("\"\u{10fffe}\"")? is .Str(plain) && !has_lone_surrogate(plain)
+}
+
+test "indented and spaced output match Python" {
+    let value: Value = checked_parse("{\"b\":[1,{\"c\":[]}],\"a\":{}}")?
+    assert pretty(value) == "{\n  \"a\": {},\n  \"b\": [\n    1,\n    {\n      \"c\": []\n    }\n  ]\n}\n"
+    assert spaced(value) == "{\"a\": {}, \"b\": [1, {\"c\": []}]}"
+}
+
+test "put and drop edit nested objects without touching siblings" {
+    let root: Value = checked_parse("{\"a\":{\"b\":1,\"c\":2},\"d\":3}")?
+    root = put(move root, ["a", "b"], 0, .Int(9))
+    root = put(move root, ["x", "y"], 0, .Bool(true))
+    assert canonical(root) == "{\"a\":{\"b\":9,\"c\":2},\"d\":3,\"x\":{\"y\":true}}"
+    root = drop_key(move root, ["a", "c"], 0)
+    root = drop_key(move root, ["missing", "c"], 0)
+    root = drop_key(move root, ["d"], 0)
+    assert canonical(root) == "{\"a\":{\"b\":9},\"x\":{\"y\":true}}"
+}
+
+test "deep nesting is refused instead of exhausting the stack" {
+    let deep: str = "[".repeat(200000)
+    assert refused(deep)
+    let fine: str = "[".repeat(900)
+    fine.push("]".repeat(900))
+    assert !refused(fine)
+}
+
+test "readable output keeps characters and indents by two" {
+    let value: Value = parse(std.bytes.of_str(r#"{"b":[1,{}],"a":"é\u0001","c":[]}"#), "test")?
+    assert readable(value) == "{\n  \"a\": \"é\\u0001\",\n  \"b\": [\n    1,\n    {}\n  ],\n  \"c\": []\n}\n"
+    assert readable_line(value) == r#"{"a":"é\u0001","b":[1,{}],"c":[]}"#
+    assert shown(value, "a") == "'é\\x01'" && shown(value, "b") == "[1,{}]" && shown(value, "z") == "None"
+}

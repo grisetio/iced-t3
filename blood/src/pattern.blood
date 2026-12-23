@@ -1,0 +1,223 @@
+namespace pattern
+
+const MAX_SCALAR: u32 = 0x10ffff
+const UNBOUNDED: u64 = 1_000_000
+
+@derive(Copy)
+struct Range {
+    first: u32
+    last: u32
+}
+
+enum Atom {
+    Class { ranges: Vec<Range>, negated: bool }
+    Start
+    End
+    Group { choices: Vec<Vec<Part>> }
+}
+
+struct Part {
+    atom: Atom
+    least: u64
+    most: u64
+}
+
+pub fn finds(expression: str, text: str) -> bool fails { errors.Error } {
+    let source: Vec<u32> = json.code_points(expression)
+    let subject: Vec<u32> = json.code_points(text)
+    let at: u64 = 0
+    let choices: Vec<Vec<Part>> = read_choices(source, mut at)?
+    if at != source.len() { fail malformed() }
+    let starts: Vec<u64> = [start for start in 0..subject.len() + 1]
+    !advance_group(choices, subject, starts).is_empty()
+}
+
+priv fn read_choices(source: Vec<u32>, mut at: u64) -> Vec<Vec<Part>> fails { errors.Error } {
+    let choices: Vec<Vec<Part>> = []
+    let parts: Vec<Part> = []
+    while at < source.len() && source[at] != ')' {
+        if source[at] == '|' {
+            at += 1
+            choices.push(std.mem.replace(mut parts, []))
+            continue
+        }
+        let atom: Atom = read_atom(source, mut at)?
+        let least: u64 = 1
+        let most: u64 = 1
+        if at < source.len() {
+            match source[at] {
+                '*' => {
+                    least = 0
+                    most = UNBOUNDED
+                    at += 1
+                }
+                '+' => {
+                    most = UNBOUNDED
+                    at += 1
+                }
+                '?' => {
+                    least = 0
+                    at += 1
+                }
+                '{' => {
+                    at += 1
+                    least = read_count(source, mut at)?
+                    most = least
+                    if at < source.len() && source[at] == ',' {
+                        at += 1
+                        most = if at < source.len() && source[at] == '}' { UNBOUNDED } else { read_count(source, mut at)? }
+                    }
+                    if at >= source.len() || source[at] != '}' { fail malformed() }
+                    at += 1
+                }
+                _ => {}
+            }
+        }
+        parts.push(Part { atom, least, most })
+    }
+    choices.push(parts)
+    choices
+}
+
+priv fn read_count(source: Vec<u32>, mut at: u64) -> u64 fails { errors.Error } {
+    let digits: str = ""
+    while at < source.len() && source[at] >= '0' && source[at] <= '9' {
+        digits.push_scalar(source[at])
+        at += 1
+    }
+    std.num.parse_u64(digits) catch {
+        std.Malformed { .. } => fail malformed(),
+        std.Overflow { .. } => fail malformed(),
+    }
+}
+
+priv fn read_atom(source: Vec<u32>, mut at: u64) -> Atom fails { errors.Error } {
+    let c: u32 = source[at]
+    at += 1
+    match c {
+        '^' => .Start,
+        '$' => .End,
+        '.' => .Class { ranges: [Range { first: '\n', last: '\n' }], negated: true },
+        '[' => read_class(source, mut at)?,
+        '(' => {
+            if at + 1 < source.len() && source[at] == '?' {
+                if source[at + 1] != ':' { fail malformed() }
+                at += 2
+            }
+            let choices: Vec<Vec<Part>> = read_choices(source, mut at)?
+            if at >= source.len() { fail malformed() }
+            at += 1
+            .Group { choices }
+        }
+        '\\' => literal(read_escape(source, mut at)?),
+        '*' | '+' | '?' | '{' => fail malformed(),
+        _ => literal(c),
+    }
+}
+
+priv fn literal(c: u32) -> Atom { .Class { ranges: [Range { first: c, last: c }], negated: false } }
+
+priv fn read_escape(source: Vec<u32>, mut at: u64) -> u32 fails { errors.Error } {
+    if at >= source.len() { fail malformed() }
+    let c: u32 = source[at]
+    at += 1
+    if c == 'x' {
+        if at + 2 > source.len() { fail malformed() }
+        let value: u32 = 0
+        for _ in 0..2u64 {
+            value = value * 16 + hex_digit(source[at])?
+            at += 1
+        }
+        return value
+    }
+    if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { fail malformed() }
+    c
+}
+
+priv fn hex_digit(c: u32) -> u32 fails { errors.Error } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    fail malformed()
+}
+
+priv fn read_class(source: Vec<u32>, mut at: u64) -> Atom fails { errors.Error } {
+    let negated: bool = at < source.len() && source[at] == '^'
+    if negated { at += 1 }
+    let ranges: Vec<Range> = []
+    while at < source.len() && source[at] != ']' {
+        let first: u32 = read_member(source, mut at)?
+        let last: u32 = first
+        if at + 1 < source.len() && source[at] == '-' && source[at + 1] != ']' {
+            at += 1
+            last = read_member(source, mut at)?
+        }
+        if last < first || last > MAX_SCALAR { fail malformed() }
+        ranges.push(Range { first, last })
+    }
+    if at >= source.len() || ranges.is_empty() { fail malformed() }
+    at += 1
+    .Class { ranges, negated }
+}
+
+priv fn read_member(source: Vec<u32>, mut at: u64) -> u32 fails { errors.Error } {
+    let c: u32 = source[at]
+    at += 1
+    if c == '\\' { read_escape(source, mut at)? } else { c }
+}
+
+priv fn advance_group(choices: Vec<Vec<Part>>, subject: Vec<u32>, starts: Vec<u64>) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    for parts in choices {
+        let reached: Vec<u64> = starts.clone()
+        for part in parts { reached = advance_part(part, subject, reached) }
+        for end in reached { insert(mut ends, end) }
+    }
+    ends
+}
+
+priv fn advance_part(part: Part, subject: Vec<u32>, starts: Vec<u64>) -> Vec<u64> {
+    let reached: Vec<u64> = if part.least == 0 { starts.clone() } else { [] }
+    let current: Vec<u64> = starts.clone()
+    let round: u64 = 1
+    while round <= part.most && !current.is_empty() {
+        let next: Vec<u64> = advance_atom(part.atom, subject, current)
+        if round < part.least {
+            current = next
+        } else {
+            let fresh: Vec<u64> = []
+            for end in next {
+                if insert(mut reached, end) { fresh.push(end) }
+            }
+            current = fresh
+        }
+        round += 1
+    }
+    reached
+}
+
+priv fn advance_atom(atom: Atom, subject: Vec<u32>, starts: Vec<u64>) -> Vec<u64> {
+    match atom {
+        .Start => [start for start in starts if start == 0],
+        .End => [start for start in starts if start == subject.len()],
+        .Group { choices } => advance_group(choices, subject, starts),
+        .Class { ranges, negated } => {
+            let ends: Vec<u64> = []
+            for start in starts {
+                if start >= subject.len() { continue }
+                let c: u32 = subject[start]
+                let listed: bool = std.slice.any(ranges, { range => c >= range.first && c <= range.last })
+                if listed != negated { ends.push(start + 1) }
+            }
+            ends
+        }
+    }
+}
+
+priv fn insert(mut positions: Vec<u64>, position: u64) -> bool {
+    if positions.contains(position) { return false }
+    positions.push(position)
+    true
+}
+
+priv fn malformed() -> errors.Error { errors.general("malformed pattern") }

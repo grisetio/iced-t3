@@ -1,0 +1,211 @@
+namespace bump
+
+const CURL: str = r##"#!/bin/sh
+dir=${0%/*}
+before=
+config=
+out=
+for word in "$@"; do
+  case "$before" in
+    --output) out=$word ;;
+    --config) while IFS= read -r line; do config="$config$line;"; done ;;
+  esac
+  before=$word
+done
+printf '%s\n' "$*" >> "$dir/argv"
+printf '%s\n' "$before $config" >> "$dir/stdin"
+while IFS= read -r known && IFS= read -r status && IFS= read -r body; do
+  [ "$known" = "$before" ] || continue
+  case "$status $config" in
+    ok*) ;;
+    "moved ") ;;
+    moved*) echo 'curl: (47) Maximum (0) redirects followed' >&2; exit 47 ;;
+    *) printf 'curl: (%s) %s\nMore details here\n' "$status" "$body" >&2; exit "${status%% *}" ;;
+  esac
+  if [ -n "$out" ]; then printf '%s' "$body" > "$out"; else printf '%s' "$body"; fi
+  exit 0
+done < "$dir/table"
+echo 'curl: (22) The requested URL returned error: 404' >&2
+exit 22
+"##
+const SUM: str = "#!/bin/sh\nIFS= read -r line < \"$$1\"\nprintf '%s  %s\\n' \"$$line\" \"$$1\"\n"
+const LATEST: str = "https://api.github.com/repos/pingdotgg/t3code/releases/latest"
+const DIGEST: str = "a9cb55a39c98e7d135e966edccc222a08c7ddba23c950e6730a3e045efd714b1"
+const SRI: str = "sha256-qctVo5yY59E16WbtzMIioIx926I8lQ5nMKPgRe/XFLE="
+
+struct Route {
+    url: str
+    status: str = "ok"
+    body: str
+}
+
+priv fn serve(base: str, routes: Vec<Route>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    sandbox.script("$base/bin/curl", CURL)?
+    sandbox.script("$base/bin/sha256sum", SUM)?
+    std.os.mkdir_all("$base/tmp")?
+    let table: str = ""
+    for route in routes { table.push("${route.url}\n${route.status}\n${route.body}\n") }
+    sandbox.put("$base/bin/table", table)?
+    for log in ["argv", "stdin"] { sandbox.put("$base/bin/$log", "")? }
+}
+
+priv fn ask(base: str, line: str, extra: [(str, str)]) -> reconcile_cli.Outcome needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.os.Libc,
+} fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(sandbox.environment(base, extra)?), std.sys.Stdio.Null } { run(sandbox.words(line.replace("@OUT@", "$base/pins/pin.json"))) }
+}
+
+priv fn download_url(suffix: str) -> str { "https://github.com/dl/t3-9.8.7-$suffix.tar.gz" }
+
+priv fn asset(suffix: str, fields: str) -> str { r#"{"name":"t3-9.8.7-@S@.tar.gz","state":"uploaded","browser_download_url":"@U@"@F@}"#.replace("@S@", suffix).replace("@U@", download_url(suffix)).replace("@F@", fields) }
+
+priv fn release(fields: str) -> str {
+    let assets: Vec<str> = [asset(suffix, fields) for suffix in SUFFIXES]
+    r#"{"tag_name":"v9.8.7","draft":false,"published_at":"2026-12-01T00:00:00Z","assets":[{"name":"SHA256SUMS"},@A@]}"#.replace("@A@", std.text.join(assets, ","))
+}
+
+test "a release is pinned from its API digests without a download" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-bump")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        serve(base, [Route { url: LATEST, body: release(",\"digest\":\"sha256:$DIGEST\"") }])?
+        let written: reconcile_cli.Outcome = ask(base, "--output @OUT@", [])?
+        assert "${written.code} ${written.out}${written.err}" == "0 t3-bump: wrote $base/pins/pin.json (pingdotgg/t3code v9.8.7)\n"
+        let text: str = sandbox.text_of("$base/pins/pin.json")
+        let pin: json.Value = sandbox.parsed(text)
+        assert text == json.readable(pin)
+        assert sandbox.at(pin, "repo") == "\"pingdotgg/t3code\"" && sandbox.at(pin, "tag") == "\"v9.8.7\"" && sandbox.at(pin, "version") == "\"9.8.7\""
+        assert sandbox.at(pin, "publishedAt") == "\"2026-12-01T00:00:00Z\""
+        for i in 0..SYSTEMS.len() {
+            assert sandbox.at(pin, "platforms/${SYSTEMS[i]}/asset") == "\"t3-9.8.7-${SUFFIXES[i]}.tar.gz\""
+            assert sandbox.at(pin, "platforms/${SYSTEMS[i]}/url") == "\"${download_url(SUFFIXES[i])}\""
+            assert sandbox.at(pin, "platforms/${SYSTEMS[i]}/sha256") == "\"$DIGEST\"" && sandbox.at(pin, "platforms/${SYSTEMS[i]}/hash") == "\"$SRI\""
+        }
+        assert std.sys.Fs.stat("$base/pins/pin.json")?.mode & 0o777 == 0o644
+        assert [entry.name.clone() for entry in std.sys.Fs.list("$base/pins")?] == ["pin.json"]
+        assert ask(base, "--output @OUT@ --check", [])?.err.contains("is up to date (pingdotgg/t3code v9.8.7)")
+        sandbox.put("$base/pins/pin.json", text.replace("\"tag\": \"v9.8.7\"", "\"tag\": \"v9.8.6\""))?
+        let stale: reconcile_cli.Outcome = ask(base, "--output @OUT@ --check", [])?
+        assert stale.code == 1 && stale.err.contains("is stale:\n--- ") && stale.err.contains("-  \"tag\": \"v9.8.6\",\n+  \"tag\": \"v9.8.7\",\n")
+        assert sandbox.text_of("$base/pins/pin.json").contains("v9.8.6")
+        std.os.unlink("$base/pins/pin.json")?
+        let missing: reconcile_cli.Outcome = ask(base, "--output @OUT@ --check", [])?
+        assert missing.code == 1 && missing.err.contains("does not exist; expected pin for pingdotgg/t3code v9.8.7")
+        assert sandbox.text_of("$base/pins/pin.json") == "absent"
+    }
+}
+
+test "the token reaches only the API host and only through stdin" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-token")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let routes: Vec<Route> = [Route { url: LATEST, body: release("") }]
+        for suffix in SUFFIXES { routes.push(Route { url: download_url(suffix), body: DIGEST }) }
+        serve(base, routes)?
+        assert ask(base, "--output @OUT@ --verify-downloads", [("GITHUB_TOKEN", "TOPSECRET")])?.code == 0
+        let argv: str = sandbox.text_of("$base/bin/argv")
+        let calls: Vec<str> = [line.clone() for line in argv.split("\n") if line != ""]
+        assert calls.len() == 4 && !argv.contains("TOPSECRET")
+        for call in calls { assert call.starts_with("-q --proto =https --fail --silent --show-error --location --max-redirs 5 ") }
+        assert calls[0].ends_with("--config - $LATEST") && !calls[1].contains("--config")
+        let stdin: Vec<str> = [line.clone() for line in sandbox.text_of("$base/bin/stdin").split("\n")]
+        assert stdin[0] == "$LATEST header = \"Authorization: Bearer TOPSECRET\";max-redirs = 0;"
+        assert stdin[1] == "${download_url("darwin-arm64")} "
+        serve(base, [Route { url: LATEST, status: "moved", body: release(",\"digest\":\"sha256:$DIGEST\"") }])?
+        assert ask(base, "--output @OUT@ --github-token-env OTHER", [("OTHER", "TOPSECRET")])?.code == 0
+        assert sandbox.text_of("$base/bin/stdin") == "$LATEST header = \"Authorization: Bearer TOPSECRET\";max-redirs = 0;\n$LATEST \n"
+        serve(base, [])?
+        let odd: reconcile_cli.Outcome = ask(base, "--output @OUT@", [("GITHUB_TOKEN", "a\"\nurl = b")])?
+        assert odd.code == 2 && !odd.err.contains("url") && sandbox.text_of("$base/bin/argv") == ""
+        assert ask(base, "--output @OUT@", [("GITHUB_TOKEN", "")])?.code == 2 && sandbox.text_of("$base/bin/stdin") == "$LATEST \n"
+    }
+}
+
+test "downloads are hashed when asked or when no digest exists" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-verify")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        for case in [
+            ("", DIGEST, "--output @OUT@", "0 t3-bump: wrote"),
+            (",\"digest\":null,\"size\":64", DIGEST, "--output @OUT@", "0 t3-bump: wrote"),
+            (",\"digest\":\"sha256:$DIGEST\"", DIGEST, "--output @OUT@ --verify-downloads", "0 t3-bump: wrote"),
+            (",\"digest\":\"sha256:${"b".repeat(64)}\"", DIGEST, "--output @OUT@ --verify-downloads", "2 t3-bump: error: asset t3-9.8.7-darwin-arm64.tar.gz: downloaded SHA-256 $DIGEST does not match API digest"),
+            (",\"size\":65", DIGEST, "--output @OUT@", "2 t3-bump: error: asset t3-9.8.7-darwin-arm64.tar.gz: downloaded 64 bytes, API reports 65"),
+            ("", "not a digest", "--output @OUT@", "2 t3-bump: error: sha256sum failed (exit 0)"),
+        ] {
+            let routes: Vec<Route> = [Route { url: LATEST, body: release(case.0) }]
+            for suffix in SUFFIXES { routes.push(Route { url: download_url(suffix), body: case.1.clone() }) }
+            serve(base, routes)?
+            let outcome: reconcile_cli.Outcome = ask(base, case.2, [])?
+            assert sandbox.mention("${outcome.code} ${outcome.err}", case.3) == case.3
+            assert std.sys.Fs.list("$base/tmp")?.is_empty()
+        }
+        serve(base, [Route { url: LATEST, body: release("") }, Route { url: download_url("darwin-arm64"), status: "28", body: "Operation too slow" }])?
+        assert ask(base, "--output @OUT@", [])?.err == "t3-bump: error: download ${download_url("darwin-arm64")} failed: Operation too slow\n"
+        std.os.unlink("$base/bin/sha256sum")?
+        assert ask(base, "--output @OUT@ --verify-downloads", [])?.code == 2
+    }
+}
+
+test "a bad release is refused before anything is written" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-refused")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let digest: str = ",\"digest\":\"sha256:$DIGEST\""
+        let good: str = release(digest)
+        sandbox.put("$base/pins/pin.json", "previous\n")?
+        for case in [
+            ("[]", "did not return a JSON object"),
+            ("<html>", "returned invalid JSON"),
+            (good.replace("\"draft\":false", "\"draft\":true"), "release 'v9.8.7' is a draft"),
+            (good.replace("v9.8.7", "v/../x"), "cannot derive a version from tag_name 'v/../x'"),
+            (good.replace("\"v9.8.7\"", "7"), "release has no usable tag_name: 7"),
+            (good.replace("\"assets\"", "\"files\""), "release JSON has no 'assets' list"),
+            (good.replace("t3-9.8.7-linux", "t3-9.8.6-linux"), "missing required platform assets: aarch64-linux (t3-9.8.7-linux-arm64.tar.gz), x86_64-linux (t3-9.8.7-linux-x64.tar.gz)"),
+            (good.replace("https://github", "http://github"), "missing or non-HTTPS browser_download_url 'http://github"),
+            (good.replace("\"uploaded\"", "\"starter\""), "upload state is 'starter', expected 'uploaded'"),
+            (release(",\"digest\":\"sha256:${"A".repeat(64)}\""), "malformed digest 'sha256:AAAA"),
+            (release(",\"digest\":\"sha512:$DIGEST\""), "malformed digest"),
+            (release(",\"digest\":123"), "malformed digest 123 (expected 'sha256:<64 hex>')"),
+            (release(",\"digest\":\"\""), "malformed digest ''"),
+        ] {
+            serve(base, [Route { url: LATEST, body: case.0.clone() }])?
+            let refused: reconcile_cli.Outcome = ask(base, "--output @OUT@", [])?
+            assert refused.code == 2 && refused.err.starts_with("t3-bump: error: ")
+            assert sandbox.mention(refused.err, case.1) == case.1
+        }
+        serve(base, [Route { url: LATEST, status: "6", body: "Could not resolve host: api.github.com" }])?
+        assert ask(base, "--output @OUT@", [])?.err == "t3-bump: error: GET $LATEST failed: Could not resolve host: api.github.com\n"
+        serve(base, [])?
+        assert ask(base, "--output @OUT@", [])?.err.contains("failed: HTTP 404")
+        std.os.unlink("$base/bin/curl")?
+        assert ask(base, "--output @OUT@", [])?.err.contains("cannot find curl on PATH")
+        assert sandbox.text_of("$base/pins/pin.json") == "previous\n"
+    }
+}
+
+test "repositories, tags and usage are checked" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-usage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        serve(base, [Route { url: "https://api.github.com/repos/some/fork/releases/tags/v9.8.7", body: release(",\"digest\":\"sha256:$DIGEST\"") }, Route { url: "https://api.github.com/repos/some/fork/releases/tags/v1", body: release("") }])?
+        assert ask(base, "--repo some/fork --tag v9.8.7 --output @OUT@", [])?.code == 0
+        assert ask(base, "--repo some/fork --tag=v1 --output @OUT@", [])?.err.contains("requested tag 'v1' but API returned 'v9.8.7'")
+        for repo in ["noslash", "a/b/c", "../x", "a%20b/c", "a/"] { assert ask(base, "--repo $repo", [])?.err.contains("invalid --repo '$repo': expected OWNER/NAME") }
+        assert ask(base, "--tag=", [])?.err.contains("--tag must not be empty")
+        assert release_url("o/r", .Some("v1.0+build/x"))? == "https://api.github.com/repos/o/r/releases/tags/v1.0%2Bbuild%2Fx"
+        for line in ["extra", "--unknown", "--tag", "--check=1"] { assert "$line ${ask(base, line, [])?.code}" == "$line 2" }
+        let help: reconcile_cli.Outcome = ask(base, "--help", [])?
+        assert help.code == 0 && help.out.contains("--verify-downloads") && help.err == ""
+        for tag in ["v0.1.16", "0.1.16", "V1", "v1.2.3-fork.1"] { assert is_tag(tag) }
+        for tag in ["", "v", "v/../x", "v1 2", "-v1", "v1\n", "v1;x"] { assert !is_tag(tag) }
+        for digest in ["", "a", "A9CB55A39C98E7D135E966EDCCC222A08C7DDBA23C950E6730A3E045EFD714B1"] { assert (try sri_of(digest)).err() is .Some(_) }
+    }
+}

@@ -18,13 +18,19 @@ let
   managedServer = server.enable && !server.packageOnly;
   hasReconciler = cfg.reconcilerPackage != null;
   needsReconciler =
-    server.enable || server.packageOnly || cfg.activation.enable || cfg.helpers.enable;
-  secrets = import ./shared/secrets.nix { inherit lib oracleLib; };
+    cfg.desktop.enable
+    || server.enable
+    || server.packageOnly
+    || cfg.activation.enable
+    || cfg.helpers.enable;
+  secrets = import ./shared/secrets.nix { inherit lib; };
   policyLib = import ./shared/policy.nix { inherit runtimeLib oracleLib; };
-  compiler = import ./shared/compiler.nix { inherit lib pkgs oracleLib; };
+  compiler = import ./shared/compiler.nix {
+    inherit lib pkgs;
+    upstreamRuntime = self.packages.${pkgs.stdenv.hostPlatform.system}.t3-runtime;
+  };
   compiled = compiler.compile cfg;
 
-  validManifest = secrets.assertNoManifestExtraSecrets compiled.rawManifest;
   resolvedIntrospection =
     if cfg.enable then
       if cfg.runtime.introspection != null then
@@ -38,13 +44,13 @@ let
       null;
   compiledManifest =
     if cfg.enable then
-      assert validManifest;
       oracleLib.compileManifest {
         inherit pkgs;
         runtime = cfg.runtime.package;
         manifest = compiled.rawManifest;
         introspection = resolvedIntrospection;
         inherit (compiled) requiredFeatures;
+        inherit (cfg.desktop) allowUnknownClientKeys;
       }
     else
       null;
@@ -67,44 +73,57 @@ let
   reconcilerBin = "${cfg.reconcilerPackage}/bin/${
     cfg.reconcilerPackage.meta.mainProgram or "t3-reconcile"
   }";
-  reconcileArgs = command: [
-    reconcilerBin
-    command
-    "--state-dir"
-    cfg.stateDir
-    "--manifest"
-    "${compiledManifest}"
+  ownerArgs = lib.optionals (server.serverOwnerDb != null) [
+    "--server-owner-db"
+    server.serverOwnerDb
   ];
-  serverArgs = [
-    "serve"
-    "--base-dir"
-    cfg.baseDir
-    "--host"
-    server.host
-    "--port"
-    (toString server.port)
-  ]
-  ++ lib.optional server.tailscaleServe "--tailscale-serve"
-  ++ lib.optionals (server.tailscaleServePort != null) [
-    "--tailscale-serve-port"
-    (toString server.tailscaleServePort)
-  ]
-  ++ lib.optional server.lan "--lan"
-  ++ server.extraArgs;
+  reconcileArgs =
+    command:
+    [
+      reconcilerBin
+      command
+      "--state-dir"
+      cfg.stateDir
+      "--manifest"
+      "${compiledManifest}"
+    ]
+    ++ lib.optionals (command != "diff") ownerArgs;
+  serverArgs = runtimeLib.serverArgs lib cfg.baseDir server;
   reconcileExecArgs = lib.optionals hasReconciler (
     reconcileArgs "exec"
-    ++ lib.optionals (server.serverOwnerDb != null) [
-      "--server-owner-db"
-      server.serverOwnerDb
-    ]
     ++ [
       "--"
       (runtimeLib.resolveT3Binary cfg.runtime.package)
     ]
     ++ serverArgs
   );
+  watchDesktop = cfg.enable && cfg.desktop.enable && hasReconciler;
+  desktopRetry = pkgs.writeShellScript "iced-t3-desktop-retry" ''
+    for delay in 1 2 4; do
+      ${lib.escapeShellArgs (reconcileArgs "apply")} && exit 0
+      status=$?
+      if [ "$status" -ne 3 ]; then exit "$status"; fi
+      ${pkgs.coreutils}/bin/sleep "$delay"
+    done
+    exec ${lib.escapeShellArgs (reconcileArgs "apply")}
+  '';
+  cliReconciler =
+    if ownerArgs == [ ] then
+      reconcilerBin
+    else
+      pkgs.writeShellScript "iced-t3-profile-reconciler" ''
+        case "$1" in
+          apply|adopt|exec)
+            command=$1
+            shift
+            exec ${lib.escapeShellArg reconcilerBin} "$command" ${lib.escapeShellArgs ownerArgs} "$@"
+            ;;
+          *) exec ${lib.escapeShellArg reconcilerBin} "$@" ;;
+        esac
+      '';
   wrapperPackage =
     if cfg.enable && hasReconciler then
+      assert validEnvironment;
       pkgs.writeShellScriptBin "iced-t3-server" ''
         exec ${lib.escapeShellArgs reconcileExecArgs}
       ''
@@ -120,8 +139,12 @@ let
     export ICED_T3_STATE_DIR=${lib.escapeShellArg cfg.stateDir}
     export ICED_T3_MANIFEST=${lib.escapeShellArg "${compiledManifest}"}
     export ICED_T3_INTROSPECTION=${lib.escapeShellArg "${resolvedIntrospection}"}
-    export ICED_T3_RECONCILER=${lib.escapeShellArg reconcilerBin}
-    exec ${lib.escapeShellArg "${cliPackage}/bin/iced-t3"} "$@"
+    export ICED_T3_RECONCILER=${lib.escapeShellArg "${cliReconciler}"}
+    ${
+      lib.optionalString (server.serverOwnerDb != null) ''
+        export ICED_T3_SERVER_OWNER_DB=${lib.escapeShellArg server.serverOwnerDb}
+      ''
+    }exec ${lib.escapeShellArg "${cliPackage}/bin/iced-t3"} "$@"
   '';
 
   serverEnvironment =
@@ -134,8 +157,7 @@ let
     }
     // server.environment;
   validEnvironment =
-    secrets.assertNoServiceEnvSecrets "programs.t3.server.environment" serverEnvironment
-    && secrets.assertSafeEnvironmentFile "programs.t3.server.environmentFile" server.environmentFile
+    secrets.assertNoServiceSecrets "programs.t3.server" (server // { environment = serverEnvironment; })
     &&
       lib.assertMsg
         (
@@ -146,16 +168,6 @@ let
           )
         )
         "programs.t3.server: use environment or environmentFile instead of extraServiceConfig for environment variables.";
-
-  systemdAssignment =
-    name: value:
-    let
-      entry = "${name}=${value}";
-    in
-    if builtins.match "[[:alnum:]_.,:/@+=-]+" entry != null then
-      entry
-    else
-      builtins.toJSON (lib.replaceString "%" "%%" entry);
 
   prepareDirectories = ''
     umask 077
@@ -236,12 +248,7 @@ in
         inherit compiledManifest wrapperPackage policyFile;
         policy.policyFile = policyFile;
         resolvedRoles = if cfg.enable then compiled.resolvedRoles else { };
-        rawManifest =
-          if cfg.enable then
-            assert validManifest;
-            compiled.rawManifest
-          else
-            { };
+        rawManifest = if cfg.enable then compiled.rawManifest else { };
         sensitiveInstances = if cfg.enable then compiled.sensitiveInstances else [ ];
         selfTextGenerationInstances = if cfg.enable then compiled.selfTextGenerationInstances else [ ];
         effectiveRequiredFeatures = if cfg.enable then compiled.requiredFeatures else [ ];
@@ -277,7 +284,7 @@ in
       assertions = compiled.assertions ++ [
         {
           assertion = !needsReconciler || hasReconciler;
-          message = "programs.t3.reconcilerPackage must be set to enable the T3 server, packageOnly, activation or helpers.";
+          message = "programs.t3.reconcilerPackage must be set to enable Desktop, the T3 server, packageOnly, activation or helpers.";
         }
         {
           assertion = !managedServer || cfg.stateDir == "${cfg.baseDir}/userdata";
@@ -323,6 +330,39 @@ in
         };
       };
     })
+    (lib.optionalAttrs (options ? systemd.user.paths) {
+      systemd.user = mkIf (watchDesktop && !isDarwin) {
+        paths.iced-t3-desktop = {
+          Unit.Description = "Watch for T3 Desktop exit";
+          Path.PathChanged = lib.replaceString "%" "%%" cfg.desktop.lockPath;
+          Install.WantedBy = [ "default.target" ];
+        };
+        services.iced-t3-desktop = {
+          Unit.Description = "Apply deferred T3 Desktop settings";
+          Service = {
+            Type = "oneshot";
+            ExecStart = "${desktopRetry}";
+            UMask = "0077";
+          };
+          Install.WantedBy = [ "default.target" ];
+        };
+      };
+    })
+    (lib.optionalAttrs (options ? launchd.agents) {
+      launchd.agents.iced-t3-desktop = mkIf (watchDesktop && isDarwin) {
+        enable = true;
+        config = {
+          ProgramArguments = [ "${desktopRetry}" ];
+          WatchPaths = [
+            cfg.desktop.lockPath
+            (dirOf cfg.desktop.lockPath)
+          ];
+          RunAtLoad = true;
+          ThrottleInterval = 5;
+          Umask = 63;
+        };
+      };
+    })
     (lib.optionalAttrs (options ? systemd.user.services) {
       systemd.user.services = mkIf (cfg.enable && managedServer && hasReconciler && !isDarwin) {
         ${server.serviceName} = {
@@ -331,7 +371,7 @@ in
             assert validEnvironment;
             {
               ExecStart = "${wrapperPackage}/bin/iced-t3-server";
-              Environment = lib.mapAttrsToList systemdAssignment serverEnvironment;
+              Environment = lib.mapAttrsToList (runtimeLib.systemdAssignment lib) serverEnvironment;
               WorkingDirectory = server.workingDirectory;
               Restart = server.restart;
               RestartSec = server.restartSec;

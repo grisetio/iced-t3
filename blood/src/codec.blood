@@ -1,0 +1,46 @@
+namespace codec
+
+const RUNTIME: str = "node"
+
+pub struct Check {
+    pub kind: str
+    pub payload: json.Value
+    pub strict: bool = false
+}
+
+pub fn find_runtime() -> Option<str> needs { std.sys.Env, std.sys.Fs } { process.find_program(RUNTIME) }
+
+pub fn validate(runtime: str, script: str, checks: Vec<Check>) -> Vec<Vec<str>> needs { std.sys.Process } fails { errors.Error } {
+    if checks.is_empty() { return [] }
+    let requests: Vec<json.Value> = []
+    for check in checks {
+        requests.push(.Object([
+            json.field("kind", json.text(check.kind)),
+            json.field("payload", check.payload.clone()),
+            json.field("strict", .Bool(check.strict)),
+        ]))
+    }
+    let finished: process.Finished = process.run(process.Job {
+        program: runtime.clone(),
+        args: [script.clone(), "batch"],
+        env: .Some([]),
+        input: .Some(json.canonical(.List(requests))),
+    })?
+    let reply: json.Value = json.parse(finished.out, "codec") catch { errors.Error { .. } => fail broken(finished.status) }
+    let .Some(listed) = json.get(reply, "results") else { fail broken(finished.status) }
+    let .List(results) = listed else { fail broken(finished.status) }
+    if results.len() != checks.len() { fail broken(finished.status) }
+    let out: Vec<Vec<str>> = []
+    for result in results {
+        if json.get(result, "ok") is .Some(ok) && ok is .Bool(passed) && passed {
+            out.push([])
+            continue
+        }
+        let messages: Vec<str> = shape.strings(result, "errors", "codec") catch { errors.Error { .. } => fail broken(finished.status) }
+        out.push(if messages.is_empty() { ["rejected without a reason"] } else { messages })
+    }
+    if finished.ok != std.slice.all(out, { messages => messages.is_empty() }) { fail broken(finished.status) }
+    out
+}
+
+priv fn broken(status: str) -> errors.Error { errors.general("the settings codec exited $status without a usable report") }

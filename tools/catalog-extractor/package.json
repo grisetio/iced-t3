@@ -1,0 +1,13 @@
+{
+  "name": "iced-t3-catalog-extractor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "extract": "node extract.mjs"
+  },
+  "dependencies": {
+    "effect": "4.2.0",
+    "esbuild": "^0.25.0"
+  }
+}

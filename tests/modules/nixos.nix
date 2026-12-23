@@ -196,6 +196,7 @@ let
           createUser = true;
           reconcilerPackage = pkgs.writeShellScriptBin "t3-reconcile" "exit 0";
           compiledManifest = pkgs.writeText "iced-t3-manifest.json" "{}";
+          serverOwnerDb = "/var/lib/t3/owner.db";
           slice = "t3.slice";
           environmentFile = "/run/secrets/t3.env";
           environment.T3_LOG_LEVEL = "info";
@@ -204,6 +205,30 @@ let
     )
   ];
   standaloneService = standalone.systemd.services.t3-agent.serviceConfig;
+  secretExtraArgs = mkNixos [
+    (
+      { pkgs, ... }:
+      {
+        services.t3 = {
+          enable = true;
+          reconcilerPackage = pkgs.writeShellScriptBin "t3-reconcile" "exit 0";
+          compiledManifest = pkgs.writeText "iced-t3-manifest.json" "{}";
+          extraArgs = [
+            "--auth-token"
+            "secret_arg"
+          ];
+        };
+      }
+    )
+  ];
+  secretPolicySupport = mkNixos [
+    {
+      services.t3.policy = {
+        enable = true;
+        supportUrl = "https://user:secret@example.com/support";
+      };
+    }
+  ];
 
   homeServer =
     server:
@@ -228,6 +253,7 @@ let
     (homeServer {
       packageOnly = true;
       port = 4999;
+      serverOwnerDb = "/var/lib/t3/inherited-owner.db";
     })
   ];
   inheritedHome = inherited.home-manager.users.alice;
@@ -278,6 +304,7 @@ in
       && builtins.elem "T3_LOG_LEVEL=info" standaloneService.Environment
       && h.hasAll standaloneService.ExecStart [
         "/bin/t3-reconcile exec --state-dir /var/lib/t3/userdata --manifest ${builtins.storeDir}/"
+        "--server-owner-db /var/lib/t3/owner.db"
         " -- ${builtins.storeDir}/"
         "/bin/t3 serve --base-dir /var/lib/t3 --host 127.0.0.1 --port 3773"
       ]
@@ -297,7 +324,10 @@ in
       && "${inheritedT3.compiledManifest}" == "${inheritedHome.programs.t3.compiledManifest}"
       && "${inheritedT3.reconcilerPackage}" == "${inheritedHome.programs.t3.reconcilerPackage}"
       && inheritedT3.environment.T3CODE_SENSITIVE_PROVIDER_INSTANCES == "claudeWork"
-      && h.hasAll inherited.systemd.services.t3-agent.serviceConfig.ExecStart [ "--port 4999" ]
+      && h.hasAll inherited.systemd.services.t3-agent.serviceConfig.ExecStart [
+        "--port 4999"
+        "--server-owner-db /var/lib/t3/inherited-owner.db"
+      ]
       && builtins.elem "T3CODE_SENSITIVE_PROVIDER_INSTANCES=claudeWork" inherited.systemd.services.t3-agent.serviceConfig.Environment
       && !(inheritedHome.systemd.user.services ? t3)
       && h.noFailures "services.t3" inherited;
@@ -309,6 +339,10 @@ in
     "nixos: fromHomeManagerUser rejects a live user service" = h.assertionFails competing [
       "services.t3.fromHomeManagerUser cannot share a live user service"
     ];
+    "nixos: secret extraArgs rejected at eval" =
+      h.throws secretExtraArgs.systemd.services.t3.serviceConfig.ExecStart;
+    "nixos: secret policy supportUrl rejected at eval" =
+      h.throws secretPolicySupport.services.t3.policy.policyFile;
   };
 
   plan = {

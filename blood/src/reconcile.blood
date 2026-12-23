@@ -1,0 +1,1355 @@
+namespace reconcile
+
+const RULE_LIMIT_MESSAGE: str = "merged keybindings exceed the entry limit"
+const SEED_LIST_KEYS: [str; 4] = ["keys", "seeded", "seededKeys", "entries"]
+
+@derive(Copy, Eq)
+pub enum Action {
+    Applied
+    PreservedUserEdit
+    Retired
+    Migrated
+    Unchanged
+    Deferred
+}
+
+pub struct Event {
+    pub kind: str
+    pub id: str
+    pub target: str
+    pub file: str
+    pub path: Vec<str>
+    pub mode: Option<manifest.Mode>
+    pub strategy: str
+    pub action: Action
+}
+
+pub struct Selection {
+    pub operations: Vec<str>
+    pub themes: Vec<str>
+}
+
+struct Slot {
+    target: str
+    doc: u64
+}
+
+struct Mark {
+    key: str
+    ms: i64
+}
+
+struct Member {
+    key: str
+    doc: u64
+    path: Vec<str>
+    event: u64
+    unit: Option<u64>
+    needs: bool
+}
+
+struct Import {
+    path: str
+    data: Option<Vec<u8>>
+}
+
+struct SeedImport {
+    path: str
+    digest: str
+    targets: Vec<str>
+}
+
+struct Verdict {
+    action: Action
+    forms: Vec<json.Value>
+}
+
+struct Merge {
+    action: Action
+    forms: Vec<json.Value>
+    value: Vec<json.Value>
+    owned: Vec<json.Value>
+}
+
+struct AssetFile {
+    path: str
+    source: Option<str>
+    want: Option<str>
+    prior: Option<str>
+    disk: Option<str>
+}
+
+pub struct Plan {
+    pub events: Vec<Event>
+    pub changed: bool
+    pub batch: commit.Batch
+    pub directories: Vec<str>
+    pub pending_exit: bool
+}
+
+struct State {
+    previous: ledger.Ledger
+    next: ledger.Ledger
+    docs: Vec<profile.Document>
+    current: Vec<Slot>
+    historical: Vec<Slot>
+    events: Vec<Event>
+    seed_imports: Vec<SeedImport>
+    assets: Vec<commit.Replacement>
+    retired_assets: Vec<commit.Removal>
+    directories: Vec<str>
+    locked: Vec<str>
+    broken: Vec<str>
+    resets: Vec<ledger.Marker>
+    marks: Vec<Mark>
+    members: Vec<Member>
+}
+
+pub fn Action.name(action: Action) -> str {
+    match action {
+        .Applied => "applied",
+        .PreservedUserEdit => "preserved-user-edit",
+        .Retired => "retired",
+        .Migrated => "migrated",
+        .Unchanged => "unchanged",
+        .Deferred => "deferred",
+    }
+}
+
+pub fn select(declared: manifest.Manifest, requested: Vec<str>, all: bool) -> Selection fails { errors.Error } {
+    let selection: Selection = Selection { operations: [], themes: [] }
+    if all {
+        for op in declared.operations {
+            if op.mode is .Default { selection.operations.push(op.id.clone()) }
+        }
+        for theme in declared.themes {
+            if theme.mode is .Default { selection.themes.push(theme.id.clone()) }
+        }
+        return selection
+    }
+    for name in requested {
+        let mode: Option<manifest.Mode> = .None
+        for op in declared.operations {
+            if op.id == name { mode = .Some(op.mode) }
+        }
+        if mode is .Some(_) {
+            selection.operations.push(name.clone())
+        } else {
+            let prefix: str = if name.starts_with("theme:") { "theme:" } else { "themes." }
+            let id: str = std.text.strip_prefix(name, prefix) ?? name.clone()
+            for theme in declared.themes {
+                if theme.id == id { mode = .Some(theme.mode) }
+            }
+            selection.themes.push(id)
+        }
+        let .Some(found) = mode else { fail errors.validation("unknown operation or theme ID") }
+        shape.require(!(found is .SeedOnce), "cannot adopt a seedOnce declaration")?
+    }
+    selection
+}
+
+pub fn Selection.is_deferred(selection: Selection, events: Vec<Event>) -> bool {
+    for event in events {
+        if !(event.action is .Deferred) { continue }
+        let chosen: bool = match event.kind {
+            "unit" => selection.operations.contains(event.id),
+            "theme" => selection.themes.contains(event.id),
+            _ => false,
+        }
+        if chosen { return true }
+    }
+    false
+}
+
+pub fn is_locked(locks: Vec<str>) -> bool needs { std.os.Libc, sys_posix.Proc } {
+    for path in locks {
+        if sys_posix.inspect_lock(path) is .Active | .Indeterminate { return true }
+    }
+    false
+}
+
+pub fn plan(
+    root: Option<view std.os.DirFd>,
+    declared: manifest.Manifest,
+    selection: Selection,
+    reserved: Vec<str>,
+    now_ms: i64,
+) -> Plan needs { std.os.Libc, sys_posix.Proc } fails { errors.Error } {
+    let recorded: json.Value = .Null
+    let before: Option<str> = .None
+    let previous: ledger.Ledger = ledger.empty(declared.runtime)
+    if read(root, ledger.FILE)? is .Some(data) {
+        recorded = json.parse(data, ledger.FILE)?
+        before = .Some(sys_posix.sha256_hex(data))
+        previous = ledger.decode(recorded)?
+    }
+    let next: ledger.Ledger = ledger.empty(declared.runtime)
+    next.targets = ledger.merge_targets(previous, declared, reserved)?
+    next.seeded = previous.seeded.clone()
+    next.completed = previous.completed.clone()
+    next.legacy = previous.legacy.clone()
+    let state: State = State {
+        previous,
+        next,
+        docs: [],
+        current: [],
+        historical: [],
+        events: [],
+        seed_imports: [],
+        assets: [],
+        retired_assets: [],
+        directories: [""],
+        locked: [],
+        broken: [],
+        resets: [],
+        marks: [],
+        members: [],
+    }
+    find_locked(declared, mut state)
+    load_documents(root, declared, mut state)?
+    collect_marks(declared, mut state)?
+    migrate(root, declared, mut state)?
+    retire_units(declared, mut state)?
+    for op in declared.operations { apply_operation(op, selection, mut state)? }
+    restamp(now_ms, mut state)?
+    record_parents(mut state)?
+    apply_themes(root, declared, selection, mut state)?
+    settle_locked(declared, mut state)
+    assemble(state, declared, recorded, before)?
+}
+
+priv fn assemble(state: State, declared: manifest.Manifest, recorded: json.Value, before: Option<str>) -> Plan fails { errors.Error } {
+    let replacements: Vec<commit.Replacement> = []
+    for slot in state.historical { push_document(state.docs[slot.doc], mut replacements) }
+    for slot in state.current {
+        if doc_of(state.historical, slot.target) != .Some(slot.doc) { push_document(state.docs[slot.doc], mut replacements) }
+    }
+    for asset in state.assets { replacements.push(asset.clone()) }
+    let removals: Vec<commit.Removal> = []
+    for seeds in state.seed_imports {
+        if !std.slice.any(seeds.targets, { target => state.next.deferred.contains(target) }) {
+            removals.push(commit.Removal { role: .Legacy, path: seeds.path.clone(), before: seeds.digest.clone() })
+        }
+    }
+    for asset in state.retired_assets { removals.push(asset.clone()) }
+    let document: json.Value = ledger.encode(state.next)
+    let _ = ledger.decode(document)?
+    let data: Vec<u8> = []
+    data.push_str(json.pretty(document))
+    let paths: Vec<str> = [change.path.clone() for change in replacements]
+    for change in removals { paths.push(change.path.clone()) }
+    let locks: Vec<commit.LockSet> = []
+    for path in paths {
+        let found: Vec<str> = []
+        for target in declared.targets {
+            if manifest.contains(target, path) { add_locks(target.defer_locks, mut found) }
+        }
+        for target in state.previous.targets {
+            if manifest.contains(target, path) { add_locks(target.defer_locks, mut found) }
+        }
+        if !found.is_empty() { locks.push(commit.LockSet { path: path.clone(), locks: found }) }
+    }
+    Plan {
+        events: state.events.clone(),
+        changed: !replacements.is_empty() || !removals.is_empty() || json.canonical(document) != json.canonical(recorded),
+        batch: commit.Batch {
+            replacements,
+            removals,
+            ledger: commit.Replacement { role: .Ledger, path: ledger.FILE, data, mode: ledger.FILE_MODE, dir_mode: 0o700, before: before.clone() },
+            version: if locks.is_empty() { ledger.version(state.next) } else { 2 },
+            locks,
+        },
+        directories: sorted_unique(state.directories),
+        pending_exit: !state.next.deferred.is_empty(),
+    }
+}
+
+priv fn add_locks(more: Vec<str>, mut locks: Vec<str>) {
+    for lock in more {
+        if !locks.contains(lock) { locks.push(lock.clone()) }
+    }
+}
+
+priv fn push_document(doc: profile.Document, mut replacements: Vec<commit.Replacement>) {
+    if doc.modified { replacements.push(doc.replacement()) }
+}
+
+priv fn sorted_unique(names: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = names.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for name in sorted {
+        if out.is_empty() || out[out.len() - 1] != name { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn read(root: Option<view std.os.DirFd>, path: str) -> Option<Vec<u8>> needs { std.os.Libc } fails { errors.Error } {
+    match root {
+        .Some(dir) => sys_posix.read_file(dir, path)?,
+        .None => .None,
+    }
+}
+
+priv fn doc_of(slots: Vec<Slot>, target: str) -> Option<u64> {
+    for slot in slots {
+        if slot.target == target { return .Some(slot.doc) }
+    }
+    .None
+}
+
+priv fn State.current_doc(state: State, target: str) -> u64 fails { errors.Error } {
+    let .Some(index) = doc_of(state.current, target) else { fail errors.general("$target: no document is loaded") }
+    index
+}
+
+priv fn State.shares_document(state: State, target: str) -> bool {
+    doc_of(state.historical, target) is .Some(old) && doc_of(state.current, target) is .Some(now) && old == now
+}
+
+priv fn State.tolerate(mut state: State, target: str, error: errors.Error) fails { errors.Error } {
+    if !state.locked.contains(target) { fail error.clone() }
+    if !state.broken.contains(target) { state.broken.push(target.clone()) }
+}
+
+priv fn find_locked(declared: manifest.Manifest, mut state: State) needs { std.os.Libc, sys_posix.Proc } {
+    for target in declared.targets {
+        if is_locked(target.defer_locks) { state.locked.push(target.id.clone()) }
+    }
+    let old: Vec<str> = []
+    for target in state.previous.targets {
+        let relevant: bool = manifest.find_target(declared.targets, target.id) is .Some(_) || state.previous.owns(target.id)
+        if relevant && !state.locked.contains(target.id) && is_locked(target.defer_locks) { old.push(target.id.clone()) }
+    }
+    for id in old { state.locked.push(id.clone()) }
+}
+
+priv fn load_documents(root: Option<view std.os.DirFd>, declared: manifest.Manifest, mut state: State) needs { std.os.Libc } fails { errors.Error } {
+    for target in declared.targets {
+        if target.format is .Themes {
+            state.directories.push(target.path.clone())
+            if root is .Some(dir) { let _ = sys_posix.list_names(dir, target.path)? }
+            continue
+        }
+        let same: bool = manifest.find_target(state.previous.targets, target.id) is .Some(old) && old.path == target.path
+        try { load_document(root, declared, target, same, true, mut state)? } catch {
+            errors.Error { kind, detail } => state.tolerate(target.id, errors.Error { kind, detail })?,
+        }
+    }
+    let old_ids: Vec<str> = []
+    for unit in state.previous.units {
+        if doc_of(state.historical, unit.target) is .None && !state.broken.contains(unit.target) { old_ids.push(unit.target.clone()) }
+    }
+    for id in sorted_unique(old_ids) {
+        let .Some(found) = manifest.find_target(state.previous.targets, id) else { continue }
+        let target: manifest.Target = found.to_owned()
+        try { load_document(root, declared, target, true, false, mut state)? } catch {
+            errors.Error { kind, detail } => state.tolerate(target.id, errors.Error { kind, detail })?,
+        }
+    }
+}
+
+priv fn load_document(
+    root: Option<view std.os.DirFd>,
+    declared: manifest.Manifest,
+    target: manifest.Target,
+    historical: bool,
+    current: bool,
+    mut state: State,
+) needs { std.os.Libc } fails { errors.Error } {
+    state.directories.push(shape.parent_of(target.path))
+    let wrapper: Option<str> = .None
+    let nullable: Vec<Vec<str>> = []
+    for known in declared.shapes {
+        if known.target == target.id {
+            wrapper = known.wrapper_key.clone()
+            nullable = known.nullable.clone()
+        }
+    }
+    let parents: Vec<Vec<str>> = []
+    if historical {
+        for marker in state.previous.parents {
+            if marker.target == target.id { parents.push(marker.path.clone()) }
+        }
+    }
+    let doc: profile.Document = profile.open(target, read(root, target.path)?, parents, wrapper, nullable)?
+    let index: u64 = state.docs.len()
+    state.docs.push(doc)
+    if current { state.current.push(Slot { target: target.id.clone(), doc: index }) }
+    if historical { state.historical.push(Slot { target: target.id.clone(), doc: index }) }
+}
+
+priv fn stamp_key(group: Option<str>, target: str, path: Vec<str>) -> str {
+    match group {
+        .Some(name) => "group:$name",
+        .None => shape.path_key(target, path),
+    }
+}
+
+priv fn push_mark(mut marks: Vec<Mark>, key: str, value: json.Value) {
+    if value is .Str(text) && stamp.parse(text) is .Some(ms) { marks.push(Mark { key: key.clone(), ms }) }
+}
+
+priv fn collect_marks(declared: manifest.Manifest, mut state: State) fails { errors.Error } {
+    let marks: Vec<Mark> = []
+    for unit in state.previous.units {
+        let .Some(record) = unit.stamp else { continue }
+        let key: str = stamp_key(record.group, unit.target, record.path)
+        for form in record.forms { push_mark(mut marks, key, form) }
+        if doc_of(state.historical, unit.target) is .Some(index) && state.docs[index].fetch(record.path)? is .Some(disk) { push_mark(mut marks, key, disk) }
+    }
+    for op in declared.operations {
+        let .Some(stamp) = op.stamp else { continue }
+        if doc_of(state.current, op.target) is .Some(index) && state.docs[index].fetch(stamp.path)? is .Some(disk) {
+            push_mark(mut marks, stamp_key(stamp.group, op.target, stamp.path), disk)
+        }
+    }
+    state.marks = marks
+}
+
+pub fn includes_absent(forms: Vec<json.Value>) -> bool {
+    for form in forms {
+        if manifest.is_absent_form(form) { return true }
+    }
+    false
+}
+
+pub fn matches_forms(disk: Option<json.Value>, forms: Vec<json.Value>) -> bool {
+    let .Some(value) = disk else { return includes_absent(forms) }
+    let wanted: str = json.canonical(json.normalized(value))
+    for form in forms {
+        if !manifest.is_absent_form(form) && json.canonical(json.normalized(form)) == wanted { return true }
+    }
+    false
+}
+
+priv fn has_present(forms: Vec<json.Value>) -> bool {
+    for form in forms {
+        if !manifest.is_absent_form(form) { return true }
+    }
+    false
+}
+
+priv fn migrate(root: Option<view std.os.DirFd>, declared: manifest.Manifest, mut state: State) needs { std.os.Libc } fails { errors.Error } {
+    let imports: Vec<Import> = []
+    for late in [false, true] {
+        for migration in declared.migrations {
+            let dense: bool = migration.change is .ReconcileDefaults { .. }
+            if dense != late { continue }
+            let done: ledger.Completed = ledger.Completed { id: migration.id.clone(), version: migration.version }
+            if state.previous.completed.contains(done) { continue }
+            if state.broken.contains(migration.target) {
+                push_migration(migration, "", [], .Deferred, mut state)
+                continue
+            }
+            state.next.completed.push(done)
+            try { run_migration(root, declared, migration, mut imports, mut state)? } catch {
+                errors.Error { kind, detail } => state.tolerate(migration.target, errors.Error { kind, detail })?,
+            }
+        }
+    }
+}
+
+priv fn push_migration(migration: manifest.Migration, file: str, path: Vec<str>, action: Action, mut state: State) {
+    state.events.push(Event {
+        kind: "migration",
+        id: migration.id.clone(),
+        target: migration.target.clone(),
+        file: file.clone(),
+        path: path.clone(),
+        mode: .None,
+        strategy: migration.kind.clone(),
+        action,
+    })
+}
+
+priv fn run_migration(
+    root: Option<view std.os.DirFd>,
+    declared: manifest.Manifest,
+    migration: manifest.Migration,
+    mut imports: Vec<Import>,
+    mut state: State,
+) needs { std.os.Libc } fails { errors.Error } {
+    let index: u64 = state.current_doc(migration.target)?
+    let file: str = state.docs[index].path.clone()
+    match migration.change {
+        .ImportSeeds { path, remove } => {
+            let data: Option<Vec<u8>> = load_import(root, path, mut imports)?
+            let .Some(bytes) = data else {
+                push_migration(migration, file, [], .Unchanged, mut state)
+                return
+            }
+            for key in seeded_paths(json.parse(bytes, path)?, declared_paths(declared, migration.target))? {
+                if !ledger.has_marker(state.next.legacy, migration.target, key) {
+                    state.next.legacy.push(ledger.Marker { target: migration.target.clone(), path: key.clone() })
+                }
+            }
+            if remove { track_import(path, sys_posix.sha256_hex(bytes), migration.target, mut state) }
+            push_migration(migration, file, [], .Migrated, mut state)
+        }
+        .RemoveKey { path, only_if } => {
+            let action: Action = .Unchanged
+            if state.docs[index].fetch(path)? is .Some(disk) {
+                let wanted: bool = if only_if is .Some(value) { json.equal(disk, value) } else { true }
+                if wanted {
+                    state.docs[index].delete(path, false)?
+                    action = .Migrated
+                }
+            }
+            push_migration(migration, file, path, action, mut state)
+        }
+        .ReconcileDefaults { paths } => {
+            let found: Vec<Vec<str>> = dense_defaults(declared, migration.target, paths, index, state)?
+            for path in found {
+                state.resets.push(ledger.Marker { target: migration.target.clone(), path: path.clone() })
+                push_migration(migration, file, path, .Migrated, mut state)
+            }
+            if found.is_empty() { push_migration(migration, file, [], .Unchanged, mut state) }
+        }
+    }
+}
+
+priv fn load_import(root: Option<view std.os.DirFd>, path: str, mut imports: Vec<Import>) -> Option<Vec<u8>> needs { std.os.Libc } fails { errors.Error } {
+    for known in imports {
+        if known.path == path { return known.data.clone() }
+    }
+    let data: Option<Vec<u8>> = read(root, path)?
+    imports.push(Import { path: path.clone(), data: data.clone() })
+    data
+}
+
+priv fn track_import(path: str, digest: str, target: str, mut state: State) {
+    for i in 0..state.seed_imports.len() {
+        if state.seed_imports[i].path == path {
+            state.seed_imports[i].targets.push(target.clone())
+            return
+        }
+    }
+    state.seed_imports.push(SeedImport { path: path.clone(), digest: digest.clone(), targets: [target.clone()] })
+}
+
+priv fn declared_paths(declared: manifest.Manifest, target: str) -> Vec<Vec<str>> {
+    let paths: Vec<Vec<str>> = []
+    for op in declared.operations {
+        if op.target != target { continue }
+        paths.push(op.path.clone())
+        if op.strategy is .Leaves {
+            for unit in op.units { paths.push(unit.path.clone()) }
+        }
+    }
+    paths
+}
+
+priv fn seeded_paths(data: json.Value, declared: Vec<Vec<str>>) -> Vec<Vec<str>> fails { errors.Error } {
+    let sources: Vec<json.Value> = []
+    if data is .Object(entries) {
+        let wrapped: bool = false
+        let known: bool = true
+        for entry in entries {
+            let listed: bool = std.slice.any(SEED_LIST_KEYS, { key => key == entry.key })
+            if listed { wrapped = true }
+            if !listed && entry.key != "version" && entry.key != "schemaVersion" { known = false }
+        }
+        if wrapped && known {
+            for key in SEED_LIST_KEYS {
+                if json.get(data, key) is .Some(source) { sources.push(source.to_owned()) }
+            }
+        } else {
+            sources.push(data.clone())
+        }
+    } else {
+        sources.push(data.clone())
+    }
+    let out: Vec<Vec<str>> = []
+    for source in sources {
+        match source {
+            .Object(entries) => for entry in entries { out.push(seeded_name(entry.key, declared)?) },
+            .List(items) => for item in items { out.push(seeded_item(item, declared)?) },
+            _ => fail errors.validation("invalid legacy seed ledger"),
+        }
+    }
+    out
+}
+
+priv fn seeded_item(item: json.Value, declared: Vec<Vec<str>>) -> Vec<str> fails { errors.Error } {
+    match item {
+        .Str(name) => seeded_name(name, declared)?,
+        .List(parts) => {
+            let path: Vec<str> = []
+            for part in parts {
+                let .Str(segment) = part else { fail errors.validation("invalid legacy seed path") }
+                shape.require(!segment.is_empty(), "invalid legacy seed path")?
+                path.push(segment.clone())
+            }
+            path
+        }
+        _ => fail errors.validation("invalid legacy seed path"),
+    }
+}
+
+priv fn seeded_name(name: str, declared: Vec<Vec<str>>) -> Vec<str> fails { errors.Error } {
+    let whole: Vec<str> = [name.clone()]
+    if declared.contains(whole) { return whole }
+    let matched: Vec<Vec<str>> = []
+    for path in declared {
+        if std.text.join(path, ".") == name && !matched.contains(path) { matched.push(path.clone()) }
+    }
+    if matched.len() > 1 { fail errors.conflict("ambiguous dotted legacy seed key") }
+    if matched.len() == 1 { return matched[0].clone() }
+    let path: Vec<str> = [part.clone() for part in name.split(".")]
+    for part in path { shape.require(!part.is_empty(), "invalid legacy seed path")? }
+    path
+}
+
+priv fn dense_defaults(declared: manifest.Manifest, target: str, only: Vec<Vec<str>>, doc: u64, state: State) -> Vec<Vec<str>> fails { errors.Error } {
+    let found: Vec<Vec<str>> = []
+    if !state.shares_document(target) { return found }
+    for op in declared.operations {
+        if op.target != target || !(op.mode is .Default) { continue }
+        for unit in op.units {
+            if unit.unset.is_empty() || !(only.is_empty() || std.slice.any(only, { path => shape.is_prefix(path, unit.path) })) { continue }
+            let .Some(index) = ledger.find_unit(state.previous.units, target, unit.path) else { continue }
+            if !(state.previous.units[index].mode is .Default) || is_seeded(target, unit.path, doc, state) { continue }
+            if is_unset(state.docs[doc].fetch(unit.path)?, unit) { found.push(unit.path.clone()) }
+        }
+    }
+    found
+}
+
+priv fn is_unset(disk: Option<json.Value>, unit: manifest.Unit) -> bool {
+    disk is .Some(_) && !unit.unset.is_empty() && !matches_forms(disk, unit.forms) && matches_forms(disk, unit.unset)
+}
+
+priv fn is_seeded(target: str, path: Vec<str>, doc: u64, state: State) -> bool {
+    ledger.has_marker(state.next.legacy, target, path) || ledger.find_seed(state.next.seeded, target, path) is .Some(_)
+        || ancestor_seeded(target, path, doc, state)
+}
+
+struct Claim {
+    target: str
+    path: Vec<str>
+}
+
+priv fn retire_units(declared: manifest.Manifest, mut state: State) fails { errors.Error } {
+    let active: Vec<Claim> = []
+    let stamps: Vec<Claim> = []
+    for op in declared.operations {
+        for unit in op.units { active.push(Claim { target: op.target.clone(), path: unit.path.clone() }) }
+        if op.stamp is .Some(stamp) {
+            stamps.push(Claim { target: op.target.clone(), path: stamp.path.clone() })
+            for path in stamp.absorbs { stamps.push(Claim { target: op.target.clone(), path: path.clone() }) }
+        }
+    }
+    let units: Vec<ledger.Unit> = state.previous.units.clone()
+    for old in units {
+        if state.broken.contains(old.target) { continue }
+        try { retire_unit(old, active, stamps, mut state)? } catch {
+            errors.Error { kind, detail } => state.tolerate(old.target, errors.Error { kind, detail })?,
+        }
+    }
+}
+
+priv fn is_claimed(claims: Vec<Claim>, target: str, path: Vec<str>) -> bool {
+    for claim in claims {
+        if claim.target == target && shape.is_prefix(claim.path, path) { return true }
+    }
+    false
+}
+
+priv fn is_parent(claims: Vec<Claim>, target: str, path: Vec<str>) -> bool {
+    for claim in claims {
+        if claim.target == target && claim.path.len() > path.len() && shape.is_prefix(path, claim.path) { return true }
+    }
+    false
+}
+
+priv fn retire_unit(old: ledger.Unit, active: Vec<Claim>, stamps: Vec<Claim>, mut state: State) fails { errors.Error } {
+    let .Some(index) = doc_of(state.historical, old.target) else { return }
+    if state.shares_document(old.target) {
+        if is_claimed(stamps, old.target, old.path) { return }
+        let kept: bool = is_claimed(active, old.target, old.path)
+        if !kept && is_parent(active, old.target, old.path) {
+            kept = state.docs[index].lookup(old.path)? is .None || state.docs[index].has_object(old.path)?
+        }
+        if kept {
+            retire_stamp(old, index, active, stamps, mut state)?
+            return
+        }
+    }
+    let action: Action = remove_unit(old, mut state.docs[index])?
+    push_unit(old.operation, old.target, state.docs[index].path.clone(), old.path, old.mode, old.strategy, action, mut state)
+}
+
+priv fn retire_stamp(old: ledger.Unit, index: u64, active: Vec<Claim>, stamps: Vec<Claim>, mut state: State) fails { errors.Error } {
+    let .Some(record) = old.stamp else { return }
+    if is_claimed(stamps, old.target, record.path) || is_claimed(active, old.target, record.path) || old.retire is .Keep { return }
+    if old.mode is .Default && !matches_forms(state.docs[index].fetch(record.path)?, record.forms) { return }
+    state.docs[index].delete(record.path, false)?
+    push_unit(old.operation, old.target, state.docs[index].path.clone(), record.path, old.mode, old.strategy, .Retired, mut state)
+}
+
+priv fn push_unit(
+    id: str,
+    target: str,
+    file: str,
+    path: Vec<str>,
+    mode: manifest.Mode,
+    strategy: manifest.Strategy,
+    action: Action,
+    mut state: State,
+) {
+    state.events.push(Event {
+        kind: "unit",
+        id: id.clone(),
+        target: target.clone(),
+        file: file.clone(),
+        path: path.clone(),
+        mode: .Some(mode),
+        strategy: strategy.name(),
+        action,
+    })
+}
+
+priv fn remove_unit(unit: ledger.Unit, mut doc: profile.Document) -> Action fails { errors.Error } {
+    if unit.retire is .Keep { return .Unchanged }
+    let disk: Option<json.Value> = doc.fetch(unit.path)?
+    if unit.retire is .RemoveMembers {
+        let .Some(value) = disk else { return .Unchanged }
+        let .List(members) = value else { return .PreservedUserEdit }
+        let remaining: Vec<json.Value> = without(members, identities(unit.owned ?? [], unit.strategy), unit.strategy)
+        if remaining.len() == members.len() { return .Unchanged }
+        doc.put(unit.path, .List(remaining), false)?
+        check_rule_limit(unit.strategy, doc)?
+        return .Retired
+    }
+    let leaves: bool = unit.strategy is .Leaves
+    if unit.mode is .Default {
+        let owned: bool = matches_forms(disk, unit.forms)
+        if unit.stamp is .Some(record) && !matches_forms(doc.fetch(record.path)?, record.forms) { owned = false }
+        if !owned {
+            if disk is .None && leaves { doc.delete(unit.path, true)? }
+            return .PreservedUserEdit
+        }
+    }
+    doc.delete(unit.path, leaves)?
+    if unit.stamp is .Some(record) { doc.delete(record.path, false)? }
+    .Retired
+}
+
+priv fn check_rule_limit(strategy: manifest.Strategy, doc: profile.Document) fails { errors.Error } {
+    if strategy is .KeybindingRules && doc.rule_count() > keybindings.MAX_RULES { fail errors.conflict(RULE_LIMIT_MESSAGE) }
+}
+
+priv fn identity(member: json.Value, strategy: manifest.Strategy) -> str {
+    if strategy is .KeybindingRules { keybindings.identity(member) ?? "" } else { json.canonical(member) }
+}
+
+priv fn identities(members: Vec<json.Value>, strategy: manifest.Strategy) -> Vec<str> { [identity(member, strategy) for member in members] }
+
+priv fn without(members: Vec<json.Value>, owned: Vec<str>, strategy: manifest.Strategy) -> Vec<json.Value> {
+    let out: Vec<json.Value> = []
+    for member in members {
+        if !owned.contains(identity(member, strategy)) { out.push(member.clone()) }
+    }
+    out
+}
+
+priv fn project_forms(doc: profile.Document, path: Vec<str>, depth: u64, forms: Vec<json.Value>) -> Vec<json.Value> {
+    let out: Vec<json.Value> = []
+    let seen: Vec<str> = []
+    for form in forms {
+        let projected: json.Value = if manifest.is_absent_form(form) { manifest.absent_form() } else { project(doc, path, depth, form) }
+        let token: str = json.canonical(projected)
+        if !seen.contains(token) {
+            seen.push(token)
+            out.push(projected)
+        }
+    }
+    out
+}
+
+priv fn project(doc: profile.Document, path: Vec<str>, at: u64, node: json.Value) -> json.Value {
+    if at == path.len() { return node.clone() }
+    if node is .Null && doc.is_nullable(prefix_of(path, at)) { return manifest.absent_form() }
+    let .Some(child) = json.get(node, path[at]) else { return manifest.absent_form() }
+    project(doc, path, at + 1, child)
+}
+
+priv fn prefix_of(path: Vec<str>, length: u64) -> Vec<str> {
+    let out: Vec<str> = path.clone()
+    out.truncate(length)
+    out
+}
+
+priv fn inherited(target: str, path: Vec<str>, doc: u64, state: State) -> Option<ledger.Unit> {
+    if !state.shares_document(target) || path.is_empty() { return .None }
+    let depth: u64 = path.len() - 1
+    while depth > 0 {
+        if ledger.find_unit(state.previous.units, target, prefix_of(path, depth)) is .Some(index) {
+            let forms: Vec<json.Value> = project_forms(state.docs[doc], path, depth, state.previous.units[index].forms)
+            if has_present(forms) {
+                let unit: ledger.Unit = state.previous.units[index].clone()
+                unit.path = path.clone()
+                unit.forms = forms
+                unit.stamp = .None
+                return .Some(unit)
+            }
+        }
+        depth -= 1
+    }
+    .None
+}
+
+priv fn ancestor_seeded(target: str, path: Vec<str>, doc: u64, state: State) -> bool {
+    if !state.shares_document(target) || path.is_empty() { return false }
+    let depth: u64 = path.len() - 1
+    while depth > 0 {
+        let ancestor: Vec<str> = prefix_of(path, depth)
+        if ledger.has_marker(state.next.legacy, target, ancestor) { return true }
+        if ledger.find_seed(state.previous.seeded, target, ancestor) is .Some(index) {
+            if has_present(project_forms(state.docs[doc], path, depth, state.previous.seeded[index].forms)) { return true }
+        }
+        depth -= 1
+    }
+    false
+}
+
+priv fn companion(target: str, path: Vec<str>, state: State) -> Option<ledger.Unit> {
+    for i in 0..state.previous.units.len() {
+        if state.previous.units[i].target != target { continue }
+        if state.previous.units[i].stamp is .Some(record) && record.path == path {
+            let unit: ledger.Unit = state.previous.units[i].clone()
+            unit.path = path.clone()
+            unit.forms = record.forms.clone()
+            unit.stamp = .None
+            return .Some(unit)
+        }
+    }
+    .None
+}
+
+priv fn find_previous(target: str, path: Vec<str>, doc: u64, state: State) -> Option<ledger.Unit> {
+    if !state.shares_document(target) || ledger.has_marker(state.resets, target, path) { return .None }
+    if ledger.find_unit(state.previous.units, target, path) is .Some(index) { return .Some(state.previous.units[index].clone()) }
+    if companion(target, path, state) is .Some(unit) { return .Some(unit) }
+    inherited(target, path, doc, state)
+}
+
+priv fn judge(unit: manifest.Unit, disk: Option<json.Value>, previous: Option<ledger.Unit>, force: bool) -> Verdict {
+    if force {
+        let same: bool = disk is .Some(value) && json.equal(value, unit.value)
+        return Verdict { action: if same { .Unchanged } else { .Applied }, forms: unit.forms.clone() }
+    }
+    let matched: bool = matches_forms(disk, unit.forms)
+    let .Some(old) = previous else {
+        let action: Action = if matched { .Unchanged } else if disk is .None { .Applied } else { .PreservedUserEdit }
+        return Verdict { action, forms: unit.forms.clone() }
+    }
+    if disk is .None && !includes_absent(old.forms) { return Verdict { action: .PreservedUserEdit, forms: old.forms.clone() } }
+    if matched { return Verdict { action: .Unchanged, forms: unit.forms.clone() } }
+    if matches_forms(disk, old.forms) { return Verdict { action: .Applied, forms: unit.forms.clone() } }
+    Verdict { action: .PreservedUserEdit, forms: old.forms.clone() }
+}
+
+priv fn merge_members(
+    strategy: manifest.Strategy,
+    unit: manifest.Unit,
+    declared: Vec<json.Value>,
+    disk: Option<json.Value>,
+    previous: Option<ledger.Unit>,
+    force: bool,
+) -> Merge fails { errors.Error } {
+    let listed: json.Value = disk ?? .List([])
+    let .List(current) = listed else { fail errors.conflict("expected an array for a member operation") }
+    let .List(wanted) = unit.value else { fail errors.conflict("expected an array for a member operation") }
+    let absent: bool = disk is .None
+    let present: Vec<str> = identities(current, strategy)
+    let wanted_ids: Vec<str> = identities(wanted, strategy)
+    let old_forms: Vec<json.Value> = []
+    let old_owned: Vec<str> = []
+    let old_declared: Vec<str> = []
+    if previous is .Some(old) {
+        old_forms = old.forms.clone()
+        old_owned = identities(old.owned ?? [], strategy)
+        old_declared = identities(old.declared ?? [], strategy)
+    }
+    let removed: Vec<str> = []
+    let owned: Vec<str> = []
+    for id in old_owned {
+        if !wanted_ids.contains(id) {
+            removed.push(id.clone())
+        } else if present.contains(id) {
+            owned.push(id.clone())
+        }
+    }
+    let merged: Vec<json.Value> = without(current, removed, strategy)
+    let sparse: bool = absent && !force
+    let reset: bool = sparse && previous is .Some(_) && !includes_absent(old_forms)
+    let omitted: bool = sparse && includes_absent(unit.forms)
+    let skipped: bool = reset
+    for i in 0..wanted.len() {
+        if present.contains(wanted_ids[i]) || omitted { continue }
+        if reset || (!force && !absent && old_declared.contains(wanted_ids[i])) {
+            skipped = true
+            continue
+        }
+        merged.push(wanted[i].clone())
+        owned.push(wanted_ids[i].clone())
+    }
+    let kept: Vec<json.Value> = []
+    for member in declared {
+        if owned.contains(identity(member, strategy)) { kept.push(member.clone()) }
+    }
+    let changed: bool = (absent && !reset && !omitted) || !json.equal(listed, .List(merged.clone()))
+    let action: Action = if changed { .Applied } else if skipped { .PreservedUserEdit } else { .Unchanged }
+    Merge { action, forms: if reset { old_forms } else { unit.forms.clone() }, value: merged, owned: kept }
+}
+
+priv fn apply_operation(op: manifest.Operation, selection: Selection, mut state: State) fails { errors.Error } {
+    for unit in op.units {
+        if state.broken.contains(op.target) {
+            push_unit(op.id, op.target, "", unit.path, op.mode, op.strategy, .Deferred, mut state)
+            continue
+        }
+        try { apply_unit(op, unit, selection, mut state)? } catch { errors.Error { kind, detail } => {
+            state.tolerate(op.target, errors.Error { kind, detail })?
+            push_unit(op.id, op.target, "", unit.path, op.mode, op.strategy, .Deferred, mut state)
+        } }
+    }
+}
+
+priv fn apply_unit(op: manifest.Operation, unit: manifest.Unit, selection: Selection, mut state: State) fails { errors.Error } {
+    let index: u64 = state.current_doc(op.target)?
+    let previous: Option<ledger.Unit> = find_previous(op.target, unit.path, index, state)
+    let disk: Option<json.Value> = state.docs[index].fetch(unit.path)?
+    let legacy: bool = ledger.has_marker(state.next.legacy, op.target, unit.path)
+    let force: bool = op.mode is .Enforce || selection.operations.contains(op.id)
+    let known: bool = legacy || ledger.find_seed(state.next.seeded, op.target, unit.path) is .Some(_)
+        || ledger.find_unit(state.previous.units, op.target, unit.path) is .Some(_)
+        || (previous is .Some(old) && has_present(old.forms)) || ancestor_seeded(op.target, unit.path, index, state)
+    let first: bool = previous is .None && !is_seeded(op.target, unit.path, index, state)
+    if first && is_unset(disk, unit) { disk = .None }
+    let record: ledger.Unit = ledger.Unit {
+        target: op.target.clone(),
+        path: unit.path.clone(),
+        operation: op.id.clone(),
+        mode: op.mode,
+        strategy: op.strategy,
+        retire: op.retire,
+        forms: unit.forms.clone(),
+        declared: .None,
+        owned: .None,
+        stamp: .None,
+    }
+    if op.strategy.is_members() && unit.value is .List(members) {
+        record.declared = .Some(if op.strategy is .KeybindingRules { [keybindings.canonical_rule(rule) for rule in members] } else { members.clone() })
+        record.owned = .Some([])
+    }
+    let action: Action = .Unchanged
+    let slot: Option<u64> = .None
+    let settled: bool = op.mode is .SeedOnce && known
+    if settled {
+        if !matches_forms(disk, unit.forms) { action = .PreservedUserEdit }
+        if ledger.find_seed(state.next.seeded, op.target, unit.path) is .None { state.next.seeded.push(seed_of(record)) }
+    } else if op.mode is .Default && !force && previous is .None && legacy {
+        if disk is .Some(_) && matches_forms(disk, unit.forms) {
+            state.next.units.push(record)
+            slot = .Some(state.next.units.len() - 1)
+            drop_marker(op.target, unit.path, mut state)
+        } else {
+            action = .PreservedUserEdit
+        }
+    } else {
+        let value: json.Value = unit.value.clone()
+        if op.strategy.is_members() {
+            let merge: Merge = merge_members(op.strategy, unit, record.declared ?? [], disk, previous, force || op.mode is .SeedOnce)?
+            action = merge.action
+            record.forms = merge.forms
+            record.owned = .Some(merge.owned)
+            value = .List(merge.value)
+        } else if op.mode is .SeedOnce && disk is .None {
+            action = .Applied
+        } else {
+            let verdict: Verdict = judge(unit, disk, previous, force)
+            action = verdict.action
+            record.forms = verdict.forms
+        }
+        if action is .Applied { state.docs[index].put(unit.path, value, op.strategy is .Leaves)? }
+        if op.mode is .SeedOnce {
+            state.next.seeded.push(seed_of(record))
+        } else {
+            state.next.units.push(record)
+            slot = .Some(state.next.units.len() - 1)
+            drop_marker(op.target, unit.path, mut state)
+        }
+    }
+    check_rule_limit(op.strategy, state.docs[index])?
+    push_unit(op.id, op.target, state.docs[index].path.clone(), unit.path, op.mode, op.strategy, action, mut state)
+    if op.stamp is .Some(stamp) && !settled { track_stamp(op, stamp, index, slot, action, force, mut state)? }
+}
+
+priv fn seed_of(unit: ledger.Unit) -> ledger.Seed {
+    ledger.Seed { target: unit.target.clone(), path: unit.path.clone(), forms: unit.forms.clone(), record: ledger.unit_value(unit) }
+}
+
+priv fn drop_marker(target: str, path: Vec<str>, mut state: State) {
+    state.next.legacy.retain { marker => marker.target != target || marker.path != path }
+}
+
+priv fn owned_stamp(target: str, primary: Vec<str>, path: Vec<str>, state: State) -> Option<Vec<json.Value>> {
+    if !state.shares_document(target) { return .None }
+    if ledger.find_unit(state.previous.units, target, primary) is .Some(index) {
+        if state.previous.units[index].stamp is .Some(record) && record.path == path { return .Some(record.forms.clone()) }
+    }
+    if ledger.find_unit(state.previous.units, target, path) is .Some(index) { return .Some(state.previous.units[index].forms.clone()) }
+    .None
+}
+
+priv fn track_stamp(
+    op: manifest.Operation,
+    stamp: manifest.Stamp,
+    index: u64,
+    slot: Option<u64>,
+    action: Action,
+    force: bool,
+    mut state: State,
+) fails { errors.Error } {
+    let disk: json.Value = state.docs[index].fetch(stamp.path)? ?? .Null
+    let missing: bool = disk is .Null
+    let preserved: bool = action is .PreservedUserEdit
+    let owned: Option<Vec<json.Value>> = owned_stamp(op.target, op.path, stamp.path, state)
+    if slot is .Some(unit) {
+        let forms: Vec<json.Value> = [if preserved || missing { manifest.absent_form() } else { disk.clone() }]
+        if owned is .Some(known) { forms = known.clone() }
+        state.next.units[unit].stamp = .Some(ledger.StampRecord {
+            path: stamp.path.clone(),
+            forms,
+            group: stamp.group.clone(),
+            dependency: stamp.dependency.clone(),
+        })
+    }
+    let needs: bool = action is .Applied || (missing && (force || owned is .None))
+    let event: u64 = state.events.len() - 1
+    if preserved { return }
+    if state.locked.contains(op.target) {
+        if needs { state.events[event].action = .Applied }
+        return
+    }
+    state.members.push(Member {
+        key: stamp_key(stamp.group, op.target, stamp.path),
+        doc: index,
+        path: stamp.path.clone(),
+        event,
+        unit: slot,
+        needs,
+    })
+}
+
+priv fn restamp(now_ms: i64, mut state: State) fails { errors.Error } {
+    let keys: Vec<str> = []
+    for member in state.members {
+        if member.needs && !keys.contains(member.key) { keys.push(member.key.clone()) }
+    }
+    for key in keys {
+        let ms: i64 = now_ms
+        for mark in state.marks {
+            if mark.key == key && mark.ms >= ms { ms = mark.ms + 1 }
+        }
+        let fresh: str = stamp.format(ms)?
+        for i in 0..state.members.len() {
+            if state.members[i].key != key { continue }
+            let doc: u64 = state.members[i].doc
+            let event: u64 = state.members[i].event
+            state.docs[doc].put(state.members[i].path, json.text(fresh), false)?
+            if state.members[i].unit is .Some(unit) && state.next.units[unit].stamp is .Some(record) {
+                state.next.units[unit].stamp = .Some(ledger.StampRecord {
+                    path: record.path.clone(),
+                    forms: [json.text(fresh)],
+                    group: record.group.clone(),
+                    dependency: record.dependency.clone(),
+                })
+            }
+            state.events[event].action = .Applied
+        }
+    }
+}
+
+priv fn record_parents(mut state: State) fails { errors.Error } {
+    let parents: Vec<ledger.Marker> = []
+    for unit in state.next.units {
+        if !(unit.strategy is .Leaves) { continue }
+        let .Some(index) = doc_of(state.current, unit.target) else { continue }
+        for depth in 1..unit.path.len() {
+            let parent: Vec<str> = prefix_of(unit.path, depth)
+            if !state.docs[index].parents.contains(parent) || ledger.has_marker(parents, unit.target, parent) { continue }
+            if state.docs[index].has_object(parent)? { parents.push(ledger.Marker { target: unit.target.clone(), path: parent }) }
+        }
+    }
+    state.next.parents = parents
+}
+
+priv fn file_state(root: Option<view std.os.DirFd>, path: str) -> Option<str> needs { std.os.Libc } fails { errors.Error } {
+    match root {
+        .Some(dir) => sys_posix.stat_file(dir, path)?.digest,
+        .None => .None,
+    }
+}
+
+priv fn apply_themes(root: Option<view std.os.DirFd>, declared: manifest.Manifest, selection: Selection, mut state: State) needs { std.os.Libc } fails { errors.Error } {
+    let current: Option<ledger.ThemeTarget> = .None
+    let order: Vec<str> = []
+    for target in declared.targets {
+        if !(target.format is .Themes) { continue }
+        order = target.backgrounds.clone()
+        current = .Some(ledger.ThemeTarget {
+            id: target.id.clone(),
+            path: target.path.clone(),
+            mode: target.mode,
+            dir_mode: target.dir_mode ?? 0o755,
+        })
+    }
+    let old: Option<ledger.ThemeTarget> = state.previous.theme_target.clone()
+    state.next.theme_target = current.clone()
+    let same: bool = old is .Some(before) && current is .Some(now) && before.path == now.path
+    let records: Vec<ledger.ThemeRecord> = state.previous.themes.clone()
+    if old is .Some(target) {
+        for record in records {
+            if same && std.slice.any(declared.themes, { theme => theme.id == record.id }) { continue }
+            if record.mode is .SeedOnce {
+                state.next.themes.push(record.clone())
+                if current is .None { state.next.theme_target = old.clone() }
+            } else {
+                retire_theme(root, target, record, mut state)?
+            }
+        }
+    }
+    let .Some(target) = current else { return }
+    let remaining: u64 = manifest.MAX_THEME_BYTES
+    for theme in declared.themes {
+        let data: Vec<u8> = sys_posix.read_external(theme.source, remaining)?
+        remaining -= data.len()
+        let where_: str = "themes.${theme.id}"
+        shape.require(sys_posix.sha256_hex(data) == theme.digest, "$where_: SHA-256 hash mismatch")?
+        shape.require(json.parse(data, where_)? is .Object(_), "$where_: theme file must be a JSON object")?
+        let previous: Option<ledger.ThemeRecord> = .None
+        for record in records {
+            if record.id == theme.id && (same || record.mode is .SeedOnce) { previous = .Some(record.clone()) }
+        }
+        apply_theme(root, target, order, theme, data, previous, selection.themes.contains(theme.id), mut state)?
+    }
+}
+
+priv fn asset(root: Option<view std.os.DirFd>, path: str, source: Option<str>, want: Option<str>, prior: Option<str>) -> AssetFile needs { std.os.Libc } fails { errors.Error } {
+    AssetFile { path: path.clone(), source: source.clone(), want: want.clone(), prior: prior.clone(), disk: file_state(root, path)? }
+}
+
+priv fn push_theme(target: ledger.ThemeTarget, id: str, mode: manifest.Mode, action: Action, mut state: State) {
+    state.events.push(Event {
+        kind: "theme",
+        id: id.clone(),
+        target: target.id.clone(),
+        file: "${target.path}/$id.json",
+        path: [],
+        mode: .Some(mode),
+        strategy: manifest.Format.Themes.name(),
+        action,
+    })
+}
+
+priv fn retire_theme(root: Option<view std.os.DirFd>, target: ledger.ThemeTarget, old: ledger.ThemeRecord, mut state: State) needs { std.os.Libc } fails { errors.Error } {
+    state.directories.push(target.path.clone())
+    let base: str = "${target.path}/${old.id}"
+    let files: Vec<AssetFile> = [asset(root, "$base.json", .None, .None, .Some(old.digest.clone()))?]
+    if old.background is .Some(background) {
+        files.push(asset(root, "$base.${background.extension}", .None, .None, .Some(background.digest.clone()))?)
+    }
+    files.retain { file => file.disk is .Some(_) }
+    let action: Action = .Unchanged
+    if old.retire is .RemoveFile && !files.is_empty() {
+        let owned: bool = old.mode is .Enforce || !std.slice.any(files, { file => file.disk != file.prior })
+        action = if owned { .Retired } else { .PreservedUserEdit }
+        if owned {
+            for file in files { remove_asset(file, mut state) }
+        }
+    }
+    push_theme(target, old.id, old.mode, action, mut state)
+}
+
+priv fn remove_asset(file: AssetFile, mut state: State) {
+    if file.disk is .Some(before) { state.retired_assets.push(commit.Removal { role: .Theme, path: file.path.clone(), before: before.clone() }) }
+}
+
+priv fn apply_theme(
+    root: Option<view std.os.DirFd>,
+    target: ledger.ThemeTarget,
+    order: Vec<str>,
+    theme: manifest.Theme,
+    data: Vec<u8>,
+    old: Option<ledger.ThemeRecord>,
+    adopted: bool,
+    mut state: State,
+) needs { std.os.Libc } fails { errors.Error } {
+    state.directories.push(target.path.clone())
+    let base: str = "${target.path}/${theme.id}"
+    let prior: Option<str> = .None
+    let prior_background: Option<ledger.BackgroundRecord> = .None
+    if old is .Some(record) {
+        prior = .Some(record.digest.clone())
+        prior_background = record.background.clone()
+    }
+    let files: Vec<AssetFile> = [asset(root, "$base.json", .None, .Some(theme.digest.clone()), prior)?]
+    if theme.background is .Some(background) {
+        let owned: Option<str> = .None
+        if prior_background is .Some(known) && known.extension == background.extension { owned = .Some(known.digest.clone()) }
+        files.push(asset(root, "$base.${background.extension}", .Some(background.source.clone()), .Some(background.digest.clone()), owned)?)
+    }
+    if prior_background is .Some(known) && !(theme.background is .Some(background) && background.extension == known.extension) {
+        files.push(asset(root, "$base.${known.extension}", .None, .None, .Some(known.digest.clone()))?)
+    }
+    let pending: bool = std.slice.any(files, { file => file.disk != file.want })
+    let diverged: bool = std.slice.any(files, { file => file.disk != file.want && file.disk != file.prior })
+    let settled: bool = theme.mode is .SeedOnce && old is .Some(_)
+    let force: bool = theme.mode is .Enforce || adopted
+    let action: Action = if !pending { .Unchanged } else if force || !(diverged || settled) { .Applied } else { .PreservedUserEdit }
+    if theme.background is .Some(background) && !settled && !(action is .PreservedUserEdit) {
+        check_shadow(root, base, background.extension, order, files)?
+    }
+    let record: ledger.ThemeRecord = ledger.ThemeRecord {
+        id: theme.id.clone(),
+        digest: theme.digest.clone(),
+        mode: theme.mode,
+        retire: theme.retire,
+        seeded: if theme.mode is .SeedOnce { .Some(true) } else { .None },
+        background: .None,
+    }
+    if theme.background is .Some(background) {
+        record.background = .Some(ledger.BackgroundRecord { extension: background.extension.clone(), digest: background.digest.clone() })
+    }
+    if action is .Applied { write_assets(target, theme, files, data, mut state)? }
+    if action is .PreservedUserEdit && old is .Some(known) {
+        record.digest = known.digest.clone()
+        record.background = known.background.clone()
+    }
+    state.next.themes.retain { known => known.id != theme.id }
+    state.next.themes.push(record)
+    push_theme(target, theme.id, theme.mode, action, mut state)
+}
+
+priv fn check_shadow(root: Option<view std.os.DirFd>, base: str, extension: str, order: Vec<str>, files: Vec<AssetFile>) needs { std.os.Libc } fails { errors.Error } {
+    for candidate in order {
+        if candidate == extension { return }
+        let path: str = "$base.$candidate"
+        if std.slice.any(files, { file => file.path == path }) { continue }
+        if file_state(root, path)? is .Some(_) { fail errors.conflict("$path: an unmanaged background would hide the managed $extension file") }
+    }
+}
+
+priv fn write_assets(target: ledger.ThemeTarget, theme: manifest.Theme, files: Vec<AssetFile>, data: Vec<u8>, mut state: State) needs { std.os.Libc } fails { errors.Error } {
+    for file in files {
+        if file.disk == file.want { continue }
+        if file.want is .None {
+            remove_asset(file, mut state)
+            continue
+        }
+        let bytes: Vec<u8> = data.clone()
+        if file.source is .Some(source) && theme.background is .Some(background) {
+            bytes = sys_posix.read_external(source, background.size)?
+            let valid: bool = bytes.len() == background.size && sys_posix.sha256_hex(bytes) == background.digest
+            shape.require(valid, "themes.${theme.id}.background: size or SHA-256 hash mismatch")?
+        }
+        state.assets.push(commit.Replacement {
+            role: .Theme,
+            path: file.path.clone(),
+            data: bytes,
+            mode: target.mode,
+            dir_mode: target.dir_mode,
+            before: file.disk.clone(),
+        })
+    }
+}
+
+priv fn is_theme_target(target: Option<ledger.ThemeTarget>, id: str) -> bool { target is .Some(theme) && theme.id == id }
+
+priv fn settle_locked(declared: manifest.Manifest, mut state: State) {
+    for id in state.locked.clone() {
+        let themes: bool = is_theme_target(state.next.theme_target, id) || is_theme_target(state.previous.theme_target, id)
+        let docs: Vec<u64> = []
+        for slot in state.current {
+            if slot.target == id { docs.push(slot.doc) }
+        }
+        for slot in state.historical {
+            if slot.target == id { docs.push(slot.doc) }
+        }
+        let pending: bool = state.broken.contains(id) || (themes && (!state.assets.is_empty() || !state.retired_assets.is_empty()))
+        for doc in docs {
+            if state.docs[doc].modified { pending = true }
+            state.docs[doc].modified = false
+        }
+        for event in state.events {
+            if event.target == id && event.action is .Applied { pending = true }
+        }
+        let before: str = json.canonical(ledger.encode(state.next))
+        restore(declared, id, themes, mut state)
+        if !pending && json.canonical(ledger.encode(state.next)) == before { continue }
+        if themes {
+            state.assets = []
+            state.retired_assets = []
+        }
+        state.next.deferred.push(id.clone())
+        let marked: bool = false
+        for i in 0..state.events.len() {
+            if state.events[i].target != id { continue }
+            if state.events[i].action is .Applied | .Retired | .Migrated | .Deferred {
+                state.events[i].action = .Deferred
+                marked = true
+            }
+        }
+        if !marked { push_target(declared, id, mut state) }
+    }
+}
+
+priv fn push_target(declared: manifest.Manifest, id: str, mut state: State) {
+    let file: str = ""
+    for target in state.previous.targets {
+        if target.id == id { file = target.path.clone() }
+    }
+    for target in declared.targets {
+        if target.id == id { file = target.path.clone() }
+    }
+    state.events.push(Event { kind: "target", id: id.clone(), target: id.clone(), file, path: [], mode: .None, strategy: "none", action: .Deferred })
+}
+
+priv fn restore(declared: manifest.Manifest, id: str, themes: bool, mut state: State) {
+    state.next.targets.retain { target => target.id != id }
+    for target in state.previous.targets {
+        if target.id != id { continue }
+        let kept: manifest.Target = target.clone()
+        if manifest.find_target(declared.targets, id) is .Some(current) { add_locks(current.defer_locks, mut kept.defer_locks) }
+        state.next.targets.push(kept)
+    }
+    state.next.units.retain { unit => unit.target != id }
+    for unit in state.previous.units {
+        if unit.target == id { state.next.units.push(unit.clone()) }
+    }
+    state.next.seeded.retain { seed => seed.target != id }
+    for seed in state.previous.seeded {
+        if seed.target == id { state.next.seeded.push(seed.clone()) }
+    }
+    state.next.legacy.retain { marker => marker.target != id }
+    for marker in state.previous.legacy {
+        if marker.target == id { state.next.legacy.push(marker.clone()) }
+    }
+    state.next.parents.retain { marker => marker.target != id }
+    for marker in state.previous.parents {
+        if marker.target == id { state.next.parents.push(marker.clone()) }
+    }
+    for migration in declared.migrations {
+        if migration.target != id { continue }
+        let done: ledger.Completed = ledger.Completed { id: migration.id.clone(), version: migration.version }
+        if !state.previous.completed.contains(done) { state.next.completed.retain { known => known != done } }
+    }
+    if themes {
+        state.next.theme_target = state.previous.theme_target.clone()
+        state.next.themes = state.previous.themes.clone()
+    }
+}

@@ -114,6 +114,14 @@ let
           };
         }
       ];
+      secretSupport = mkDarwin evalPkgs [
+        {
+          programs.t3.policy = {
+            enable = true;
+            supportUrl = "https://user:secret@example.com/support";
+          };
+        }
+      ];
       homePolicy = home.programs.t3.policyFile;
     };
 
@@ -145,6 +153,8 @@ let
       "fromHomeManagerUser rejects local policy overrides" = h.assertionFails s.fromHomeWithLocal [
         "do not set local settings, limits, or supportUrl alongside fromHomeManagerUser"
       ];
+      "policy supportUrl credentials rejected at eval" =
+        h.throws s.secretSupport.programs.t3.policy.policyFile;
     };
 
   native = scenarios pkgs;

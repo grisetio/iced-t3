@@ -1,0 +1,80 @@
+namespace stamp
+
+const DAY_MS: i64 = 86_400_000
+const LAST_MS: i64 = 253_402_300_799_999
+const CUMULATIVE_DAYS: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+
+pub fn parse(text: str) -> Option<i64> {
+    let length: u64 = text.len()
+    if length < 20 || text.byte(length - 1) != 'Z' { return .None }
+    let year: i64 = number(text, 0, 4)?
+    let month: i64 = number(text, 5, 2)?
+    let day: i64 = number(text, 8, 2)?
+    let hour: i64 = number(text, 11, 2)?
+    let minute: i64 = number(text, 14, 2)?
+    let second: i64 = number(text, 17, 2)?
+    let marked: bool = text.byte(4) == '-' && text.byte(7) == '-' && text.byte(10) == 'T' && text.byte(13) == ':' && text.byte(16) == ':'
+    if !marked || month < 1 || month > 12 || day < 1 || day > month_length(year, month) || hour > 23 || minute > 59 || second > 59 {
+        return .None
+    }
+    let millis: i64 = if length == 20 { 0 } else { fraction(text, 19, length - 1)? }
+    .Some(days_before(year, month, day) * DAY_MS + ((hour * 60 + minute) * 60 + second) * 1000 + millis)
+}
+
+pub fn format(ms: i64) -> str fails { errors.Error } {
+    if ms < 0 || ms > LAST_MS { fail errors.conflict("a managed timestamp is outside the supported range") }
+    let days: i64 = ms / DAY_MS
+    let rest: i64 = ms % DAY_MS
+    let year: i64 = 1970 + days / 366
+    while days_before(year + 1, 1, 1) <= days { year += 1 }
+    let month: i64 = 12
+    while days_before(year, month, 1) > days { month -= 1 }
+    let out: str = ""
+    push_padded(mut out, year, 4, "-")
+    push_padded(mut out, month, 2, "-")
+    push_padded(mut out, days - days_before(year, month, 1) + 1, 2, "T")
+    push_padded(mut out, rest / 3_600_000, 2, ":")
+    push_padded(mut out, rest / 60_000 % 60, 2, ":")
+    push_padded(mut out, rest / 1000 % 60, 2, ".")
+    push_padded(mut out, rest % 1000, 3, "Z")
+    out
+}
+
+priv fn push_padded(mut out: str, value: i64, width: u64, end: str) {
+    out.push_u64_pad_start(value.to_u64(), width, std.text.Char('0'))
+    out.push(end)
+}
+
+priv fn number(text: str, from: u64, count: u64) -> Option<i64> {
+    let value: i64 = 0
+    for i in from..from + count {
+        let c: u8 = text.byte(i)
+        if !std.text.is_ascii_digit(c) { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    .Some(value)
+}
+
+priv fn fraction(text: str, from: u64, to: u64) -> Option<i64> {
+    let count: u64 = to - from - 1
+    if text.byte(from) != '.' || count == 0 || count > 9 { return .None }
+    let nanos: i64 = number(text, from + 1, count)?
+    for _ in count..9 { nanos *= 10 }
+    .Some((nanos + 999_999) / 1_000_000)
+}
+
+priv fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+priv fn month_length(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+priv fn days_before(year: i64, month: i64, day: i64) -> i64 {
+    let past: i64 = year - 1
+    let leap_day: i64 = if month > 2 && is_leap(year) { 1 } else { 0 }
+    past * 365 + past / 4 - past / 100 + past / 400 - 719_162 + CUMULATIVE_DAYS[(month - 1).to_u64()] + leap_day + day - 1
+}

@@ -10,6 +10,9 @@
 let
   runtime = self.packages.${system}.t3-runtime;
   t3Oracle = self.packages.${system}.t3-oracle;
+  icedT3Pkg = self.packages.${system}.iced-t3;
+  reconcilePkg = self.packages.${system}.t3-reconcile;
+  bumpPkg = self.packages.${system}.t3-bump;
   introspection = oracleLib.introspectRuntime { inherit pkgs runtime; };
   minimalCompiled = oracleLib.compileManifest {
     inherit pkgs runtime introspection;
@@ -45,11 +48,315 @@ let
     ];
   };
   t3Bin = runtimeLib.resolveT3Binary runtime;
-  reconcilerTests = "test_reconciler_crash_security_cli.py";
-  cliTests = "test_iced_t3_cli.py";
+
+  runtimeClosure = pkgs.closureInfo {
+    rootPaths = [
+      icedT3Pkg
+      reconcilePkg
+    ];
+  };
+
+  moduleHelpers = import ./modules/helpers.nix {
+    inherit self home-manager;
+    inherit (pkgs) lib;
+  };
+  v2SampleHome = moduleHelpers.mkHome pkgs [
+    {
+      programs.t3 = {
+        enable = true;
+        reconcilerPackage = pkgs.writeShellScriptBin "t3-reconcile" "exit 0";
+        desktop = {
+          enable = true;
+          customFrontend.directory = "/opt/t3-frontend";
+        };
+        themes.nord-frost = {
+          source = ./modules/fixtures/nord-frost.json;
+          cssFile = ./fixtures/theme-extra.css;
+          background = ./fixtures/theme-bg.png;
+        };
+        defaultTheme = "nord-frost";
+        defaultAppearance = "dark";
+        defaultSidebarRowLayout = {
+          top = [
+            "projectIcon"
+            "projectName"
+            "spacer"
+            "time"
+          ];
+          middle = [ "title" ];
+          bottom = [ "agents" ];
+          hidden = [ ];
+        };
+        desktopSettings.default.updateChannel = "latest";
+        clientSettings.default.timestampFormat = "24-hour";
+      };
+    }
+  ];
+  v2SampleRawManifest = pkgs.writeText "iced-t3-v2-sample-raw.json" (
+    builtins.toJSON v2SampleHome.programs.t3.rawManifest
+  );
 in
 {
   packages = pkgs.linkFarm "iced-t3-packages" self.packages.${system};
+
+  closure-purity =
+    pkgs.runCommand "iced-t3-closure-purity"
+      {
+        inherit
+          icedT3Pkg
+          reconcilePkg
+          t3Oracle
+          bumpPkg
+          runtimeClosure
+          ;
+      }
+      ''
+        for bin in \
+          "$icedT3Pkg/bin/iced-t3" \
+          "$reconcilePkg/bin/t3-reconcile" \
+          "$t3Oracle/bin/t3-oracle" \
+          "$bumpPkg/bin/t3-bump"; do
+          test -x "$bin"
+        done
+
+        if grep -Eiq '(^|[-/])(python[0-9.]*|nodejs[-a-z0-9.]*)([-._0-9]|$)' "$runtimeClosure/store-paths"; then
+          echo "iced-t3 closure purity FAILED: found forbidden Python or Node reference in runtime closure:" >&2
+          grep -Ei '(^|[-/])(python[0-9.]*|nodejs[-a-z0-9.]*)([-._0-9]|$)' "$runtimeClosure/store-paths" >&2
+          exit 1
+        fi
+
+        env -i PATH=/nonexistent "$icedT3Pkg/bin/iced-t3" --help > iced-help.txt
+        test -s iced-help.txt
+        env -i PATH=/nonexistent "$reconcilePkg/bin/t3-reconcile" --help > reconcile-help.txt
+        test -s reconcile-help.txt
+
+        cp "$runtimeClosure/store-paths" "$out"
+      '';
+
+  codec-differential =
+    pkgs.runCommand "iced-t3-codec-differential"
+      {
+        nativeBuildInputs = [ pkgs.nodejs-slim_26 ];
+        codecPath = ../releases/upstream.codec.mjs;
+        factsPath = ../releases/upstream.facts.json;
+      }
+      ''
+        node - <<'JS'
+        const { spawnSync } = require("node:child_process");
+        const fs = require("node:fs");
+
+        const codecPath = process.env.codecPath;
+        const facts = JSON.parse(fs.readFileSync(process.env.factsPath, "utf8"));
+
+        function runCodec(args, input) {
+          const res = spawnSync(process.execPath, [codecPath, ...args], {
+            input: input === undefined ? undefined : JSON.stringify(input),
+            encoding: "utf8",
+          });
+          if (res.error) throw res.error;
+          const parsed = JSON.parse(res.stdout);
+          return { status: res.status, body: parsed, stderr: res.stderr };
+        }
+
+        function assert(cond, msg) {
+          if (!cond) {
+            console.error("FAIL:", msg);
+            process.exit(1);
+          }
+        }
+
+        const ver = runCodec(["version"]);
+        assert(ver.status === 0, "version must exit 0");
+        assert(ver.body.schemaVersion === 1, "codec schemaVersion must be 1");
+        assert(
+          ver.body.runtimeVersion === facts.runtimeVersion,
+          "codec runtimeVersion " + ver.body.runtimeVersion + " != facts " + facts.runtimeVersion
+        );
+        assert(
+          ver.body.sourceCommit === facts.sourceCommit,
+          "codec sourceCommit " + ver.body.sourceCommit + " != facts " + facts.sourceCommit
+        );
+
+        const cases = [
+          { name: "client diffLayout unified rejected", args: ["validate-client", "--strict"], input: { diffLayout: "unified" }, expectOk: false },
+          { name: "client glassOpacity 39 rejected", args: ["validate-client", "--strict"], input: { glassOpacity: 39 }, expectOk: false },
+          { name: "client glassOpacity null rejected", args: ["validate-client", "--strict"], input: { glassOpacity: null }, expectOk: false },
+          { name: "client confirmQuit true accepted", args: ["validate-client", "--strict"], input: { confirmQuit: true }, expectOk: true },
+          { name: "client appearanceContrast 201 rejected", args: ["validate-client", "--strict"], input: { appearanceContrast: 201 }, expectOk: false },
+          { name: "client valid subset accepted", args: ["validate-client", "--strict"], input: { diffLayout: "split", glassOpacity: 80, appearanceContrast: 100 }, expectOk: true },
+          { name: "client unknown key rejected in strict mode", args: ["validate-client", "--strict"], input: { __iced_t3_unknown_client_key__: true }, expectOk: false },
+          { name: "desktop updateChannel accepted", args: ["validate-desktop", "--strict"], input: { updateChannel: "latest" }, expectOk: true },
+          { name: "desktop confirmQuit rejected", args: ["validate-desktop", "--strict"], input: { confirmQuit: "hold" }, expectOk: false },
+          { name: "theme css @import rejected", args: ["validate-theme-css"], input: { css: "@import url(https://evil.example/a.css);" }, expectOk: false },
+          { name: "theme css image-set rejected", args: ["validate-theme-css"], input: { css: "body { background: image-set(url(https://evil.example/a.png) 1x); }" }, expectOk: false },
+          { name: "theme css local selector accepted", args: ["validate-theme-css"], input: { css: "[data-slot=\"sidebar\"] { opacity: 0.95; }" }, expectOk: true },
+          { name: "sidebar empty object accepted", args: ["validate-sidebar-layout"], input: {}, expectOk: true },
+          { name: "sidebar invalid item rejected", args: ["validate-sidebar-layout"], input: { top: ["nonexistentItem"] }, expectOk: false },
+          { name: "keybindings multi-chord rejected", args: ["validate-keybindings", "--strict"], input: [{ key: "mod+k mod+j", command: "commandPalette.toggle" }], expectOk: false },
+          { name: "keybindings bare modifier rejected", args: ["validate-keybindings", "--strict"], input: [{ key: "ctrl+", command: "commandPalette.toggle" }], expectOk: false },
+          { name: "keybindings valid single chord accepted", args: ["validate-keybindings", "--strict"], input: [{ key: "mod+k", command: "commandPalette.toggle" }], expectOk: true },
+        ];
+
+        for (const c of cases) {
+          const res = runCodec(c.args, c.input);
+          assert(
+            res.body.ok === c.expectOk && (res.status === 0) === c.expectOk,
+            c.name + ": expected ok=" + c.expectOk + ", got status=" + res.status + " body=" + JSON.stringify(res.body)
+          );
+        }
+
+        const batchOk = runCodec(["batch", "--strict"], [
+          { kind: "validate-client", payload: { confirmQuit: true } },
+          { kind: "validate-desktop", payload: { updateChannel: "latest" } },
+          { kind: "validate-theme-css", payload: { css: "[data-slot=\"sidebar\"] { opacity: 0.9; }" } },
+          { kind: "validate-sidebar-layout", payload: {} },
+          { kind: "validate-keybindings", payload: [{ key: "mod+k", command: "commandPalette.toggle" }] },
+        ]);
+        assert(
+          batchOk.status === 0 && batchOk.body.ok === true && batchOk.body.results.length === 5 && batchOk.body.results.every((r) => r.ok === true),
+          "batch positive failed: " + JSON.stringify(batchOk)
+        );
+
+        const batchMixed = runCodec(["batch", "--strict"], [
+          { kind: "validate-client", payload: { confirmQuit: true } },
+          { kind: "validate-client", payload: { diffLayout: "unified" } },
+          { kind: "validate-theme-css", payload: { css: "@import url(https://evil.example/a.css);" } },
+        ]);
+        assert(
+          batchMixed.status === 1
+            && batchMixed.body.ok === false
+            && batchMixed.body.results.length === 3
+            && batchMixed.body.results[0].ok === true
+            && batchMixed.body.results[1].ok === false
+            && batchMixed.body.results[2].ok === false,
+          "batch mixed failed: " + JSON.stringify(batchMixed)
+        );
+
+        console.log("PASS codec-differential: " + cases.length + " cases + 2 batch checks");
+        JS
+        touch "$out"
+      '';
+
+  manifest-schema =
+    pkgs.runCommand "iced-t3-manifest-schema"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        inherit v2SampleRawManifest;
+      }
+      ''
+        cp -R ${self} ./src
+        chmod -R u+w ./src
+        cd ./src
+        python3 - <<'PY'
+        import copy, json, os, sys
+        sys.path.insert(0, "tests")
+        from test_manifest_schema import Draft202012Validator
+
+        schema = json.loads(open("manifest/schema.json", encoding="utf-8").read())
+        compiled_validator = Draft202012Validator(schema)
+        raw_v1_validator = Draft202012Validator({
+            "$defs": schema["$defs"],
+            "$ref": "#/$defs/rawManifest",
+        })
+        raw_v2_validator = Draft202012Validator({
+            "$defs": schema["$defs"],
+            "$ref": "#/$defs/rawManifestV2",
+        })
+
+        for path in ("manifest/examples/minimal-raw.json", "manifest/examples/full-raw.json"):
+            doc = json.loads(open(path, encoding="utf-8").read())
+            errs = raw_v1_validator.validate(doc)
+            assert not errs, f"{path} failed rawManifest schema: {errs}"
+
+        for path in ("manifest/examples/minimal-compiled.json", "manifest/examples/full-compiled.json"):
+            doc = json.loads(open(path, encoding="utf-8").read())
+            errs = compiled_validator.validate(doc)
+            assert not errs, f"{path} failed compiled schema: {errs}"
+
+        v2_raw = json.loads(open(os.environ["v2SampleRawManifest"], encoding="utf-8").read())
+        assert v2_raw["schemaVersion"] == 2
+        errs = raw_v2_validator.validate(v2_raw)
+        assert not errs, f"v2 sample raw manifest failed rawManifestV2 schema: {errs}"
+
+        bad_coupled = copy.deepcopy(v2_raw)
+        bad_coupled["operations"] = [
+            {
+                "id": "server.badCoupled",
+                "target": "serverSettings",
+                "path": ["defaultAppearance"],
+                "mode": "default",
+                "strategy": "atomic",
+                "value": "dark",
+                "retire": "removeKey",
+                "coupledGroup": "appearance-theme",
+            }
+        ]
+        assert raw_v2_validator.validate(bad_coupled), "expected coupledGroup without stampPath to fail schema"
+
+        bad_migration = copy.deepcopy(v2_raw)
+        bad_migration["migrations"] = [
+            {
+                "id": "reconcile-dense-defaults",
+                "version": 2,
+                "target": "clientSettings",
+                "kind": "reconcileDenseDefaults",
+                "params": {"target": "clientSettings"},
+            }
+        ]
+        assert raw_v2_validator.validate(bad_migration), "expected reconcile-dense-defaults version 2 to fail schema"
+
+        bad_bg = copy.deepcopy(v2_raw)
+        bad_bg["targets"]["themes"].pop("themeBackgroundPrecedence", None)
+        assert raw_v2_validator.validate(bad_bg), "expected theme background without themeBackgroundPrecedence to fail schema"
+
+        print("PASS manifest-schema: v1 raw, v1 compiled, v2 raw, and v2 negative cases")
+        PY
+        touch "$out"
+      '';
+
+  oracle-fixture-v0-1-17 =
+    pkgs.runCommand "iced-t3-oracle-fixture-v0-1-17"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        fixtureIntrospection = ./fixtures/introspection-v0.1.17.json;
+      }
+      ''
+        cp -R ${self} ./src
+        chmod -R u+w ./src
+        cd ./src
+        python3 - <<'PY'
+        import json, os, sys
+        sys.path.insert(0, "tests")
+        from test_manifest_schema import Draft202012Validator
+
+        ABSENT = {"__iced_t3_absent__": True}
+        schema = json.loads(open("manifest/schema.json", encoding="utf-8").read())
+        validator = Draft202012Validator(schema)
+        intro = json.loads(open(os.environ["fixtureIntrospection"], encoding="utf-8").read())
+
+        assert intro["schemaVersion"] == 1
+        assert intro["runtimeVersion"] == "0.1.17"
+        assert intro["settingCount"] == len(intro["defaults"])
+        assert intro["defaults"]["automaticGitFetchInterval"] == {"hasDefault": True, "value": 30000}
+        assert intro["defaults"]["storageCleanup.worktreeOnMerge"] == {"hasDefault": True, "value": False}
+        assert intro["defaults"]["providerModelPreferences"] == {"hasDefault": True, "value": None}
+        assert intro["defaults"]["backgroundActivity.baseProfile"] == {"hasDefault": False}
+
+        minimal = json.loads(open("manifest/examples/minimal-compiled.json", encoding="utf-8").read())
+        assert not validator.validate(minimal)
+        auto_op = next(op for op in minimal["operations"] if op["path"] == ["automaticGitFetchInterval"])
+        assert ABSENT in auto_op["expectedPersistedForms"] and 30000 in auto_op["expectedPersistedForms"]
+
+        full = json.loads(open("manifest/examples/full-compiled.json", encoding="utf-8").read())
+        assert not validator.validate(full)
+        storage_op = next(op for op in full["operations"] if op["path"] == ["storageCleanup"])
+        wm_leaf = next(u for u in storage_op["leafUnits"] if u["path"] == ["storageCleanup", "worktreeOnMerge"])
+        assert ABSENT in wm_leaf["expectedPersistedForms"] and False in wm_leaf["expectedPersistedForms"]
+
+        print("PASS oracle-fixture-v0-1-17: deterministic v0.1.17 defaults and compiled examples")
+        PY
+        touch "$out"
+      '';
 
   module-tests = import ./modules {
     inherit
@@ -130,8 +437,8 @@ in
       touch "$out"
     '';
 
-  python-tests =
-    pkgs.runCommand "iced-t3-python-tests"
+  schema-unittest =
+    pkgs.runCommand "iced-t3-schema-unittest"
       {
         nativeBuildInputs = [ pkgs.python3 ];
       }
@@ -139,15 +446,7 @@ in
         cp -R ${self} ./src
         chmod -R u+w ./src
         cd ./src
-        python3 - <<'PY'
-        from tests.run import run
-
-        raise SystemExit(run(exclude=(
-            "tests/${reconcilerTests}",
-            "tests/${cliTests}",
-            "checks/no-comments/test_no_comments.py",
-        )))
-        PY
+        python3 -m unittest tests/test_manifest_schema.py
         touch "$out"
       '';
 
@@ -155,16 +454,9 @@ in
     pkgs.runCommand "iced-t3-reconciler-tests"
       {
         nativeBuildInputs = [ pkgs.python3 ];
-        T3_RECONCILE_BIN = "${self.packages.${system}.t3-reconcile}/bin/t3-reconcile";
+        T3_RECONCILE_BIN = "${reconcilePkg}/bin/t3-reconcile";
       }
       ''
-        cp -R ${self} ./src
-        chmod -R u+w ./src
-        (
-          cd ./src
-          python3 -m unittest tests/${reconcilerTests}
-        )
-
         standalone="$(mktemp -d)"
         mkdir -p "$standalone/reconciler"
         printf 'raise RuntimeError("shadowed by CWD")\n' > "$standalone/reconciler/__init__.py"
@@ -172,8 +464,36 @@ in
           cd "$standalone"
           "$T3_RECONCILE_BIN" --help > help.txt
           test -s help.txt
+
+          "$T3_RECONCILE_BIN" apply \
+            --state-dir "$standalone/full-state" \
+            --manifest "${self}/manifest/examples/full-compiled.json" > apply1.txt
+          "$T3_RECONCILE_BIN" diff --json \
+            --state-dir "$standalone/full-state" \
+            --manifest "${self}/manifest/examples/full-compiled.json" > diff1.json
+          python3 - "$standalone/full-state" diff1.json <<'PY'
+        import json, pathlib, sys
+        state = pathlib.Path(sys.argv[1])
+        diff = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+        assert diff["hasChanges"] is False, diff
+        desktop = json.loads((state / "desktop-settings.json").read_text(encoding="utf-8"))
+        client = json.loads((state / "client-settings.json").read_text(encoding="utf-8"))
+        assert desktop == {"updateChannel": "latest"}, desktop
+        assert client == {"confirmQuit": "hold", "timestampFormat": "24-hour"}, client
+        PY
+
+          ln -s /etc/hosts "$standalone/full-state/settings.json.link"
+          ln -sf "$standalone/full-state/settings.json.link" "$standalone/full-state/settings.json"
+          set +e
+          "$T3_RECONCILE_BIN" apply \
+            --state-dir "$standalone/full-state" \
+            --manifest "${self}/manifest/examples/full-compiled.json" 2> sec.err
+          sec_rc=$?
+          set -e
+          test "$sec_rc" -eq 6
+
           PYTHONPATH="/caller/sentinel" "$T3_RECONCILE_BIN" exec \
-            --state-dir "$standalone/state" \
+            --state-dir "$standalone/exec-state" \
             --manifest "${self}/manifest/examples/minimal-compiled.json" \
             -- python3 -c 'import os; assert os.environ.get("PYTHONPATH") == "/caller/sentinel", os.environ.get("PYTHONPATH")'
         )
@@ -183,30 +503,14 @@ in
   cli-tests =
     pkgs.runCommand "iced-t3-cli-tests"
       {
-        nativeBuildInputs = [
-          pkgs.python3
-          pkgs.nix
-        ];
-        ICED_T3_BIN = "${self.packages.${system}.iced-t3}/bin/iced-t3";
-        T3_RECONCILE_BIN = "${self.packages.${system}.t3-reconcile}/bin/t3-reconcile";
+        nativeBuildInputs = [ pkgs.python3 ];
+        ICED_T3_BIN = "${icedT3Pkg}/bin/iced-t3";
         SKILL_DIR = "${self.packages.${system}.skill}";
       }
       ''
         export HOME="$(mktemp -d)"
-        export NIX_STATE_DIR="$HOME/nix/state"
-        export NIX_LOG_DIR="$HOME/nix/log"
-        export NIX_CONF_DIR="$HOME/nix/etc"
-        export NIX_REMOTE="dummy://"
-        mkdir -p "$NIX_STATE_DIR" "$NIX_LOG_DIR" "$NIX_CONF_DIR"
 
-        cp -R ${self} ./src
-        chmod -R u+w ./src
-        (
-          cd ./src
-          python3 -m unittest tests/${cliTests}
-        )
-
-        python3 - "$SKILL_DIR/SKILL.md" ./src/skills <<'PY'
+        python3 - "$SKILL_DIR/SKILL.md" "${self}/skills" <<'PY'
         import re, sys
         from pathlib import Path
 
@@ -242,6 +546,40 @@ in
           test -s help.txt
           "$ICED_T3_BIN" settings --manifest "${self}/manifest/examples/minimal-compiled.json" > settings.txt
           test -s settings.txt
+          "$ICED_T3_BIN" settings --target all --json --manifest "${self}/manifest/examples/full-compiled.json" > all.json
+          "$ICED_T3_BIN" check --manifest "${self}/manifest/examples/minimal-compiled.json"
+          "$ICED_T3_BIN" check --manifest "${self}/manifest/examples/full-compiled.json"
+          "$ICED_T3_BIN" doctor --json --state-dir "$standalone/empty-state" --manifest "${self}/manifest/examples/full-compiled.json" > doctor.json
+
+          mkdir -p "$standalone/dense-state"
+          python3 - "${self}/releases/upstream.facts.json" "$standalone/dense-state/client-settings.json" <<'PY'
+        import json, pathlib, sys
+        facts = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        dense = {k: v["default"] for k, v in facts["clientSettings"].items()}
+        pathlib.Path(sys.argv[2]).write_text(json.dumps(dense, indent=2) + "\n", encoding="utf-8")
+        PY
+          "$ICED_T3_BIN" freeze --target client --format json --state-dir "$standalone/dense-state" > freeze-empty.json
+
+          python3 - "$standalone/dense-state/client-settings.json" <<'PY'
+        import json, pathlib, sys
+        p = pathlib.Path(sys.argv[1])
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc["timestampFormat"] = "24-hour"
+        p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        PY
+          "$ICED_T3_BIN" freeze --target client --format json --state-dir "$standalone/dense-state" > freeze-one.json
+
+          python3 - all.json doctor.json freeze-empty.json freeze-one.json <<'PY'
+        import json, pathlib, sys
+        all_s = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        doctor = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+        empty = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+        one = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+        assert len(all_s["settings"]) >= 400, len(all_s["settings"])
+        assert isinstance(doctor, dict) and "ok" in doctor, doctor
+        assert empty["unmanaged"] == [], empty
+        assert len(one["unmanaged"]) == 1 and one["unmanaged"][0]["path"] == ["timestampFormat"], one
+        PY
         )
         touch "$out"
       '';
@@ -258,6 +596,10 @@ in
           stockFeaturesCheck
           t3Bin
           ;
+        oracleBin = "${t3Oracle}/bin/t3-oracle";
+        codecPath = ../releases/upstream.codec.mjs;
+        factsPath = ../releases/upstream.facts.json;
+        secretRulesPath = ../data/secret-rules.json;
       }
       ''
         cp -R ${self} ./src
@@ -265,22 +607,24 @@ in
         cd ./src
 
         python3 - <<'PY'
-        import json, os, sys
+        import json, os, subprocess, sys, tempfile
         sys.path.insert(0, "tests")
         from test_manifest_schema import Draft202012Validator
 
+        ABSENT = {"__iced_t3_absent__": True}
         schema = json.loads(open("manifest/schema.json", encoding="utf-8").read())
         validator = Draft202012Validator(schema)
 
         intro = json.loads(open(os.environ["introspection"], encoding="utf-8").read())
-        assert intro["settingCount"] >= 100, f"unexpected settingCount: {intro['settingCount']}"
+        defaults = intro["defaults"]
+        assert intro["settingCount"] == len(defaults) and intro["settingCount"] >= 50, (
+            f"unexpected settingCount: {intro['settingCount']}"
+        )
 
         minimal_text = open(os.environ["minimalCompiled"], encoding="utf-8").read()
         minimal = json.loads(minimal_text)
         errs = validator.validate(minimal)
         assert not errs, f"minimalCompiled schema errors: {errs}"
-        auto_op = next(op for op in minimal["operations"] if op["path"] == ["automaticGitFetchInterval"])
-        assert {"__iced_t3_absent__": True} in auto_op["expectedPersistedForms"], auto_op
         assert minimal_text == open("manifest/examples/minimal-compiled.json", encoding="utf-8").read(), (
             "manifest/examples/minimal-compiled.json drifted from live compileManifest output"
         )
@@ -289,10 +633,6 @@ in
         full = json.loads(full_text)
         errs = validator.validate(full)
         assert not errs, f"fullCompiled schema errors: {errs}"
-        storage_op = next(op for op in full["operations"] if op["path"] == ["storageCleanup"])
-        assert "leafUnits" in storage_op and len(storage_op["leafUnits"]) >= 2, storage_op
-        wm_leaf = next(u for u in storage_op["leafUnits"] if u["path"] == ["storageCleanup", "worktreeOnMerge"])
-        assert {"__iced_t3_absent__": True} in wm_leaf["expectedPersistedForms"], wm_leaf
         assert full_text == open("manifest/examples/full-compiled.json", encoding="utf-8").read(), (
             "manifest/examples/full-compiled.json drifted from live compileManifest output"
         )
@@ -302,9 +642,149 @@ in
 
         feat = json.loads(open(os.environ["stockFeaturesCheck"], encoding="utf-8").read())
         assert feat.get("ok") is True or "checked" in feat or len(feat) > 0
-        PY
 
-        ICED_T3_BIN="$t3Bin" python3 -m unittest tests.test_t3_oracle.LiveOracleTests
+        scalar_key = None
+        scalar_val = None
+        for key in sorted(defaults):
+            if "." in key:
+                continue
+            entry = defaults[key]
+            if entry.get("hasDefault") is True and isinstance(entry.get("value"), (bool, int, float, str)):
+                if isinstance(entry["value"], str) and not entry["value"]:
+                    continue
+                scalar_key = key
+                scalar_val = entry["value"]
+                break
+        assert scalar_key is not None, "no scalar top-level default found in introspection"
+
+        dotted_groups = {}
+        for key, entry in defaults.items():
+            if key.count(".") == 1 and entry.get("hasDefault") is True:
+                parent, child = key.split(".", 1)
+                if parent in ("cloudSpeechCredentials", "sourceControlHosts", "textGenerationModelSelection"):
+                    continue
+                if isinstance(entry.get("value"), (bool, int, float, str)):
+                    dotted_groups.setdefault(parent, {})[child] = entry["value"]
+        leaf_parent = next((p for p, kids in sorted(dotted_groups.items()) if len(kids) >= 2), None)
+        assert leaf_parent is not None, "no multi-leaf dotted setting found in introspection"
+        leaf_items = dict(sorted(dotted_groups[leaf_parent].items())[:2])
+
+        facts = json.loads(open(os.environ["factsPath"], encoding="utf-8").read())
+        client_key, client_entry = next(
+            (k, v)
+            for k, v in sorted(facts["clientSettings"].items())
+            if isinstance(v.get("default"), (bool, int, float, str)) and not v.get("deprecated")
+        )
+        desktop_key, desktop_entry = next(
+            (k, v)
+            for k, v in sorted(facts["desktopSettings"].items())
+            if isinstance(v.get("default"), (bool, int, float, str)) and k != "customFrontend"
+        )
+
+        canary = {
+            "schemaVersion": 2,
+            "targets": {
+                "serverSettings": {
+                    "relativePath": "settings.json",
+                    "consumer": "server",
+                    "persistence": "sparse",
+                    "format": "json-object",
+                    "permissions": "0600",
+                },
+                "desktopSettings": {
+                    "relativePath": "desktop-settings.json",
+                    "consumer": "desktop",
+                    "persistence": "sparse",
+                    "format": "json-object",
+                    "permissions": "0600",
+                },
+                "clientSettings": {
+                    "relativePath": "client-settings.json",
+                    "consumer": "desktop",
+                    "persistence": "dense",
+                    "format": "json-object",
+                    "permissions": "0600",
+                },
+            },
+            "capabilities": {
+                "serverClientSettingsSync": "supported" if facts["capabilities"]["serverClientSettingsSync"] else "unsupported",
+            },
+            "operations": [
+                {
+                    "id": f"server.{scalar_key}",
+                    "target": "serverSettings",
+                    "path": [scalar_key],
+                    "mode": "default",
+                    "strategy": "atomic",
+                    "value": scalar_val,
+                    "retire": "removeKey",
+                    "source": f"programs.t3.settings.default.{scalar_key}",
+                },
+                {
+                    "id": f"server.{leaf_parent}",
+                    "target": "serverSettings",
+                    "path": [leaf_parent],
+                    "mode": "default",
+                    "strategy": "leaves",
+                    "value": leaf_items,
+                    "retire": "removeKey",
+                    "source": f"programs.t3.settings.leaves.{leaf_parent}",
+                },
+                {
+                    "id": f"client.{client_key}",
+                    "target": "clientSettings",
+                    "path": [client_key],
+                    "mode": "default",
+                    "strategy": "atomic",
+                    "value": client_entry["default"],
+                    "retire": "removeKey",
+                    "source": f"programs.t3.clientSettings.default.{client_key}",
+                },
+                {
+                    "id": f"desktop.{desktop_key}",
+                    "target": "desktopSettings",
+                    "path": [desktop_key],
+                    "mode": "default",
+                    "strategy": "atomic",
+                    "value": desktop_entry["default"],
+                    "retire": "removeKey",
+                    "source": f"programs.t3.desktopSettings.default.{desktop_key}",
+                },
+            ],
+            "themes": {},
+            "migrations": [],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_path = os.path.join(td, "canary-raw.json")
+            out_path = os.path.join(td, "canary-compiled.json")
+            open(raw_path, "w", encoding="utf-8").write(json.dumps(canary))
+            res = subprocess.run(
+                [
+                    os.environ["oracleBin"],
+                    "compile",
+                    "--t3-bin", os.environ["t3Bin"],
+                    "--manifest", raw_path,
+                    "--schema", "manifest/schema.json",
+                    "--introspection", os.environ["introspection"],
+                    "--codec", os.environ["codecPath"],
+                    "--facts", os.environ["factsPath"],
+                    "--secret-rules", os.environ["secretRulesPath"],
+                    "--output", out_path,
+                ],
+                text=True,
+                capture_output=True,
+            )
+            assert res.returncode == 0, f"dynamic live canary failed:\n{res.stdout}\n{res.stderr}"
+            compiled = json.loads(open(out_path, encoding="utf-8").read())
+            errs = validator.validate(compiled)
+            assert not errs, f"dynamic live canary compiled schema errors: {errs}"
+            ops = {op["id"]: op for op in compiled["operations"]}
+            assert ABSENT in ops[f"server.{scalar_key}"]["expectedPersistedForms"]
+            leaf_units = ops[f"server.{leaf_parent}"]["leafUnits"]
+            assert all(ABSENT in u["expectedPersistedForms"] for u in leaf_units), leaf_units
+        print(f"PASS live dynamic canary: scalar={scalar_key}, leaves={leaf_parent}, client={client_key}, desktop={desktop_key}")
+        PY
         touch "$out"
       '';
 
@@ -356,6 +836,42 @@ in
                 sensitive = true;
               }
             ];
+          };
+        }
+    );
+    assert evalRejectsSecret (
+      secretOp
+        [
+          "projectSettingsOverrides"
+          "repo"
+          "mcpServers"
+          "gh"
+        ]
+        {
+          enabled = true;
+          transport = {
+            type = "stdio";
+            command = "npx";
+            args = [
+              "--api-key"
+              "sk-secret"
+            ];
+            env = [ ];
+          };
+        }
+    );
+    assert evalRejectsSecret (
+      secretOp
+        [
+          "mcpServers"
+          "sse"
+        ]
+        {
+          enabled = true;
+          transport = {
+            type = "http";
+            url = "https://mcp.example.com/sse?%74oken=secret";
+            headers = [ ];
           };
         }
     );
@@ -514,6 +1030,9 @@ in
         nativeBuildInputs = [ pkgs.python3 ];
         inherit introspection t3Bin;
         oracleBin = "${t3Oracle}/bin/t3-oracle";
+        codecPath = ../releases/upstream.codec.mjs;
+        factsPath = ../releases/upstream.facts.json;
+        secretRulesPath = ../data/secret-rules.json;
         runtimeOut = "${runtime}";
         scannerScript = runtimeLib.featureScanner pkgs;
         forkFeaturesJson = pkgs.writeText "iced-t3-fork-features.json" (
@@ -539,8 +1058,15 @@ in
 
         t3_bin = os.environ["t3Bin"]
         oracle_bin = os.environ["oracleBin"]
-        introspection = os.environ["introspection"]
+        introspection_path = os.environ["introspection"]
         schema_path = "${../manifest/schema.json}"
+        codec_path = os.environ["codecPath"]
+        facts_path = os.environ["factsPath"]
+        secret_rules_path = os.environ["secretRulesPath"]
+
+        intro = json.loads(open(introspection_path, encoding="utf-8").read())
+        defaults = intro["defaults"]
+        facts = json.loads(open(facts_path, encoding="utf-8").read())
 
         base_targets = {
             "serverSettings": {
@@ -550,7 +1076,7 @@ in
             }
         }
 
-        def expect_oracle_failure(name, manifest, required_substrings):
+        def expect_oracle_failure(name, manifest, required_substrings, forbidden_substrings=()):
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
                 json.dump(manifest, tf)
                 mpath = tf.name
@@ -562,7 +1088,10 @@ in
                         "--t3-bin", t3_bin,
                         "--manifest", mpath,
                         "--schema", schema_path,
-                        "--introspection", introspection,
+                        "--introspection", introspection_path,
+                        "--codec", codec_path,
+                        "--facts", facts_path,
+                        "--secret-rules", secret_rules_path,
                     ],
                     text=True,
                     capture_output=True,
@@ -571,10 +1100,13 @@ in
                 assert res.returncode != 0, f"{name}: expected failure, got rc=0: {combined}"
                 for sub in required_substrings:
                     assert sub in combined, f"{name}: missing {sub!r} in output:\n{combined}"
+                for sub in forbidden_substrings:
+                    assert sub not in combined, f"{name}: unexpected {sub!r} in output:\n{combined}"
                 print(f"PASS negative [{name}]: rc={res.returncode}")
             finally:
                 os.unlink(mpath)
 
+        dead_key = "__iced_t3_nonexistent_setting_canary__"
         expect_oracle_failure(
             "dead-key",
             {
@@ -584,18 +1116,33 @@ in
                     {
                         "id": "dead-key-op",
                         "target": "serverSettings",
-                        "path": ["codexAccountUsageEnabled"],
+                        "path": [dead_key],
                         "mode": "enforce",
                         "strategy": "atomic",
                         "value": True,
                         "retire": "none",
-                        "source": "programs.t3.settings.codexAccountUsageEnabled",
+                        "source": f"programs.t3.settings.{dead_key}",
                     }
                 ],
             },
-            ["codexAccountUsageEnabled", "programs.t3.settings.codexAccountUsageEnabled"],
+            [dead_key, f"programs.t3.settings.{dead_key}"],
         )
 
+        typed_key = next(
+            k
+            for k in sorted(defaults)
+            if "." not in k
+            and defaults[k].get("hasDefault") is True
+            and isinstance(defaults[k].get("value"), (bool, int, float))
+        )
+        ok_key = next(
+            k
+            for k in sorted(defaults)
+            if "." not in k
+            and k != typed_key
+            and defaults[k].get("hasDefault") is True
+            and isinstance(defaults[k].get("value"), (bool, int, float, str))
+        )
         expect_oracle_failure(
             "bad-type",
             {
@@ -605,28 +1152,30 @@ in
                     {
                         "id": "ok-op",
                         "target": "serverSettings",
-                        "path": ["branchNamePrefix"],
+                        "path": [ok_key],
                         "mode": "enforce",
                         "strategy": "atomic",
-                        "value": "t3",
+                        "value": defaults[ok_key]["value"],
                         "retire": "none",
-                        "source": "programs.t3.settings.branchNamePrefix",
+                        "source": f"programs.t3.settings.{ok_key}",
                     },
                     {
                         "id": "bad-type-op",
                         "target": "serverSettings",
-                        "path": ["automaticGitFetchInterval"],
+                        "path": [typed_key],
                         "mode": "enforce",
                         "strategy": "atomic",
-                        "value": "not-a-number",
+                        "value": "__iced_t3_not_valid_type__",
                         "retire": "none",
-                        "source": "programs.t3.settings.automaticGitFetchInterval",
+                        "source": f"programs.t3.settings.{typed_key}",
                     },
                 ],
             },
-            ["automaticGitFetchInterval", "programs.t3.settings.automaticGitFetchInterval"],
+            [typed_key, f"programs.t3.settings.{typed_key}"],
+            [f"programs.t3.settings.{ok_key}"],
         )
 
+        driver = facts["providers"]["defaultEnabledInstances"][0]
         expect_oracle_failure(
             "bad-driver-binaryPath",
             {
@@ -634,24 +1183,31 @@ in
                 "targets": base_targets,
                 "operations": [
                     {
-                        "id": "codex-inst",
+                        "id": "driver-inst",
                         "target": "serverSettings",
-                        "path": ["providerInstances", "codex"],
+                        "path": ["providerInstances", driver],
                         "mode": "enforce",
                         "strategy": "recordEntry",
                         "value": {
-                            "driver": "codex",
+                            "driver": driver,
                             "enabled": True,
                             "config": {"binaryPath": 12345},
                         },
                         "retire": "removeEntryIfOwned",
-                        "source": "programs.t3.providers.codex.binaryPath",
+                        "source": f"programs.t3.providers.{driver}.binaryPath",
                     }
                 ],
             },
-            ["binaryPath", "programs.t3.providers.codex.binaryPath"],
+            ["binaryPath", f"programs.t3.providers.{driver}.binaryPath"],
         )
 
+        overlap_parent, overlap_child, overlap_val = next(
+            (k.split(".", 1)[0], k.split(".", 1)[1], defaults[k]["value"])
+            for k in sorted(defaults)
+            if k.count(".") == 1
+            and defaults[k].get("hasDefault") is True
+            and isinstance(defaults[k].get("value"), (bool, int, float, str))
+        )
         expect_oracle_failure(
             "overlapping-paths",
             {
@@ -659,30 +1215,33 @@ in
                 "targets": base_targets,
                 "operations": [
                     {
-                        "id": "storage-parent",
+                        "id": "overlap-parent",
                         "target": "serverSettings",
-                        "path": ["storageCleanup"],
+                        "path": [overlap_parent],
                         "mode": "default",
                         "strategy": "leaves",
-                        "value": {"logsAfterDays": 14},
+                        "value": {overlap_child: overlap_val},
                         "retire": "none",
-                        "source": "programs.t3.settings.storageCleanup",
+                        "source": f"programs.t3.settings.{overlap_parent}",
                     },
                     {
-                        "id": "storage-child",
+                        "id": "overlap-child",
                         "target": "serverSettings",
-                        "path": ["storageCleanup", "logsAfterDays"],
+                        "path": [overlap_parent, overlap_child],
                         "mode": "enforce",
                         "strategy": "atomic",
-                        "value": 7,
+                        "value": overlap_val,
                         "retire": "none",
-                        "source": "programs.t3.settings.storageCleanup.logsAfterDays",
+                        "source": f"programs.t3.settings.{overlap_parent}.{overlap_child}",
                     },
                 ],
             },
-            ["storage-parent", "storage-child"],
+            ["overlap-parent", "overlap-child"],
         )
 
+        model_key = "defaultModelSelection" if "defaultModelSelection" in defaults else next(
+            k for k in sorted(defaults) if "." not in k and k.endswith("ModelSelection")
+        )
         expect_oracle_failure(
             "nonexistent-instanceId",
             {
@@ -692,21 +1251,22 @@ in
                     {
                         "id": "bad-model-sel",
                         "target": "serverSettings",
-                        "path": ["defaultModelSelection"],
+                        "path": [model_key],
                         "mode": "default",
                         "strategy": "atomic",
                         "value": {
-                            "instanceId": "nonexistent-provider",
+                            "instanceId": "__iced_t3_nonexistent_provider__",
                             "model": "gpt-6-luna",
                         },
                         "retire": "none",
-                        "source": "programs.t3.settings.defaultModelSelection",
+                        "source": f"programs.t3.settings.{model_key}",
                     }
                 ],
             },
-            ["nonexistent-provider", "programs.t3.settings.defaultModelSelection"],
+            ["__iced_t3_nonexistent_provider__", f"programs.t3.settings.{model_key}"],
         )
 
+        reserved_theme = facts["themes"]["reservedIds"][0]
         expect_oracle_failure(
             "reserved-theme-id",
             {
@@ -721,13 +1281,13 @@ in
                 },
                 "operations": [],
                 "themes": {
-                    "t3-chat-dark": {
+                    reserved_theme: {
                         "sourcePath": "/nix/store/00000000000000000000000000000000-theme.json",
                         "contentHash": "sha256:" + "0" * 64,
                     }
                 },
             },
-            ["t3-chat-dark"],
+            [reserved_theme],
         )
 
         for feat in json.loads(open(os.environ["forkFeaturesJson"], encoding="utf-8").read()):

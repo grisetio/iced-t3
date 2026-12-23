@@ -1,5 +1,25 @@
 {
   "nodes": {
+    "blood-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798020037,
+        "narHash": "sha256-jAhJ7eL8eor4ct/VZTVTs+GCKoHs61aPZhB7YBVpTuQ=",
+        "owner": "grisetio",
+        "repo": "blood-nix",
+        "rev": "c7a54303da3b939583faf8ef16254fdbec20fdc0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "grisetio",
+        "repo": "blood-nix",
+        "type": "github"
+      }
+    },
     "home-manager": {
       "inputs": {
         "nixpkgs": [
@@ -38,6 +58,7 @@
     },
     "root": {
       "inputs": {
+        "blood-nix": "blood-nix",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs"
       }

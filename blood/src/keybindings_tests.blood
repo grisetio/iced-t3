@@ -1,0 +1,36 @@
+namespace keybindings
+
+priv fn identity_of(text: str) -> str {
+    let rule: json.Value = json.parse(text, "test") catch { errors.Error { .. } => return "unreadable" }
+    identity(rule) ?? "invalid"
+}
+
+test "the same shortcut has one identity however it is written" {
+    let plain: str = identity_of(r#"{"key": "mod+shift+k", "command": "x", "when": "a && b"}"#)
+    assert plain == r#"["x",["mod+shift+k"],"a && b"]"#
+    assert identity_of(r#"{"command": " x ", "key": " Shift+MOD+K ", "when": " a  &&\tb "}"#) == plain
+    assert identity_of(r#"{"key": "mod+shift+k", "command": "x"}"#) != plain
+    assert identity_of(r#"{"key": "mod+k mod+s", "command": "x"}"#) != identity_of(r#"{"key": "mod+s mod+k", "command": "x"}"#)
+    assert identity_of(r#"{"key": "ctrl++", "command": "x"}"#) != identity_of(r#"{"key": "ctrl", "command": "x"}"#)
+    for bad in [r#"{"key": "", "command": "x"}"#, r#"{"key": 1, "command": "x"}"#, r#"{"key": "k"}"#, "[]", r#"{"key": "k", "command": "x", "when": 1}"#] {
+        assert identity_of(bad) == "invalid"
+    }
+}
+
+test "declared rules are checked for shape, count and duplicates" {
+    let good: str = r#"[{"key": "mod+k", "command": "x"}, {"key": "mod+k", "command": "y"}]"#
+    check_rules(json.parse(good, "test")?, "rules")?
+    for bad in [
+        "{}",
+        r#"[{"key": "mod+k"}]"#,
+        r#"[{"key": "mod+k", "command": ""}]"#,
+        r#"[{"key": "mod+k", "command": "x", "when": ""}]"#,
+        r#"[{"key": "mod+k", "command": "x", "extra": 1}]"#,
+        r#"[{"key": "shift+mod+k", "command": "x"}, {"key": "MOD+Shift+K", "command": "x"}]"#,
+    ] {
+        assert (try check_rules(json.parse(bad, "test")?, "rules")).is_err()
+    }
+    let many: Vec<json.Value> = []
+    for i in 0..MAX_RULES + 1 { many.push(json.parse(r#"{"key": "k", "command": "c@N@"}"#.replace("@N@", "$i"), "test")?) }
+    assert (try check_rules(.List(many), "rules")).is_err()
+}

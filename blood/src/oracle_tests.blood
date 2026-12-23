@@ -1,0 +1,329 @@
+namespace oracle
+
+const SEA: str = r##"{"name":"Sea","appearance":"dark","canvas":"#012","accent":"#345"}"##
+
+priv fn ask(base: str, line: str, extra: [(str, str)]) -> reconcile_cli.Outcome needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(sandbox.environment(base, extra)?) } { run(sandbox.words(line.replace("@BASE@", base))) }
+}
+
+priv fn compile_raw(base: str, raw: str, more: str) -> str needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+    sandbox.put("$base/raw.json", raw)?
+    let _ = (try std.os.unlink("$base/out.json")).ok()
+    let outcome: reconcile_cli.Outcome = ask(base, "compile --t3-bin @BASE@/bin/t3 --manifest @BASE@/raw.json --output @BASE@/out.json$more", [])?
+    if outcome.code == 0 && outcome.err == "" && outcome.out == "" { return "ok" }
+    "${outcome.code} ${outcome.err}"
+}
+
+priv fn compiled(base: str, path: str) -> str needs { std.sys.Fs } { sandbox.at(sandbox.parsed(sandbox.text_of("$base/out.json")), path) }
+
+test "introspect reports every default of the selected runtime" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-introspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let shown: reconcile_cli.Outcome = ask(base, "introspect --t3-bin @BASE@/bin/t3 --facts @BASE@/facts.json --codec @BASE@/codec.mjs", [])?
+        assert shown.code == 0 && shown.err == ""
+        let document: json.Value = sandbox.parsed(shown.out)
+        assert sandbox.at(document, "schemaVersion") == "1" && sandbox.at(document, "runtimeVersion") == "\"9.8.7\""
+        assert sandbox.at(document, "settingCount") == "14"
+        assert sandbox.at(document, "defaults/locale") == r#"{"hasDefault":false}"#
+        assert sandbox.at(document, "defaults/panel.side") == r#"{"hasDefault":true,"value":"left"}"#
+        assert ask(base, "introspect --t3-bin t3 --output @BASE@/seen.json", [])?.out == ""
+        assert sandbox.text_of("$base/seen.json") == shown.out
+        for case in [
+            ("echo 'broken'", "t3-oracle: t3 policy settings line 1: malformed setting, expected ' = '\n"),
+            ("echo 'a = {'", "t3-oracle: t3 policy settings line 1: invalid JSON at byte 1: expected an object key\n"),
+            ("echo 'a = 1'; echo 'a = 2'", "t3-oracle: t3 policy settings line 2: duplicate setting a\n"),
+            ("echo 'token = \"hunter2hunter2\"'", "t3-oracle: t3 policy settings line 1: plaintext secret forbidden at token\n"),
+            ("exit 3", "t3-oracle: t3 policy settings exited 3\n"),
+            ("true", "t3-oracle: t3 policy settings returned no settings\n"),
+        ] {
+            sandbox.script("$base/bin/odd", "#!/bin/sh\nif [ \"$$1\" = --version ]; then echo 1.2.3; exit 0; fi\n${case.0}\n")?
+            let refused: reconcile_cli.Outcome = ask(base, "introspect --t3-bin @BASE@/bin/odd", [])?
+            assert refused.code == 1 && refused.out == ""
+            assert refused.err == case.1
+        }
+        sandbox.script("$base/bin/odd", "#!/bin/sh\necho latest\n")?
+        assert ask(base, "introspect --t3-bin @BASE@/bin/odd", [])?.err == "t3-oracle: unexpected t3 --version format\n"
+        assert ask(base, "introspect --t3-bin @BASE@/bin/none", [])?.code == 1
+        assert std.sys.Fs.list("$base/tmp")?.is_empty()
+    }
+}
+
+test "usage errors exit 2 and help exits 0" {
+    provide { std.sys.Host, std.os.Libc } {
+        for line in ["", "nothing", "introspect", "validate --t3-bin x", "compile --t3-bin x --manifest y", "validate --t3-bin x --manifest y --output z", "introspect --t3-bin x --manifest y", "introspect --t3-bin"] {
+            let outcome: reconcile_cli.Outcome = ask("/nowhere", line, [])?
+            assert "$line ${outcome.code}" == "$line 2"
+            assert outcome.err.contains("usage: t3-oracle") && outcome.err.contains("t3-oracle: error: ")
+        }
+        for line in ["--help", "introspect -h", "validate --help", "compile --help"] { assert ask("/nowhere", line, [])?.code == 0 }
+    }
+}
+
+test "compile enriches a version 2 manifest" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-compile")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let image: str = sandbox.image(base, "sea.png", sandbox.png("pixels"))?
+        let raw: str = sandbox.raw(base, 2, [
+            sandbox.op("serverSettings", "autoArchive", "default", "atomic", "false"),
+            sandbox.op("serverSettings", "panel", "default", "atomic", r#"{"size":9,"side":"left"}"#),
+            sandbox.op("serverSettings", "backgroundActivity", "default", "leaves", r#"{"enabled":true,"limit":5}"#),
+            sandbox.op("clientSettings", "diffLayout", "default", "atomic", "\"split\""),
+            sandbox.op("clientSettings", "glass", "enforce", "leaves", r#"{"blur":9}"#),
+            sandbox.op("desktopSettings", "autoUpdate", "default", "atomic", "false"),
+        ], sandbox.theme(base, "sea", SEA, image)?)
+        sandbox.answer(base, [[], []])?
+        assert compile_raw(base, raw, " --check-theme-files --facts @BASE@/facts.json --codec @BASE@/codec.mjs")? == "ok"
+        assert compiled(base, "schemaVersion") == "2" && compiled(base, "runtimeVersion") == "\"9.8.7\""
+        assert compiled(base, "operations/0/expectedPersistedForms") == r#"[false,{"__iced_t3_absent__":true}]"#
+        assert compiled(base, "operations/1/expectedPersistedForms") == r#"[{"side":"left","size":9},{"size":9}]"#
+        assert compiled(base, "operations/2/leafUnits/0") == r#"{"expectedPersistedForms":[true,{"__iced_t3_absent__":true}],"path":["backgroundActivity","enabled"],"value":true}"#
+        assert compiled(base, "operations/2/leafUnits/1") == r#"{"expectedPersistedForms":[5],"path":["backgroundActivity","limit"],"value":5}"#
+        assert compiled(base, "operations/3/expectedPersistedForms") == r#"["split"]"#
+        assert compiled(base, "operations/3/unsetForms") == r#"["stacked"]"#
+        assert compiled(base, "operations/4/leafUnits/0/unsetForms") == "[4]"
+        assert compiled(base, "operations/5/unsetForms") == "absent"
+        assert compiled(base, "nullableAncestors") == r#"{"serverSettings":[["nap"],["backgroundActivity","limit"],["backgroundActivity.limit"]]}"#
+        assert compiled(base, "capabilities") == r#"{"serverClientSettingsSync":"unsupported"}"#
+        assert compiled(base, "themes/sea/mode") == "\"enforce\"" && compiled(base, "themes/sea/retire") == "\"removeFile\""
+        assert compiled(base, "themes/sea/background/sizeBytes") == "14"
+        assert sandbox.at(sandbox.asked(base), "0") == r#"{"kind":"validate-client","payload":{"diffLayout":"split","glass":{"blur":9}},"strict":true}"#
+        assert sandbox.at(sandbox.asked(base), "1") == r#"{"kind":"validate-desktop","payload":{"autoUpdate":false},"strict":true}"#
+        assert std.sys.Fs.list("$base/tmp")?.is_empty()
+    }
+}
+
+test "a version 1 manifest keeps its version 1 shape" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-v1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let raw: str = sandbox.raw(base, 1, [sandbox.op("clientSettings", "diffLayout", "default", "atomic", "\"split\"")], "")
+        sandbox.answer(base, [[]])?
+        assert compile_raw(base, raw, " --facts @BASE@/facts.json --codec @BASE@/codec.mjs")? == "ok"
+        assert compiled(base, "schemaVersion") == "1"
+        for key in ["capabilities", "nullableAncestors", "operations/0/unsetForms"] { assert compiled(base, key) == "absent" }
+        let old: str = sandbox.raw(base, 1, [sandbox.op("clientSettings", "diffLayout", "default", "atomic", "\"unified\"")], "")
+        assert compile_raw(base, old, "")? == "ok"
+    }
+}
+
+test "client settings sync needs matching facts and the runtime marker" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-sync")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let raw: str = sandbox.raw(base, 2, [], "")
+        let source: str = sandbox.text_of("$base/bin/t3")
+        let sync: str = "capabilities/serverClientSettingsSync"
+        assert compile_raw(base, raw, "")? == "ok" && compiled(base, sync) == "\"unknown\""
+        sandbox.put("$base/newer.json", sandbox.FACTS.replace("\"runtimeVersion\": \"9.8.7\"", "\"runtimeVersion\": \"9.8.8\""))?
+        assert compile_raw(base, raw, " --facts @BASE@/newer.json")? == "ok" && compiled(base, sync) == "\"unknown\""
+        sandbox.put("$base/synced.json", sandbox.FACTS.replace("Sync\": false", "Sync\": true"))?
+        assert compile_raw(base, raw, " --facts @BASE@/synced.json")? == "ok" && compiled(base, sync) == "\"unknown\""
+        sandbox.script("$base/bin/t3", "$source\n: clientSettingsUpdated\n")?
+        assert compile_raw(base, raw, " --facts @BASE@/synced.json")? == "ok" && compiled(base, sync) == "\"supported\""
+        assert compile_raw(base, raw, " --facts @BASE@/facts.json")? == "ok" && compiled(base, sync) == "\"unknown\""
+    }
+}
+
+test "the oracle explains why it refuses a manifest" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-refuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let server: str = "serverSettings"
+        let selection: str = r#"{"instanceId":"work","model":"m"}"#
+        for case in [
+            (sandbox.op(server, "nope", "default", "atomic", "1"), "source=programs.t3.settings.default.nope: setting root 'nope' is not present in t3 policy settings for runtime 9.8.7"),
+            (sandbox.op(server, "locale", "enforce", "atomic", "\"refused\""), "[locale] source=programs.t3.settings.enforce.locale (policy locale): ManagedPolicyFileError: \"refused\" is not allowed\n"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"enabled":true}"#), "providerInstances.work: explicit non-empty driver required"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"codex","config":{"autoCompactWindow":5}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string"),
+            (sandbox.op(server, "defaultModelSelection", "default", "atomic", selection), "undeclared instanceId work"),
+            (sandbox.op(server, "defaultModelSelection", "default", "leaves", selection), "ModelSelection requires atomic strategy"),
+            ("${sandbox.op(server, "defaultModelSelection", "default", "atomic", selection)},${sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"cursor"}"#)}", "disabled instanceId work (driver 'cursor' requires explicit enabled=true if not enabled by default)"),
+            (sandbox.op(server, "providerModelPreferences/work", "default", "atomic", r#"{"hiddenModels":[],"modelOrder":[]}"#), "manage providerModelPreferences.<id> with recordEntry"),
+            (sandbox.op("clientSettings", "voice", "default", "atomic", r#"{"apiKey":"hunter2hunter2"}"#), "source=programs.t3.clientSettings.default.voice: plaintext secret forbidden at voice.apiKey"),
+            (sandbox.op("clientSettings", "confirmThreadDelete", "default", "atomic", "1"), "expected boolean"),
+            (sandbox.op("desktopSettings", "customFrontend", "enforce", "atomic", r#"{"directory":"/srv"}"#), "customFrontend must not use enforce mode"),
+            (sandbox.op("desktopSettings", "customFrontend", "default", "atomic", r#"{"directory":"srv"}"#), "customFrontend.directory must be an absolute path"),
+            (sandbox.op("keybindings", "", "default", "keybindingRules", r#"[{"key":"ctrl+","command":"thread.new"}]"#), "invalid shortcut"),
+            ("${sandbox.op(server, "panel", "default", "atomic", "{}")},${sandbox.op(server, "panel/size", "default", "atomic", "1")}", "overlap"),
+        ] {
+            let refused: str = compile_raw(base, sandbox.raw(base, 2, [case.0.clone()], ""), "")?
+            assert refused.starts_with("1 t3-oracle: ")
+            assert sandbox.mention(refused, case.1) == case.1
+            assert !refused.contains("hunter2")
+            assert sandbox.text_of("$base/out.json") == "absent"
+        }
+        assert compile_raw(base, "[]", "")?.contains("manifest: expected an object")
+        assert compile_raw(base, sandbox.raw(base, 3, [], ""), "")?.contains("unsupported manifest schemaVersion (expected 1 or 2)")
+        assert compile_raw(base, sandbox.raw(base, 2, [], "").replace("\"migrations\":[]", "\"extra\":1"), "")?.contains("extra")
+    }
+}
+
+test "the policy check folds the companion setting and blames one group" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-policy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let server: str = "serverSettings"
+        let raw: str = sandbox.raw(base, 2, [
+            sandbox.op(server, "storageCleanup/worktreeAgeDays", "enforce", "atomic", "7"),
+            sandbox.op(server, "worktreeCleanup", "enforce", "atomic", r#"{"enabled":true}"#),
+            sandbox.op(server, "providerModelPreferences/a", "default", "recordEntry", r#"{"hiddenModels":[],"modelOrder":["x"]}"#),
+            sandbox.op(server, "providerModelPreferences/b", "default", "recordEntry", r#"{"hiddenModels":["y"],"modelOrder":[]}"#),
+        ], "")
+        let ops: Vec<operations.Op> = operations.read_all(sandbox.parsed(raw))?
+        let drivers: server_policy.Drivers = server_policy.drivers(.None)
+        assert drivers.disabled_by_default.contains("cursor")
+        let groups: Vec<server_policy.Group> = server_policy.groups(ops, drivers)?
+        let document: json.Value = server_policy.document(groups, .Null)
+        assert sandbox.at(document, "settings/storageCleanup.worktreeAgeDays") == r#"{"locked":true,"value":7}"#
+        assert sandbox.at(document, "settings/worktreeCleanup/value") == r#"{"enabled":true}"#
+        assert sandbox.at(document, "settings/providerModelPreferences/value") == r#"{"a":{"hiddenModels":[],"modelOrder":["x"]},"b":{"hiddenModels":["y"],"modelOrder":[]}}"#
+        let alone: json.Value = server_policy.document([groups[0].clone()], sandbox.parsed(r#"{"enabled":true}"#))
+        assert sandbox.at(alone, "settings/worktreeCleanup/value") == r#"{"enabled":true}"#
+        assert compile_raw(base, raw, "")? == "ok"
+        let mixed: str = compile_raw(base, sandbox.raw(base, 2, [
+            sandbox.op(server, "autoArchive", "enforce", "atomic", "true"),
+            sandbox.op(server, "locale", "enforce", "atomic", "\"refused\""),
+        ], ""), "")?
+        assert mixed.contains("operation serverSettings.locale") && !mixed.contains("autoArchive") && !mixed.contains("policy.js")
+    }
+}
+
+test "the codec sees every surface once and its complaints name their owner" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-codec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let styled: str = SEA.replace("}", ",\"css\":\"@import 'x'\"}")
+        let raw: str = sandbox.raw(base, 2, [
+            sandbox.op("clientSettings", "diffLayout", "default", "atomic", "\"unified\""),
+            sandbox.op("clientSettings", "zzz", "default", "atomic", "1"),
+            sandbox.op("desktopSettings", "autoUpdate", "default", "atomic", "3"),
+            sandbox.op("keybindings", "", "default", "keybindingRules", r#"[{"key":"ctrl+k","command":"nope"}]"#),
+        ], sandbox.theme(base, "sea", styled, "")?)
+        let flags: str = " --check-theme-files --facts @BASE@/facts.json --codec @BASE@/codec.mjs"
+        sandbox.answer(base, [["diffLayout: expected \"stacked\" | \"split\"", "unknown client setting key: zzz"], ["autoUpdate: expected a boolean"], ["[0].command: unknown"], ["remote file loading is forbidden"]])?
+        let refused: str = compile_raw(base, raw, flags)?
+        for line in [
+            "source=programs.t3.clientSettings.default.diffLayout: diffLayout: expected \"stacked\" | \"split\"",
+            "source=programs.t3.clientSettings.default.zzz: unknown client setting key: zzz",
+            "source=programs.t3.desktopSettings.default.autoUpdate: autoUpdate: expected a boolean",
+            "[0].command: unknown",
+            "themes.sea: remote file loading is forbidden",
+        ] { assert sandbox.mention(refused, line) == line }
+        let kinds: Vec<str> = [sandbox.at(sandbox.asked(base), "$i/kind") for i in 0..5]
+        assert std.text.join(kinds, " ") == "\"validate-client\" \"validate-desktop\" \"validate-keybindings\" \"validate-theme-css\" absent"
+        sandbox.answer(base, [[], [], [], []])?
+        assert compile_raw(base, raw, "$flags --allow-unknown-client-keys")? == "ok"
+        assert sandbox.at(sandbox.asked(base), "0/strict") == "false" && sandbox.at(sandbox.asked(base), "1/strict") == "true"
+        sandbox.answer(base, [[]])?
+        assert compile_raw(base, raw, flags)?.contains("the settings codec exited 0 without a usable report")
+        sandbox.put("$base/codec.mjs", "oops\n")?
+        assert compile_raw(base, raw, flags)?.contains("without a usable report")
+        std.os.unlink("$base/bin/node")?
+        assert compile_raw(base, raw, flags)?.contains("the settings codec needs node on PATH")
+        let plain: str = sandbox.raw(base, 2, [sandbox.op("serverSettings", "autoArchive", "default", "atomic", "true")], "")
+        assert compile_raw(base, plain, flags)? == "ok"
+    }
+}
+
+test "theme files and backgrounds are verified byte for byte" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-assets")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        sandbox.answer(base, [])?
+        let flags: str = " --check-theme-files --facts @BASE@/facts.json --codec @BASE@/codec.mjs"
+        let good: str = sandbox.image(base, "sea.png", sandbox.png("x"))?
+        for case in [
+            (sandbox.theme(base, "nord", SEA, "")?, "themes.nord: reserved theme ID"),
+            (sandbox.theme(base, "sea", SEA, "")?.replace(sandbox.hash(SEA), sandbox.hash("other")), "themes.sea: SHA-256 hash mismatch"),
+            (sandbox.theme(base, "bad", SEA.replace("Sea", "broken"), "")?, "themes.bad: ThemeFileInvalidError: this theme is broken"),
+            (sandbox.theme(base, "none", SEA.replace("dark", "dim"), "")?, "themes.none: invalid appearance"),
+            (sandbox.theme(base, "sea", SEA, sandbox.image(base, "fake.png", [1, 2, 3])?)?, "themes.sea.background: the file content is not a png image"),
+            (sandbox.theme(base, "sea", SEA, sandbox.image(base, "empty.png", [])?)?, "themes.sea.background: background size 0 is outside 1..16777216 bytes"),
+            (sandbox.theme(base, "sea", SEA, good.replace("sea.png\"", "gone.png\""))?, "themes.sea.background: missing background image"),
+            (sandbox.theme(base, "sea", SEA, good.replace("\"extension\":\"png\"", "\"extension\":\"gif\""))?, "themes.sea"),
+            (sandbox.theme(base, "sea", SEA, good.replace("\"extension\"", "\"sizeBytes\":2,\"extension\""))?, "themes.sea.background: sizeBytes does not match the file"),
+        ] {
+            let refused: str = compile_raw(base, sandbox.raw(base, 2, [], case.0), flags)?
+            assert sandbox.mention(refused, case.1) == case.1
+        }
+        std.sys.Fs.symlink("$base/source/sea.png", "$base/source/link.png")?
+        assert compile_raw(base, sandbox.raw(base, 2, [], sandbox.theme(base, "sea", SEA, good.replace("sea.png\"", "link.png\""))?), flags)?.contains("must be a regular file")
+        assert compile_raw(base, sandbox.raw(base, 2, [], sandbox.theme(base, "sea", SEA, good)?), flags)? == "ok"
+        let crowd: Vec<str> = [sandbox.theme(base, "t$i", SEA, "")? for i in 0..33]
+        assert compile_raw(base, sandbox.raw(base, 2, [], std.text.join(crowd, ",")), flags)?.contains("at most 32 entries")
+    }
+}
+
+test "a custom frontend must be a plain directory with its own index" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-frontend")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = std.path.resolve(tmp.path())?
+        sandbox.install(base)?
+        sandbox.put("$base/good/index.html", "x")?
+        std.os.mkdir_all("$base/hollow")?
+        std.os.mkdir_all("$base/escape")?
+        std.sys.Fs.symlink("$base/good", "$base/alias")?
+        std.sys.Fs.symlink("$base/good/index.html", "$base/escape/index.html")?
+        for case in [
+            ("good", "ok"),
+            ("later", "ok"),
+            ("hollow", "customFrontend.directory has no index.html"),
+            ("alias", "customFrontend.directory must be a real path without symbolic links"),
+            ("escape", "customFrontend index.html resolves outside its directory"),
+        ] {
+            let raw: str = sandbox.raw(base, 2, [sandbox.op("desktopSettings", "customFrontend", "default", "atomic", "{\"directory\":\"$base/${case.0}\"}")], "")
+            assert sandbox.mention(compile_raw(base, raw, "")?, case.1) == case.1
+        }
+    }
+}
+
+test "catalog, codec and rules default to the wrapper environment" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let line: str = "validate --t3-bin @BASE@/bin/t3 --manifest @BASE@/raw.json"
+        sandbox.put("$base/raw.json", sandbox.raw(base, 2, [sandbox.op("clientSettings", "diffLayout", "default", "atomic", "\"split\"")], ""))?
+        sandbox.answer(base, [["diffLayout: no"]])?
+        assert ask(base, line, [])?.code == 0
+        let extra: [(str, str); 2] = [("ICED_T3_CODEC", "$base/codec.mjs"), ("ICED_T3_FACTS", "$base/facts.json")]
+        assert ask(base, line, extra)?.err.contains("diffLayout: no")
+        sandbox.answer(base, [[]])?
+        assert ask(base, "$line --facts @BASE@/facts.json", extra)?.code == 0
+        assert sandbox.at(sandbox.asked(base), "0/strict") == "true"
+        assert ask(base, line, [("ICED_T3_FACTS", "$base/raw.json")])?.err.contains("unsupported facts schemaVersion")
+        assert ask(base, line, [("ICED_T3_SECRET_RULES", "$base/raw.json")])?.code == 1
+        sandbox.put("$base/cache.json", ask(base, "introspect --t3-bin t3", [])?.out)?
+        assert ask(base, "$line --introspection @BASE@/cache.json", [])?.code == 0
+        sandbox.put("$base/cache.json", sandbox.text_of("$base/cache.json").replace("9.8.7", "9.8.6"))?
+        assert ask(base, "$line --introspection @BASE@/cache.json", [])?.err.contains("introspection cache version 9.8.6 does not match selected T3 runtime 9.8.7")
+    }
+}

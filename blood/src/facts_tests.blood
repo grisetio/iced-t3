@@ -1,0 +1,65 @@
+namespace facts
+
+priv fn known() -> Facts fails { errors.Error } { read(sandbox.parsed(sandbox.FACTS), "facts")? }
+
+test "facts report wrong types, ranges and unknown keys" {
+    let catalog: Facts = known()?
+    assert catalog.problems("clientSettings", sandbox.parsed(r#"{"confirmThreadDelete":false,"diffLayout":"split","fontSizeCode":8,"glass":{},"favorites":[]}"#)).is_empty()
+    for case in [
+        (r#"{"confirmThreadDelete":1}"#, "confirmThreadDelete: expected boolean"),
+        (r#"{"diffLayout":"unified"}"#, r#"diffLayout: expected enum ["stacked", "split"]"#),
+        (r#"{"fontSizeCode":33}"#, "fontSizeCode: expected integer in 8..32"),
+        (r#"{"fontSizeCode":12.5}"#, "fontSizeCode: expected integer in 8..32"),
+        (r#"{"favorites":{}}"#, "favorites: expected array"),
+        (r#"{"zebra":1}"#, "unknown setting key: zebra"),
+        ("[]", "expected a JSON object"),
+    ] { assert std.text.join(catalog.problems("clientSettings", sandbox.parsed(case.0)), "; ") == case.1 }
+    assert catalog.problems("desktopSettings", sandbox.parsed(r#"{"customFrontend":null}"#)).is_empty()
+    assert catalog.default_of("clientSettings", "fontSizeCode") is .Some(size) && json.canonical(size) == "12"
+    assert catalog.default_of("clientSettings", "zebra") is .None && catalog.default_of("nothing", "x") is .None
+}
+
+test "facts accept known and dynamic commands with one chord" {
+    let catalog: Facts = known()?
+    assert catalog.rule_problems(sandbox.parsed(r#"[{"key":"ctrl+k","command":"thread.new"},{"key":"ctrl+j","command":"script.build-2.run"}]"#)).is_empty()
+    for case in [
+        (r#"[{"key":"ctrl+k","command":"palette.open"}]"#, "[0]: unknown command palette.open"),
+        (r#"[{"key":"ctrl+k","command":"script.UP.run"}]"#, "[0]: unknown command script.UP.run"),
+        (r#"[{"key":"ctrl+k","command":"script..run"}]"#, "[0]: unknown command script..run"),
+        (r#"[{"key":"ctrl+k","command":"script.aaaaaaaaaaaaaaaaaaaaaaaaa.run"}]"#, "[0]: unknown command script.aaaaaaaaaaaaaaaaaaaaaaaaa.run"),
+        (r#"[{"key":"ctrl+","command":"thread.new"}]"#, "[0]: invalid shortcut"),
+        ("{}", "expected an array of keybinding rules"),
+    ] { assert std.text.join(catalog.rule_problems(sandbox.parsed(case.0)), "; ") == case.1 }
+}
+
+test "facts with a missing or malformed section are refused" {
+    for case in [
+        ("\"schemaVersion\": 1", "\"schemaVersion\": 2"),
+        ("\"runtimeVersion\": \"9.8.7\"", "\"runtimeVersion\": \"\""),
+        ("\"clientSettings\"", "\"client\""),
+        ("\"reservedIds\": [\"light\", \"nord\"]", "\"reservedIds\": 1"),
+        ("\"maxThemes\": 32", "\"maxThemes\": \"32\""),
+        ("\"defaultDisabledDrivers\"", "\"others\""),
+        ("{\"default\": true, \"type\": \"boolean\"}", "{\"type\": \"boolean\"}"),
+    ] {
+        let text: str = sandbox.FACTS.replace(case.0, case.1)
+        assert text != sandbox.FACTS
+        let refused: bool = (try read(sandbox.parsed(text), "facts")).err() is .Some(_)
+        assert "${case.1} $refused" == "${case.1} true"
+    }
+}
+
+test "the runtime marker is found across a chunk boundary" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-marker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = "${tmp.path()}/runtime"
+        for lead in [0u64, SCAN_CHUNK - 30, SCAN_CHUNK - 10, SCAN_CHUNK - 1, SCAN_CHUNK, SCAN_CHUNK + 5] {
+            sandbox.put(path, "${"x".repeat(lead)}$WIRE_MARKER tail")?
+            assert announces_sync(path)?
+        }
+        sandbox.put(path, "${"x".repeat(SCAN_CHUNK - 5)}clientSettingsUpdate")?
+        assert !announces_sync(path)?
+        assert (try announces_sync("$path.none")).err() is .Some(_)
+    }
+}

@@ -1,0 +1,242 @@
+namespace check
+
+const MAX_BYTES: u64 = 67_108_864
+const CLIENT: str = "clientSettings"
+const DESKTOP: str = "desktopSettings"
+const KEYBINDINGS: str = "keybindings"
+const SIDEBAR: str = "defaultSidebarRowLayout"
+const LEGACY_WRAPPER: str = "settings"
+
+pub struct File {
+    pub kind: str
+    pub path: str
+}
+
+pub struct Request {
+    pub files: Vec<File>
+    pub codec: Option<str>
+    pub catalog: Option<facts.Facts>
+    pub rules: secrets.Rules
+    pub config: inputs.Config
+    pub json: bool
+    pub now_ms: i64
+}
+
+struct Report {
+    file: File
+    problems: Vec<str>
+    notes: Vec<str>
+    leaked: bool
+    health: Option<doctor.Audit>
+}
+
+struct Tools {
+    node: str
+    script: str
+}
+
+pub fn run(request: Request) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+} fails { errors.Error } {
+    let tools: Option<Tools> = find_tools(request.codec)?
+    let reports: Vec<Report> = []
+    for file in request.files {
+        let report: Report = Report { file: file.clone(), problems: [], notes: [], leaked: false, health: .None }
+        try { inspect(request, tools, mut report)? } catch { errors.Error { kind, detail } => {
+            report.leaked = kind is .Security
+            for line in detail.split("\n") { report.problems.push(line.clone()) }
+        } }
+        reports.push(report)
+    }
+    let code: u8 = errors.EXIT_OK
+    for report in reports {
+        if report.leaked { code = errors.exit_code(.Security) } else if !report.problems.is_empty() && code == 0 { code = errors.exit_code(.Validation) }
+    }
+    reconcile_cli.Outcome { code, out: if request.json { json.readable(encode(request, tools, reports, code == 0)) } else { describe(reports) }, err: "", command: [] }
+}
+
+priv fn find_tools(given: Option<str>) -> Option<Tools> needs { std.sys.Env, std.sys.Fs } fails { errors.Error } {
+    let .Some(script) = given else { return .None }
+    if !(process.follow(script) is .Some(stat) && stat.kind is .File) { fail errors.general("cannot find the settings codec at $script (from --codec or ICED_T3_CODEC)") }
+    let .Some(node) = codec.find_runtime() else { fail errors.general("--codec (or ICED_T3_CODEC) needs node on PATH") }
+    .Some(Tools { node, script: script.clone() })
+}
+
+priv fn profile_of(request: Request) -> doctor.Request {
+    doctor.Request {
+        config: request.config.clone(),
+        catalog: request.catalog.clone(),
+        rules: request.rules.clone(),
+        json: request.json,
+        now_ms: request.now_ms,
+    }
+}
+
+priv fn inspect(request: Request, tools: Option<Tools>, mut report: Report) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+} fails { errors.Error } {
+    let path: str = report.file.path.clone()
+    let document: json.Value = json.parse(sys_posix.read_external(path, MAX_BYTES)?, path)?
+    match report.file.kind {
+        "manifest" => inspect_manifest(request, tools, document, mut report)?,
+        "theme" => inspect_theme(request, tools, document, mut report)?,
+        "client" => inspect_settings(request, tools, CLIENT, document, mut report)?,
+        _ => inspect_settings(request, tools, DESKTOP, document, mut report)?,
+    }
+}
+
+priv fn inspect_manifest(request: Request, tools: Option<Tools>, document: json.Value, mut report: Report) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+} fails { errors.Error } {
+    let found: oracle.Examined = oracle.examine(document, request.catalog, request.rules, oracle.Depth { static_types: false, must_exist: true })?
+    let runtime: Option<str> = freeze.text_of(document, "runtimeVersion")
+    if json.has(document, "defaults") && runtime is .Some(_) {
+        let _ = manifest.load(document, [])?
+        report_unknown_roots(document, found.ops, mut report)
+        let audit: doctor.Audit = doctor.examine(profile_of(request))
+        for finding in audit.findings {
+            if finding.level == "error" { report.problems.push("${finding.id}: ${finding.message}") }
+        }
+        report.health = .Some(audit)
+    } else {
+        report.notes.push("raw manifest: t3-oracle must still check server settings against the selected runtime")
+    }
+    let current: bool = request.catalog is .Some(catalog) && (runtime is .None || runtime == .Some(catalog.runtime.clone()))
+    if request.catalog is .Some(catalog) && !current { report.notes.push("the settings catalog describes T3 ${catalog.runtime}, so unknown setting keys are not reported") }
+    if tools is .Some(kit) {
+        for problem in oracle.consult(kit.script, oracle.Strictness { client: current, desktop: current }, found.ops, found.themes)? { report.problems.push(problem.clone()) }
+        return
+    }
+    let .Some(catalog) = request.catalog else {
+        report.notes.push("client and Desktop settings need --facts or --codec to be checked")
+        return
+    }
+    for target in [CLIENT, DESKTOP] {
+        for problem in catalog.problems(target, operations.assemble(found.ops, target)) {
+            if current || !problem.starts_with("unknown") { report.problems.push("$target: $problem") }
+        }
+    }
+    for op in found.ops {
+        if op.target == KEYBINDINGS {
+            for problem in catalog.rule_problems(op.value) { report.problems.push("${op.describe()}: $problem") }
+        }
+        if op.target == "serverSettings" && op.path[0] == SIDEBAR { report.notes.push("$SIDEBAR needs --codec to be checked") }
+    }
+    for theme in found.themes {
+        if theme.css() is .Some(css) { inspect_css(request, .None, css, mut report)? }
+    }
+}
+
+priv fn report_unknown_roots(document: json.Value, ops: Vec<operations.Op>, mut report: Report) {
+    let .Some(defaults) = json.get(document, "defaults") else { return }
+    let .Object(entries) = defaults else { return }
+    for op in ops {
+        if op.target != "serverSettings" { continue }
+        let root: str = op.path[0].clone()
+        if !std.slice.any(entries, { entry => entry.key == root || entry.key.starts_with("$root.") }) {
+            report.problems.push("${op.describe()}: setting root '$root' is not present in this runtime")
+        }
+    }
+}
+
+priv fn inspect_theme(request: Request, tools: Option<Tools>, document: json.Value, mut report: Report) needs { std.sys.Process, std.os.Libc } fails { errors.Error } {
+    let path: str = report.file.path.clone()
+    let name: str = std.path.file_name(path) ?? path.clone()
+    let id: str = std.text.strip_suffix(name, ".json") ?? name.clone()
+    try { manifest.check_theme_id(id, path)? } catch { errors.Error { detail, .. } => report.problems.push(detail) }
+    assets.check_theme(document, id, path, request.rules)?
+    if request.catalog is .Some(catalog) {
+        if !manifest.is_reserved_theme(id) && catalog.names("themes", "reservedIds").contains(id) { report.problems.push("$path: reserved built-in theme ID") }
+        let limit: u64 = catalog.theme_limit("maxFileBytes")
+        let size: u64 = sys_posix.read_external(path, MAX_BYTES)?.len()
+        if size > limit { report.problems.push("theme JSON is $size bytes; the limit is $limit") }
+        let roles: Vec<str> = catalog.names("themes", "colorRoles")
+        if json.get(document, "colors") is .Some(colors) && colors is .Object(entries) {
+            for entry in entries {
+                if !roles.contains(entry.key) { report.notes.push("colors.${entry.key} is not a known color role") }
+            }
+        }
+    }
+    if json.get(document, "css") is .Some(css) { inspect_css(request, tools, css, mut report)? }
+}
+
+priv fn inspect_css(request: Request, tools: Option<Tools>, css: json.Value, mut report: Report) needs { std.sys.Process } fails { errors.Error } {
+    if tools is .Some(kit) {
+        let payload: json.Value = .Object([json.field("css", css.clone())])
+        for problem in codec.validate(kit.node, kit.script, [codec.Check { kind: "validate-theme-css", payload }])?[0] { report.problems.push("css: $problem") }
+        return
+    }
+    let .Str(text) = css else { fail errors.validation("css: expected a string") }
+    if request.catalog is .Some(catalog) {
+        let limit: u64 = catalog.theme_limit("maxCssLength")
+        let size: u64 = json.code_points(text).len()
+        if size > limit { report.problems.push("css: $size characters; the limit is $limit") }
+    }
+    if unicode.lower(text).contains("@import") { report.problems.push("css: @import loads remote files, which T3 rejects") }
+    report.notes.push("css needs --codec for the full remote file check")
+}
+
+priv fn inspect_settings(request: Request, tools: Option<Tools>, target: str, document: json.Value, mut report: Report) needs { std.sys.Process } fails { errors.Error } {
+    let root: json.Value = document.clone()
+    shape.require(root is .Object(_), "expected a JSON object")?
+    if target == CLIENT && json.has(root, LEGACY_WRAPPER) { root = profile.unwrap(root, LEGACY_WRAPPER, target)? }
+    if secrets.find_plaintext(request.rules, [], root) is .Some(place) { fail errors.security("plaintext secret at ${std.text.join(place, ".")}") }
+    if tools is .Some(kit) {
+        let kind: str = if target == CLIENT { "validate-client" } else { "validate-desktop" }
+        for problem in codec.validate(kit.node, kit.script, [codec.Check { kind, payload: root, strict: true }])?[0] { report.problems.push(problem.clone()) }
+        return
+    }
+    let .Some(catalog) = request.catalog else { fail errors.general("$target needs --facts (or ICED_T3_FACTS) or --codec to be checked") }
+    for problem in catalog.problems(target, root) { report.problems.push(problem.clone()) }
+}
+
+priv fn encode(request: Request, tools: Option<Tools>, reports: Vec<Report>, ok: bool) -> json.Value {
+    let checks: Vec<json.Value> = []
+    let health: json.Value = .Null
+    for report in reports {
+        if report.health is .Some(audit) { health = doctor.encode(profile_of(request), audit) }
+        checks.push(.Object([
+            json.field("kind", json.text(report.file.kind)),
+            json.field("path", json.text(report.file.path)),
+            json.field("ok", .Bool(report.problems.is_empty())),
+            json.field("problems", json.texts(report.problems)),
+            json.field("notes", json.texts(report.notes)),
+        ]))
+    }
+    .Object([
+        json.field("ok", .Bool(ok)),
+        json.field("catalogVersion", if request.catalog is .Some(catalog) { json.text(catalog.runtime) } else { json.Value.Null }),
+        json.field("codec", .Bool(tools is .Some(_))),
+        json.field("checks", .List(checks)),
+        json.field("health", health),
+    ])
+}
+
+priv fn describe(reports: Vec<Report>) -> str {
+    let out: str = ""
+    for report in reports {
+        out.push("${if report.problems.is_empty() { "ok" } else { "failed" }} ${report.file.kind} ${report.file.path}\n")
+        for problem in report.problems { out.push("  problem: $problem\n") }
+        for note in report.notes { out.push("  note: $note\n") }
+        let .Some(audit) = report.health else { continue }
+        for finding in audit.findings {
+            if finding.level != "error" { out.push("  ${finding.level} ${finding.id}: ${finding.message}\n") }
+        }
+    }
+    out
+}

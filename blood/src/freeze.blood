@@ -1,0 +1,707 @@
+namespace freeze
+
+const SERVER: str = "serverSettings"
+const DESKTOP: str = "desktopSettings"
+const CLIENT: str = "clientSettings"
+const KEYBINDINGS: str = "keybindings"
+const THEMES: str = "themes"
+const PROVIDERS: str = "providerInstances"
+const GENERATORS: str = "textGenerators"
+const SELECTION_SUFFIX: str = "ModelSelection"
+const EXPORT_PREFIX: str = ".iced-t3-export."
+pub const TARGETS: [(str, str); 5] = [
+    ("server", "serverSettings"),
+    ("desktop", "desktopSettings"),
+    ("client", "clientSettings"),
+    ("keybindings", "keybindings"),
+    ("themes", "themes"),
+]
+pub const RECORD_ROOTS: [str; 6] = ["providerInstances", "mcpServers", "providerModelPreferences", "sourceControlHosts", "textGenerators", "usageLimitSources"]
+
+@derive(Copy, Eq)
+pub enum Status {
+    Unmanaged
+    Diverged
+    Managed
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Value
+    Leaf
+    Members
+    Rules
+    Theme
+    Removed
+    RemovedMembers
+}
+
+pub struct Unit {
+    pub target: str
+    pub path: Vec<str>
+    pub status: Status
+    pub kind: Kind
+    pub value: json.Value = json.Value.Null
+    pub op: Option<operations.Op> = Option.None
+    pub group: Option<Vec<str>> = Option.None
+    pub scrubbed: bool = false
+    pub missing_provider: Option<str> = Option.None
+    pub invalid_selection: bool = false
+    pub image: Option<str> = Option.None
+}
+
+pub struct Tally {
+    pub name: str
+    pub count: u64
+}
+
+pub struct Request {
+    pub state_dir: str
+    pub manifest: Option<str>
+    pub found: inputs.Inputs
+    pub catalog: Option<facts.Facts>
+    pub rules: secrets.Rules
+    pub targets: Vec<str>
+    pub mode: str
+    pub include_managed: bool
+    pub include_defaults: bool
+    pub output_dir: Option<str>
+    pub now_ms: i64
+}
+
+pub struct Result {
+    pub units: Vec<Unit>
+    pub skipped: Vec<Tally>
+    pub pending: u64
+    pub rules_op: Option<operations.Op>
+}
+
+struct Seen {
+    target: str
+    path: Vec<str>
+    action: reconcile.Action
+}
+
+struct Scope {
+    target: str
+    ops: Vec<operations.Op>
+    children: Vec<Vec<str>>
+    dropped: Vec<Vec<str>>
+    events: Vec<Seen>
+    defaults: json.Value
+    record_roots: Vec<str>
+    managed: bool
+    keep_defaults: bool
+}
+
+pub fn Status.name(status: Status) -> str {
+    match status {
+        .Unmanaged => "unmanaged",
+        .Diverged => "diverged",
+        .Managed => "managed",
+    }
+}
+
+pub fn Kind.name(kind: Kind) -> str {
+    match kind {
+        .Value => "value",
+        .Leaf => "leaf",
+        .Members => "members",
+        .Rules => "rules",
+        .Theme => "theme",
+        .Removed => "removed",
+        .RemovedMembers => "removedMembers",
+    }
+}
+
+pub fn collect(request: Request) -> Result needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } fails { errors.Error } {
+    let ops: Vec<operations.Op> = inputs.ops_of(request.found)
+    let result: Result = Result { units: [], skipped: [], pending: 0, rules_op: .None }
+    for op in ops {
+        if op.target == KEYBINDINGS && result.rules_op is .None { result.rules_op = .Some(op.clone()) }
+    }
+    let root: Option<std.os.DirFd> = sys_posix.open_state_dir(request.state_dir, false)?
+    defer close(move root)
+    let held: Option<view std.os.DirFd> = view_of(root)
+    let events: Vec<Seen> = if held is .Some(_) { observe(request, ops)? } else { [] }
+    let record_roots: Vec<str> = [name.clone() for name in RECORD_ROOTS]
+    for op in ops {
+        if op.target == SERVER && op.strategy == "recordEntry" && !record_roots.contains(op.path[0]) { record_roots.push(op.path[0].clone()) }
+    }
+    for target in request.targets {
+        if target == THEMES {
+            freeze_themes(request, held, events, mut result)?
+            continue
+        }
+        let record: bool = target != KEYBINDINGS
+        let live: json.Value = inputs.read_live(held, request.found, target, record)? ?? (if record { json.Value.Object([]) } else { json.Value.List([]) })
+        let clean: secrets.Scrubbed = secrets.scrub(request.rules, live)
+        let dropped: Vec<Vec<str>> = []
+        for item in clean.dropped {
+            bump(mut result, secrets.category_name(item.category))
+            dropped.push(item.path.clone())
+        }
+        let document: json.Value = clean.value ?? (if record { json.Value.Object([]) } else { json.Value.List([]) })
+        if target == SERVER { document = without_invalid_providers(move document, mut dropped, mut result) }
+        let own: Vec<operations.Op> = [op.clone() for op in ops if op.target == target]
+        let scope: Scope = Scope {
+            target: target.clone(),
+            children: owned_paths(own),
+            ops: own,
+            dropped,
+            events: events.clone(),
+            defaults: defaults_for(request, target),
+            record_roots: if target == SERVER { record_roots.clone() } else { [] },
+            managed: request.include_managed,
+            keep_defaults: request.include_defaults,
+        }
+        if record { freeze_record(scope, document, mut result) } else { freeze_rules(scope, document, mut result)? }
+    }
+    settle(request, ops, mut result)
+    result
+}
+
+pub fn text_of(value: json.Value, key: str) -> Option<str> { if json.get(value, key) is .Some(found) && found is .Str(text) { .Some(text.clone()) } else { .None } }
+
+pub fn order_of(target: str) -> u64 {
+    for i in 0..TARGETS.len() {
+        if TARGETS[i].1 == target { return i }
+    }
+    TARGETS.len()
+}
+
+priv fn close(move root: Option<std.os.DirFd>) needs { std.os.Libc } {
+    match move root {
+        .Some(dir) => std.os.DirFd.close_quiet(move dir),
+        .None => {}
+    }
+}
+
+priv fn view_of(root: Option<std.os.DirFd>) -> Option<view std.os.DirFd> from { root } {
+    match root {
+        .Some(dir) => .Some(dir),
+        .None => .None,
+    }
+}
+
+priv fn bump(mut result: Result, name: str) {
+    for i in 0..result.skipped.len() {
+        if result.skipped[i].name == name {
+            result.skipped[i].count += 1
+            return
+        }
+    }
+    result.skipped.push(Tally { name: name.clone(), count: 1 })
+}
+
+priv fn observe(request: Request, ops: Vec<operations.Op>) -> Vec<Seen> needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } fails { errors.Error } {
+    let .Some(path) = request.manifest else { return [] }
+    let report: runner.Report = runner.preview(runner.Request {
+        state_dir: request.state_dir.clone(),
+        manifest: path.clone(),
+        database: .None,
+        operations: [],
+        all: false,
+        now_ms: request.now_ms,
+    })?
+    if report.pending_recovery {
+        fail errors.general(
+            "the profile has a pending reconciler commit; run the reconciler (home-manager activation or t3-reconcile apply) to recover it, then freeze again",
+        )
+    }
+    let events: Vec<Seen> = []
+    for event in report.events {
+        let declared: bool = event.kind == "theme" || (event.kind == "unit" && std.slice.any(ops, { op => op.id == event.id }))
+        if !declared { continue }
+        let place: Vec<str> = if event.kind == "theme" { [event.id.clone()] } else { event.path.clone() }
+        events.push(Seen { target: if event.kind == "theme" { THEMES } else { event.target.clone() }, path: place, action: event.action })
+    }
+    events
+}
+
+priv fn defaults_for(request: Request, target: str) -> json.Value {
+    if target == SERVER { return if request.found.defaults is .Some(defaults) { defaults.clone() } else { .Object([]) } }
+    let .Some(catalog) = request.catalog else { return .Object([]) }
+    let entries: Vec<json.Entry> = []
+    for spec in catalog.settings(target) {
+        if json.get(spec.value, "default") is .Some(value) {
+            entries.push(json.field(spec.key, .Object([json.field("hasDefault", .Bool(true)), json.field("value", value.to_owned())])))
+        }
+    }
+    .Object(entries)
+}
+
+priv fn without_invalid_providers(move document: json.Value, mut dropped: Vec<Vec<str>>, mut result: Result) -> json.Value {
+    let bad: Vec<str> = []
+    if json.get(document, PROVIDERS) is .Some(providers) && providers is .Object(entries) {
+        for entry in entries {
+            let named: bool = text_of(entry.value, "driver") is .Some(driver) && !unicode.is_blank(driver)
+            if entry.value is .Object(_) && !named { bad.push(entry.key.clone()) }
+        }
+    }
+    for id in bad {
+        let path: Vec<str> = [PROVIDERS, id.clone()]
+        document = json.drop_key(move document, path, 0)
+        dropped.push(path)
+        bump(mut result, "invalid-provider")
+    }
+    document
+}
+
+priv fn owned_paths(ops: Vec<operations.Op>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for op in ops {
+        if op.strategy == "keybindingRules" { continue }
+        out.push(op.path.clone())
+        if op.strategy != "leaves" { continue }
+        for leaf in operations.leaves(op.path, op.value) { out.push(leaf.path.clone()) }
+    }
+    out
+}
+
+priv fn Scope.is_dropped(scope: Scope, path: Vec<str>) -> bool { std.slice.any(scope.dropped, { gone => shape.is_prefix(gone, path) }) }
+
+priv fn Scope.is_scrubbed(scope: Scope, path: Vec<str>) -> bool { std.slice.any(scope.dropped, { gone => gone.len() > path.len() && shape.is_prefix(path, gone) }) }
+
+priv fn Scope.action_at(scope: Scope, path: Vec<str>) -> Option<reconcile.Action> {
+    for event in scope.events {
+        if event.target == scope.target && event.path == path { return .Some(event.action) }
+    }
+    .None
+}
+
+priv fn Scope.children_of(scope: Scope, path: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for owned in scope.children {
+        if owned.len() > path.len() && shape.is_prefix(path, owned) && !out.contains(owned[path.len()]) { out.push(owned[path.len()].clone()) }
+    }
+    out
+}
+
+priv fn Scope.op_at(scope: Scope, path: Vec<str>, strategy: str) -> Option<operations.Op> {
+    for op in scope.ops {
+        if op.path == path && op.strategy == strategy { return .Some(op.clone()) }
+    }
+    .None
+}
+
+priv fn dotted(path: Vec<str>) -> Option<str> {
+    for segment in path {
+        if segment.contains(".") { return .None }
+    }
+    .Some(std.text.join(path, "."))
+}
+
+priv fn default_at(defaults: json.Value, path: Vec<str>) -> Option<json.Value> {
+    let .Some(name) = dotted(path) else { return .None }
+    if json.get(defaults, name) is .Some(entry) { return if json.get(entry, "value") is .Some(value) { .Some(value.to_owned()) } else { .None } }
+    let .Object(entries) = defaults else { return .None }
+    let prefix: str = "$name."
+    let composite: json.Value = .Object([])
+    let found: bool = false
+    for entry in entries {
+        if !entry.key.starts_with(prefix) { continue }
+        let rest: str = entry.key[prefix.len()..].clone()
+        let parts: Vec<str> = [part.clone() for part in rest.split(".")]
+        for depth in 1..parts.len() {
+            if json.has(defaults, "$prefix${std.text.join(parts.view_of()[..depth].to_vec(), ".")}") { return .None }
+        }
+        let .Some(value) = json.get(entry.value, "value") else { return .None }
+        composite = json.put(move composite, parts, 0, value.to_owned())
+        found = true
+    }
+    if found { .Some(composite) } else { .None }
+}
+
+priv fn Scope.has_split_default(scope: Scope, path: Vec<str>) -> bool {
+    let .Some(name) = dotted(path) else { return false }
+    if json.has(scope.defaults, name) { return false }
+    scope.defaults is .Object(entries) && std.slice.any(entries, { entry => entry.key.starts_with("$name.") })
+}
+
+priv fn Scope.is_default(scope: Scope, path: Vec<str>, value: json.Value) -> bool {
+    if scope.keep_defaults { return false }
+    default_at(scope.defaults, path) is .Some(default) && json.equal(json.normalized(value), json.normalized(default))
+}
+
+priv fn below(path: Vec<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = path.clone()
+    out.push(key.clone())
+    out
+}
+
+priv fn sorted_keys(value: Option<json.Value>, more: Vec<str>) -> Vec<str> {
+    let keys: Vec<str> = more.clone()
+    if value is .Some(found) && found is .Object(entries) {
+        for entry in entries {
+            if !keys.contains(entry.key) { keys.push(entry.key.clone()) }
+        }
+    }
+    keys.sort_by { a, b => json.compare_text(a, b) }
+    keys
+}
+
+priv fn child_of(value: Option<json.Value>, key: str) -> Option<json.Value> {
+    let .Some(found) = value else { return .None }
+    let .Some(child) = json.get(found, key) else { return .None }
+    .Some(child.to_owned())
+}
+
+priv fn freeze_record(scope: Scope, document: json.Value, mut result: Result) {
+    let live: Option<json.Value> = .Some(document.clone())
+    for key in sorted_keys(live, scope.children_of([])) { walk(scope, [key.clone()], child_of(live, key), mut result) }
+}
+
+priv fn walk(scope: Scope, path: Vec<str>, live: Option<json.Value>, mut result: Result) {
+    if scope.is_dropped(path) { return }
+    if scope.op_at(path, "leaves") is .Some(op) {
+        freeze_leaves(scope, op, live, mut result)
+        return
+    }
+    if scope.op_at(path, "setMembers") is .Some(op) {
+        freeze_members(scope, op, live, mut result)
+        return
+    }
+    for strategy in ["atomic", "recordEntry"] {
+        if scope.op_at(path, strategy) is .Some(op) {
+            freeze_owned(scope, op, path, live, .Value, .None, mut result)
+            return
+        }
+    }
+    let owned: Vec<str> = scope.children_of(path)
+    if !owned.is_empty() {
+        for key in sorted_keys(live, owned) { walk(scope, below(path, key), child_of(live, key), mut result) }
+        return
+    }
+    if live is .Some(value) { split_natural(scope, path, value, mut result) }
+}
+
+priv fn split_natural(scope: Scope, path: Vec<str>, value: json.Value, mut result: Result) {
+    let split: bool = if path[path.len() - 1].ends_with(SELECTION_SUFFIX) {
+        false
+    } else if path.len() == 1 && scope.record_roots.contains(path[0]) && value is .Object(entries) && !entries.is_empty() {
+        for key in sorted_keys(.Some(value.clone()), []) {
+            if json.get(value, key) is .Some(child) { freeze_free(scope, below(path, key), child, .Value, .None, mut result) }
+        }
+        return
+    } else {
+        scope.has_split_default(path) && value is .Object(_)
+    }
+    if !split {
+        freeze_free(scope, path, value, .Value, .None, mut result)
+        return
+    }
+    for key in sorted_keys(.Some(value.clone()), []) {
+        if json.get(value, key) is .Some(child) { split_natural(scope, below(path, key), child, mut result) }
+    }
+}
+
+priv fn freeze_free(scope: Scope, path: Vec<str>, value: json.Value, kind: Kind, op: Option<operations.Op>, mut result: Result) {
+    if scope.is_dropped(path) || scope.is_default(path, value) { return }
+    if std.slice.any(path, { segment => unicode.is_blank(segment) }) {
+        bump(mut result, "unsupported-path")
+        return
+    }
+    result.units.push(Unit {
+        target: scope.target.clone(),
+        path: path.clone(),
+        status: .Unmanaged,
+        kind,
+        value: value.clone(),
+        op: op.clone(),
+        group: if op is .Some(owner) { .Some(owner.path.clone()) } else { .None },
+        scrubbed: scope.is_scrubbed(path),
+    })
+}
+
+priv fn freeze_owned(
+    scope: Scope,
+    op: operations.Op,
+    path: Vec<str>,
+    live: Option<json.Value>,
+    kind: Kind,
+    group: Option<Vec<str>>,
+    mut result: Result,
+) {
+    let .Some(action) = scope.action_at(path) else { return }
+    let unit: Unit = Unit {
+        target: scope.target.clone(),
+        path: path.clone(),
+        status: .Diverged,
+        kind,
+        op: .Some(op.clone()),
+        group: group.clone(),
+        scrubbed: scope.is_scrubbed(path),
+    }
+    match action {
+        .PreservedUserEdit => {
+            if live is .Some(value) {
+                unit.value = value.clone()
+            } else if default_at(scope.defaults, path) is .Some(default) {
+                unit.value = default
+            } else {
+                unit.kind = .Removed
+            }
+            result.units.push(unit)
+        }
+        .Unchanged => {
+            let .Some(value) = live else { return }
+            if !scope.managed || scope.is_default(path, value) { return }
+            unit.status = .Managed
+            unit.value = value.clone()
+            result.units.push(unit)
+        }
+        .Applied | .Deferred => { result.pending += 1 }
+        _ => {}
+    }
+}
+
+priv fn freeze_leaves(scope: Scope, op: operations.Op, live: Option<json.Value>, mut result: Result) {
+    let declared: Vec<Vec<str>> = [leaf.path.clone() for leaf in operations.leaves(op.path, op.value)]
+    for path in declared {
+        if scope.is_dropped(path) { continue }
+        let value: Option<json.Value> = live.clone()
+        for i in op.path.len()..path.len() { value = child_of(value, path[i]) }
+        freeze_owned(scope, op, path, value, .Leaf, .Some(op.path.clone()), mut result)
+    }
+    let .Some(value) = live else { return }
+    let .Object(_) = value else { return }
+    for leaf in operations.leaves(op.path, value) {
+        if std.slice.any(declared, { known => shape.is_prefix(known, leaf.path) }) { continue }
+        let hollow: bool = leaf.value is .Object(entries) && entries.is_empty()
+        if hollow && std.slice.any(declared, { known => shape.is_prefix(leaf.path, known) }) { continue }
+        freeze_free(scope, leaf.path, leaf.value, .Leaf, .Some(op.clone()), mut result)
+    }
+}
+
+priv fn token_of(member: json.Value) -> str { json.canonical(json.normalized(member)) }
+
+priv fn freeze_members(scope: Scope, op: operations.Op, live: Option<json.Value>, mut result: Result) {
+    let declared: Vec<str> = if op.value is .List(members) { [token_of(member) for member in members] } else { [] }
+    let current: Vec<json.Value> = if live is .Some(value) && value is .List(items) { items.clone() } else { [] }
+    let seen: Vec<str> = []
+    let extra: Vec<json.Value> = []
+    let present: Vec<json.Value> = []
+    for member in current {
+        let token: str = token_of(member)
+        if seen.contains(token) { continue }
+        if declared.contains(token) { present.push(member.clone()) } else { extra.push(member.clone()) }
+        seen.push(token)
+    }
+    let unit: Unit = Unit {
+        target: scope.target.clone(),
+        path: op.path.clone(),
+        status: .Unmanaged,
+        kind: .Members,
+        op: .Some(op.clone()),
+        group: .Some(op.path.clone()),
+        scrubbed: scope.is_scrubbed(op.path),
+    }
+    if !extra.is_empty() { result.units.push(Unit { value: .List(extra), ..unit.clone() }) }
+    if !present.is_empty() && scope.managed { result.units.push(Unit { value: .List(present), status: .Managed, ..unit.clone() }) }
+    if scope.action_at(op.path) != .Some(.PreservedUserEdit) { return }
+    let missing: i64 = 0
+    for token in declared {
+        if !seen.contains(token) { missing += 1 }
+    }
+    if missing > 0 { result.units.push(Unit { value: .Int(missing), status: .Diverged, kind: .RemovedMembers, ..unit.clone() }) }
+}
+
+priv fn rule_identity(rule: json.Value) -> Option<str> {
+    let .Object(entries) = rule else { return .None }
+    for entry in entries {
+        if entry.key != "key" && entry.key != "command" && entry.key != "when" { return .None }
+        if !(entry.value is .Str(text) && !unicode.is_blank(text)) { return .None }
+    }
+    keybindings.identity(rule)
+}
+
+priv fn freeze_rules(scope: Scope, document: json.Value, mut result: Result) fails { errors.Error } {
+    let declared: Vec<str> = []
+    for op in scope.ops {
+        let .List(rules) = op.value else { continue }
+        for rule in rules {
+            if rule_identity(rule) is .Some(id) && !declared.contains(id) { declared.push(id) }
+        }
+    }
+    let .List(rules) = document else { return }
+    let seen: Vec<str> = []
+    let free: Vec<json.Value> = []
+    let owned: Vec<json.Value> = []
+    for rule in rules {
+        let .Some(id) = rule_identity(rule) else {
+            bump(mut result, "unsupported-keybinding")
+            continue
+        }
+        if seen.contains(id) { continue }
+        if declared.contains(id) { owned.push(rule.clone()) } else { free.push(rule.clone()) }
+        seen.push(id)
+    }
+    if free.len() + declared.len() > keybindings.MAX_RULES || seen.len() > keybindings.MAX_RULES {
+        fail errors.general("keybindings: frozen and declared rules would exceed the ${keybindings.MAX_RULES}-rule limit")
+    }
+    if !free.is_empty() { result.units.push(Unit { target: KEYBINDINGS, path: [], status: .Unmanaged, kind: .Rules, value: .List(free) }) }
+    if !owned.is_empty() && scope.managed { result.units.push(Unit { target: KEYBINDINGS, path: [], status: .Managed, kind: .Rules, value: .List(owned) }) }
+    if scope.action_at([]) != .Some(.PreservedUserEdit) { return }
+    for op in scope.ops {
+        let .List(wanted) = op.value else { continue }
+        let missing: i64 = 0
+        for rule in wanted {
+            if !(rule_identity(rule) is .Some(id) && seen.contains(id)) { missing += 1 }
+        }
+        if missing == 0 { continue }
+        result.units.push(Unit { target: KEYBINDINGS, path: [], status: .Diverged, kind: .RemovedMembers, value: .Int(missing), op: .Some(op.clone()) })
+    }
+}
+
+priv fn freeze_themes(request: Request, root: Option<view std.os.DirFd>, events: Vec<Seen>, mut result: Result) needs { std.os.Libc } fails { errors.Error } {
+    let .Some(dir) = root else { return }
+    let extensions: Vec<str> = if request.catalog is .Some(catalog) { catalog.names(THEMES, "backgroundExtensions") } else { ["webp", "png", "jpg", "jpeg"] }
+    let place: str = inputs.file_of(request.found, THEMES)
+    let export: Option<std.os.DirFd> = if request.output_dir is .Some(path) { sys_posix.open_state_dir(path, true)? } else { .None }
+    defer close(move export)
+    for file in theme_files.list(dir, place, extensions)? {
+        if file.document is .None {
+            bump(mut result, "unsupported-theme")
+            continue
+        }
+        if !theme_files.is_clean(file, request.rules) {
+            bump(mut result, "credentials")
+            continue
+        }
+        let status: Status = .Unmanaged
+        for event in events {
+            if event.target != THEMES || event.path[0] != file.id { continue }
+            match event.action {
+                .PreservedUserEdit => { status = .Diverged }
+                .Unchanged => { status = .Managed }
+                .Applied | .Deferred => { result.pending += 1 }
+                _ => {}
+            }
+        }
+        let declared: bool = request.found.declared is .Some(known) && std.slice.any(known.plan.themes, { theme => theme.id == file.id })
+        if (declared && status is .Unmanaged) || (status is .Managed && !request.include_managed) { continue }
+        let .Some(document) = file.document else { continue }
+        let image: Option<str> = if file.images.is_empty() { .None } else { .Some(file.images[0].clone()) }
+        if view_of(export) is .Some(target) {
+            export_file(target, "${file.id}.json", file.data)?
+            if image is .Some(extension) {
+                let path: str = "$place/${file.id}.$extension"
+                let data: Vec<u8> = sys_posix.read_file(dir, path)? ?? []
+                if data.len() > manifest.MAX_BACKGROUND_BYTES || !assets.has_signature(data, extension) {
+                    bump(mut result, "unsupported-background")
+                    image = .None
+                } else {
+                    export_file(target, "${file.id}.$extension", data)?
+                }
+            }
+        }
+        result.units.push(Unit { target: THEMES, path: [file.id.clone()], status, kind: .Theme, value: document.clone(), image })
+    }
+}
+
+priv fn export_file(root: std.os.DirFd, name: str, data: Vec<u8>) needs { std.os.Libc } fails { errors.Error } {
+    let staged: str = "$EXPORT_PREFIX$name"
+    sys_posix.unlink_file(root, staged, true)?
+    sys_posix.write_staged(root, staged, data, 0o644, 0o755)?
+    errdefer discard(root, staged)
+    sys_posix.replace_file(root, staged, name, 0o644)?
+}
+
+priv fn discard(root: std.os.DirFd, name: str) needs { std.os.Libc } { let _ = (try sys_posix.unlink_file(root, name, true)).ok() }
+
+priv fn is_verified(rules: secrets.Rules, target: str, path: Vec<str>, value: json.Value) -> bool {
+    if secrets.find_plaintext(rules, path, value) is .Some(_) { return false }
+    let placed: json.Value = if target == KEYBINDINGS { value.clone() } else { json.put(.Object([]), path, 0, value.clone()) }
+    let again: secrets.Scrubbed = secrets.scrub(rules, placed)
+    again.dropped.is_empty() && again.value is .Some(kept) && json.canonical(kept) == json.canonical(placed)
+}
+
+priv fn is_safe(rules: secrets.Rules, unit: Unit) -> bool {
+    if unit.kind is .Theme { return true }
+    is_verified(rules, unit.target, unit.path, unit.value)
+}
+
+priv fn settle(request: Request, ops: Vec<operations.Op>, mut result: Result) {
+    let units: Vec<Unit> = std.mem.replace(mut result.units, [])
+    let kept: Vec<Unit> = []
+    for unit in move units {
+        if unit.kind is .Removed | .RemovedMembers {
+            kept.push(unit)
+            continue
+        }
+        if !is_safe(request.rules, unit) {
+            bump(mut result, "credentials")
+            continue
+        }
+        let enforced: bool = if unit.kind is .Leaf && unit.op is .Some(op) { op.mode == "enforce" } else { request.mode == "enforce" }
+        if unit.scrubbed && enforced && unit.kind is .Value | .Leaf {
+            bump(mut result, "incomplete-after-scrub")
+            continue
+        }
+        kept.push(unit)
+    }
+    let providers: json.Value = declared_records(ops, kept, PROVIDERS)
+    let generators: json.Value = declared_records(ops, kept, GENERATORS)
+    let drivers: server_policy.Drivers = server_policy.drivers(request.catalog)
+    for i in 0..kept.len() {
+        if kept[i].target != SERVER || !(kept[i].kind is .Value) || kept[i].value is .Null { continue }
+        if !kept[i].path[kept[i].path.len() - 1].ends_with(SELECTION_SUFFIX) { continue }
+        let probe: operations.Op = operations.Op {
+            id: "freeze.${std.text.join(kept[i].path, ".")}",
+            target: SERVER,
+            path: kept[i].path.clone(),
+            mode: request.mode.clone(),
+            strategy: "atomic",
+            value: kept[i].value.clone(),
+            external: false,
+            source: "",
+        }
+        let .Some(error) = (try server_policy.check_selections(probe, providers, generators, drivers)).err() else { continue }
+        let instance: str = text_of(kept[i].value, "instanceId") ?? ""
+        if !unicode.is_blank(instance) && error.detail.contains("undeclared instanceId $instance") {
+            kept[i].missing_provider = .Some(instance)
+        } else {
+            kept[i].invalid_selection = true
+        }
+    }
+    kept.sort_by { a, b => compare_units(a, b) }
+    result.units = kept
+    result.skipped.sort_by { a, b => a.name.cmp(b.name) }
+}
+
+priv fn compare_units(a: Unit, b: Unit) -> Ordering {
+    let first: u64 = order_of(a.target)
+    let second: u64 = order_of(b.target)
+    if first != second { return first.cmp(second) }
+    for i in 0..a.path.len() {
+        if i == b.path.len() { return .Greater }
+        let order: Ordering = json.compare_text(a.path[i], b.path[i])
+        if !(order is .Equal) { return order }
+    }
+    a.path.len().cmp(b.path.len())
+}
+
+priv fn declared_records(ops: Vec<operations.Op>, units: Vec<Unit>, root: str) -> json.Value {
+    let records: json.Value = .Object([])
+    for op in ops {
+        if op.target == SERVER { records = add_record(move records, root, op.path, op.value) }
+    }
+    for unit in units {
+        if unit.target == SERVER && unit.kind is .Value | .Leaf { records = add_record(move records, root, unit.path, unit.value) }
+    }
+    records
+}
+
+priv fn add_record(move records: json.Value, root: str, path: Vec<str>, value: json.Value) -> json.Value {
+    if path.is_empty() || path[0] != root { return records }
+    if path.len() > 1 {
+        if path.len() == 2 && !(value is .Object(_)) { return records }
+        return json.put(move records, path.view_of()[1..].to_vec(), 0, value.clone())
+    }
+    let .Object(entries) = value else { return records }
+    for entry in entries {
+        if entry.value is .Object(_) { records = json.put(move records, [entry.key.clone()], 0, entry.value.clone()) }
+    }
+    records
+}

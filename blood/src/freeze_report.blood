@@ -1,0 +1,316 @@
+namespace freeze_report
+
+const SERVER: str = "serverSettings"
+const PREFERENCES: str = "providerModelPreferences"
+const STATUSES: [freeze.Status; 3] = [.Unmanaged, .Diverged, .Managed]
+const SEEDS: [str; 3] = ["defaultTheme", "defaultAppearance", "defaultSidebarRowLayout"]
+const TYPED_RULES: [str; 2] = ["programs.t3.keybindings.default", "programs.t3.keybindings.enforce"]
+
+struct Members {
+    target: str
+    path: Vec<str>
+    groups: Vec<nix_format.Group>
+}
+
+struct Draft {
+    lines: Vec<nix_format.Entry>
+    members: Vec<Members>
+    extra: Vec<nix_format.Group>
+    rules: Vec<nix_format.Group>
+    rules_mode: str
+    rules_owner: Option<str>
+    notes: Vec<str>
+    titled: bool
+    extra_titled: bool
+    explained: bool
+}
+
+pub fn encode(request: freeze.Request, result: freeze.Result) -> json.Value {
+    let skipped: Vec<json.Entry> = [json.field(tally.name, .Int(tally.count.to_i64())) for tally in result.skipped]
+    let entries: Vec<json.Entry> = [
+        json.field("stateDir", json.text(request.state_dir)),
+        json.field("runtimeVersion", optional(request.found.runtime)),
+        json.field("targets", json.texts(request.targets)),
+        json.field("mode", json.text(request.mode)),
+        json.field("includeManaged", .Bool(request.include_managed)),
+        json.field("pendingApply", .Int(result.pending.to_i64())),
+        json.field("skipped", .Object(skipped)),
+    ]
+    if request.catalog is .Some(catalog) { entries.push(json.field("catalogVersion", json.text(catalog.runtime))) }
+    for status in STATUSES { entries.push(json.field(status.name(), .List([encode_unit(request, unit) for unit in result.units if unit.status == status]))) }
+    .Object(entries)
+}
+
+pub fn summary(result: freeze.Result) -> str {
+    let counts: Vec<str> = []
+    for status in STATUSES {
+        let count: u64 = 0
+        for unit in result.units {
+            if unit.status == status { count += 1 }
+        }
+        counts.push("$count ${status.name()}")
+    }
+    let out: str = "iced-t3 freeze: ${std.text.join(counts, ", ")}"
+    if !result.skipped.is_empty() { out.push("; skipped ${tallies(result)} (values withheld)") }
+    out
+}
+
+pub fn render(request: freeze.Request, result: freeze.Result) -> str fails { errors.Error } {
+    let version: str = if request.found.runtime is .Some(runtime) { " (T3 $runtime)" } else { "" }
+    let header: Vec<str> = [
+        "Frozen from ${request.state_dir} by iced-t3 freeze$version",
+        "Targets: ${std.text.join(request.targets, ", ")}; mode: ${request.mode}${if request.include_managed { "; includes managed values" } else { "" }}",
+    ]
+    if !result.skipped.is_empty() { header.push("Skipped (never emitted): ${tallies(result)}") }
+    if result.pending > 0 { header.push("${result.pending} declared value(s) are not applied yet; run activation first to compare them") }
+    if request.catalog is .Some(catalog) && request.found.runtime is .Some(runtime) && catalog.runtime != runtime {
+        header.push("The settings catalog describes T3 ${catalog.runtime}, so built-in client and Desktop defaults may differ")
+    }
+    let draft: Draft = Draft {
+        lines: [],
+        members: [],
+        extra: [],
+        rules: [],
+        rules_mode: request.mode.clone(),
+        rules_owner: .None,
+        notes: [],
+        titled: false,
+        extra_titled: false,
+        explained: false,
+    }
+    if result.rules_op is .Some(op) {
+        let typed: bool = std.slice.any(TYPED_RULES, { name => name == op.source }) && (op.mode == "default" || op.mode == "enforce")
+        if typed { draft.rules_mode = op.mode.clone() } else { draft.rules_owner = .Some(op.origin()) }
+    }
+    for status in STATUSES {
+        draft.titled = false
+        draft.extra_titled = false
+        draft.explained = false
+        for unit in result.units {
+            if unit.status == status { place(request, unit, mut draft)? }
+        }
+    }
+    let body: Vec<nix_format.Entry> = std.mem.replace(mut draft.lines, [])
+    if !draft.notes.is_empty() {
+        let notes: Vec<str> = ["Needs manual edits:"]
+        for note in draft.notes { notes.push(note.clone()) }
+        body.push(.Note(notes))
+    }
+    for list in draft.members {
+        body.push(.Listing { path: ["programs", "t3", section_of(list.target), "setMembers", std.text.join(list.path, "."), "value"], groups: clone_groups(list.groups) })
+    }
+    body.push(.Listing { path: ["programs", "t3", "extraOperations"], groups: clone_groups(draft.extra) })
+    body.push(.Listing { path: ["programs", "t3", "keybindings", draft.rules_mode.clone()], groups: clone_groups(draft.rules) })
+    nix_format.document(header, body)?
+}
+
+priv fn clone_groups(groups: Vec<nix_format.Group>) -> Vec<nix_format.Group> { [group.clone() for group in groups] }
+
+priv fn optional(text: Option<str>) -> json.Value { if text is .Some(found) { json.text(found) } else { .Null } }
+
+priv fn tallies(result: freeze.Result) -> str { std.text.join(["${tally.name}=${tally.count}" for tally in result.skipped], ", ") }
+
+priv fn encode_unit(request: freeze.Request, unit: freeze.Unit) -> json.Value {
+    let entries: Vec<json.Entry> = [
+        json.field("target", json.text(unit.target)),
+        json.field("path", json.texts(unit.path)),
+        json.field("kind", json.text(unit.kind.name())),
+        json.field("scrubbed", .Bool(unit.scrubbed)),
+    ]
+    if unit.kind is .RemovedMembers {
+        entries.push(json.field("removedCount", unit.value.clone()))
+    } else if !(unit.kind is .Removed) {
+        entries.push(json.field("value", unit.value.clone()))
+    }
+    if unit.op is .Some(op) {
+        entries.push(json.field("operationId", json.text(op.id)))
+        entries.push(json.field("operationMode", json.text(op.mode)))
+        if op.source_name() is .Some(source) { entries.push(json.field("source", json.text(source))) }
+    }
+    if unit.group is .Some(group) { entries.push(json.field("group", json.texts(group))) }
+    if unit.missing_provider is .Some(id) { entries.push(json.field("missingProvider", json.text(id))) }
+    if unit.invalid_selection { entries.push(json.field("invalidSelection", .Bool(true))) }
+    if unit.kind is .Theme {
+        if unit.image is .Some(extension) { entries.push(json.field("background", json.text(extension))) }
+        if request.output_dir is .Some(dir) {
+            let files: Vec<str> = ["$dir/${unit.path[0]}.json"]
+            if unit.image is .Some(extension) { files.push("$dir/${unit.path[0]}.$extension") }
+            entries.push(json.field("files", json.texts(files)))
+        }
+    }
+    .Object(entries)
+}
+
+priv fn section_of(target: str) -> str {
+    match target {
+        "serverSettings" => "settings",
+        _ => target.clone(),
+    }
+}
+
+priv fn title_of(status: freeze.Status) -> str {
+    match status {
+        .Unmanaged => "Unmanaged: present in T3 but not declared in Nix",
+        .Diverged => "Diverged from declared default: T3 edits the declaration no longer matches; replace the declaration",
+        .Managed => "Managed and unchanged (--include-managed): repeats existing declarations",
+    }
+}
+
+priv fn is_expressible(path: Vec<str>) -> bool { !path.is_empty() && !std.slice.any(path, { segment => segment == "" || segment.contains(".") }) }
+
+priv fn origin_of(unit: freeze.Unit) -> str { if unit.op is .Some(op) { op.origin() } else { "" } }
+
+priv fn place_of(unit: freeze.Unit) -> str { "${unit.target} ${json.spaced(json.texts(unit.path))}" }
+
+priv fn assign(mut draft: Draft, unit: freeze.Unit, path: Vec<str>, comments: Vec<str>) {
+    let lines: Vec<str> = titled(mut draft, unit)
+    for comment in comments { lines.push(comment.clone()) }
+    draft.lines.push(.Assign { path: path.clone(), value: unit.value.clone(), comments: lines })
+}
+
+priv fn titled(mut draft: Draft, unit: freeze.Unit) -> Vec<str> {
+    if draft.titled { return [] }
+    draft.titled = true
+    [title_of(unit.status)]
+}
+
+priv fn place(request: freeze.Request, unit: freeze.Unit, mut draft: Draft) fails { errors.Error } {
+    let mode: str = request.mode.clone()
+    let origin: str = origin_of(unit)
+    let where_: str = place_of(unit)
+    let comments: Vec<str> = []
+    if unit.status is .Diverged && origin != "" { comments.push("declared at $origin") }
+    if unit.scrubbed { comments.push("secret or runtime fields omitted; supply them at runtime") }
+    match unit.kind {
+        .Rules => place_rules(unit, mode, mut draft),
+        .Theme => place_theme(request, unit, comments, mut draft),
+        .Removed => draft.notes.push("$where_ was removed in T3; drop $origin"),
+        .RemovedMembers => {
+            let place: str = if unit.path.is_empty() { "${unit.target} rules" } else { where_ }
+            draft.notes.push("$place: ${json.canonical(unit.value)} declared member(s) were removed in T3; drop them from $origin")
+        }
+        .Members => place_members(unit, comments, mut draft),
+        .Leaf => place_leaf(unit, comments, mut draft),
+        .Value => place_value(unit, mode, comments, mut draft)?,
+    }
+}
+
+priv fn place_rules(unit: freeze.Unit, mode: str, mut draft: Draft) {
+    let .List(rules) = unit.value else { return }
+    if draft.rules_owner is .Some(owner) {
+        draft.notes.push("keybindings: ${rules.len()} rule(s) must be merged into $owner by hand (see --format json)")
+        return
+    }
+    let comments: Vec<str> = [title_of(unit.status)]
+    if draft.rules_mode != mode {
+        comments.push("uses existing keybindings.${draft.rules_mode} mode (Home Manager allows only one of enforce or default)")
+    }
+    draft.rules.push(nix_format.Group { comments, items: rules.clone() })
+}
+
+priv fn place_members(unit: freeze.Unit, comments: Vec<str>, mut draft: Draft) {
+    let .List(members) = unit.value else { return }
+    if !is_expressible(unit.path) {
+        draft.notes.push("${place_of(unit)}: add members to ${origin_of(unit)} by hand (see --format json)")
+        return
+    }
+    let lines: Vec<str> = [title_of(unit.status)]
+    for comment in comments { lines.push(comment.clone()) }
+    let group: nix_format.Group = nix_format.Group { comments: lines, items: members.clone() }
+    for i in 0..draft.members.len() {
+        if draft.members[i].target == unit.target && draft.members[i].path == unit.path {
+            draft.members[i].groups.push(group)
+            return
+        }
+    }
+    draft.members.push(Members { target: unit.target.clone(), path: unit.path.clone(), groups: [group] })
+}
+
+priv fn place_leaf(unit: freeze.Unit, comments: Vec<str>, mut draft: Draft) {
+    let section: str = section_of(unit.target)
+    let group: Vec<str> = if unit.group is .Some(found) { found.clone() } else { [] }
+    let typed: bool = unit.op is .Some(op) && op.source.starts_with("programs.t3.$section.leaves.")
+    if !typed || !is_expressible(group) {
+        draft.notes.push("${place_of(unit)}: merge into ${origin_of(unit)} by hand (see --format json)")
+        return
+    }
+    let path: Vec<str> = ["programs", "t3", section, "leaves", std.text.join(group, "."), "value"]
+    for i in group.len()..unit.path.len() { path.push(unit.path[i].clone()) }
+    let lines: Vec<str> = []
+    if !draft.explained { lines.push("leaves values join the existing leaves declaration and keep its mode") }
+    draft.explained = true
+    for comment in comments { lines.push(comment.clone()) }
+    assign(mut draft, unit, path, lines)
+}
+
+priv fn place_value(unit: freeze.Unit, mode: str, comments: Vec<str>, mut draft: Draft) fails { errors.Error } {
+    let where_: str = place_of(unit)
+    if unit.missing_provider is .Some(id) {
+        draft.notes.push(
+            "$where_: references undeclared provider instance ${json.canonical(json.text(id))}; declare programs.t3.providers.${nix_format.name(id)?} first, or configure via programs.t3.roles.* with allowExternalInstance = true (see --format json)",
+        )
+        return
+    }
+    if unit.invalid_selection {
+        draft.notes.push(
+            "$where_: ModelSelection failed validation (disabled provider/textGenerator or invalid selection); fix or enable the referenced instance before declaring it (see --format json)",
+        )
+        return
+    }
+    if unit.target == SERVER && unit.path.len() == 1 && std.slice.any(SEEDS, { name => name == unit.path[0] }) {
+        assign(mut draft, unit, ["programs", "t3", unit.path[0].clone()], comments)
+        if mode != "default" { draft.lines.push(.Assign { path: ["programs", "t3", "${unit.path[0]}Mode"], value: json.text(mode), comments: [] }) }
+        return
+    }
+    let preference: bool = unit.target == SERVER && unit.path.len() >= 2 && unit.path[0] == PREFERENCES
+    if !preference && is_expressible(unit.path) {
+        assign(mut draft, unit, ["programs", "t3", section_of(unit.target), mode.clone(), std.text.join(unit.path, ".")], comments)
+        return
+    }
+    let lines: Vec<str> = if draft.extra_titled { [] } else { [title_of(unit.status)] }
+    draft.extra_titled = true
+    for comment in comments { lines.push(comment.clone()) }
+    if preference && unit.path.len() == 2 {
+        lines.push("per-instance preferences require recordEntry (or set programs.t3.providers.${nix_format.name(unit.path[1])?}.{hiddenModels,modelOrder})")
+    }
+    draft.extra.push(nix_format.Group { comments: lines, items: [extra_operation(unit, mode)] })
+}
+
+priv fn extra_operation(unit: freeze.Unit, mode: str) -> json.Value {
+    let entry: bool = unit.target == SERVER
+        && unit.path.len() == 2
+        && std.slice.any(freeze.RECORD_ROOTS, { name => name == unit.path[0] })
+        && unit.value is .Object(_)
+    .Object([
+        json.field("id", json.text("freeze.${unit.target}.${json.readable_line(json.texts(unit.path))}")),
+        json.field("target", json.text(unit.target)),
+        json.field("path", json.texts(unit.path)),
+        json.field("mode", json.text(mode)),
+        json.field("strategy", json.text(if entry { "recordEntry" } else { "atomic" })),
+        json.field("value", unit.value.clone()),
+        json.field("retire", json.text(if entry { "removeEntryIfOwned" } else { "removeKey" })),
+    ])
+}
+
+priv fn place_theme(request: freeze.Request, unit: freeze.Unit, comments: Vec<str>, mut draft: Draft) {
+    let id: str = unit.path[0].clone()
+    let path: Vec<str> = ["programs", "t3", "themes", id.clone()]
+    let lines: Vec<str> = titled(mut draft, unit)
+    for comment in comments { lines.push(comment.clone()) }
+    let .Some(dir) = request.output_dir else {
+        path.push("settings")
+        draft.lines.push(.Assign { path, value: unit.value.clone(), comments: lines })
+        place_theme_mode(request, id, mut draft)
+        if unit.image is .Some(extension) { draft.notes.push("themes $id: export its $extension background with --output-dir DIR, then set programs.t3.themes.$id.background") }
+        return
+    }
+    if !std.path.is_abs(dir) { lines.push("paths are relative to the directory where freeze ran") }
+    path.push("source")
+    draft.lines.push(.Path { path, file: "$dir/$id.json", comments: lines })
+    if unit.image is .Some(extension) { draft.lines.push(.Path { path: ["programs", "t3", "themes", id.clone(), "background"], file: "$dir/$id.$extension", comments: [] }) }
+    place_theme_mode(request, id, mut draft)
+}
+
+priv fn place_theme_mode(request: freeze.Request, id: str, mut draft: Draft) {
+    draft.lines.push(.Assign { path: ["programs", "t3", "themes", id.clone(), "mode"], value: json.text(request.mode), comments: [] })
+}

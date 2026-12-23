@@ -1,0 +1,372 @@
+namespace bump_ci
+
+const PROGRAM: str = "iced-t3 bump-ci"
+const AGENT: str = "iced-t3-bump"
+const TOKEN: str = "GITHUB_TOKEN"
+const BASE: str = "main"
+const BRANCH: str = "chore/bump-t3"
+const HELD_BRANCH: str = "chore/bump-t3-held"
+const FACTS: str = "releases/upstream.facts.json"
+const CODEC: str = "releases/upstream.codec.mjs"
+const REQUIRED: [str; 3] = [CODEC, FACTS, bump.PIN]
+const OPTIONAL: [str; 2] = ["manifest/examples/full-compiled.json", "manifest/examples/minimal-compiled.json"]
+const MAX_FILE_BYTES: u64 = 33_554_432
+const CAPABILITY: str = "serverClientSettingsSync"
+const MARKERS: str = "pr58867Markers"
+const UPSTREAM_CHANGE: str = "pingdotgg/t3code#58867"
+const HELP: str = r##"usage: iced-t3 bump-ci <command> [options]
+
+commands:
+  dedupe --repository OWNER/NAME --main-sha SHA --candidate FILE
+      Print `duplicate` when an open bump pull request on main already pins the
+      candidate on top of the current main commit, and `proceed` otherwise. A
+      chore/bump-t3 pull request also needs squash auto-merge; a held
+      chore/bump-t3-held pull request does not. Reads GITHUB_TOKEN. Failures
+      are logged to stderr and fail open to `proceed`.
+  write-output [--pin FILE] --github-output FILE
+      Validate the pinned release tag and append `changed=true` and
+      `new_tag=<tag>` to the GitHub Actions output file.
+  apply-artifact [--artifact DIR] [--dest DIR] --tag TAG
+      Validate the bump artifact against the file allowlist and the expected
+      tag, copy it over the checkout without following symlinks, and remove the
+      artifact. The codec module is read as text and never run.
+  check-hold --base-facts FILE --candidate-facts FILE [--t3-bin FILE]
+             [--github-output FILE]
+      Print `hold=true|false` and `hold_reason=...`. Hold when the client
+      settings sync capability changed or the extracted facts degraded.
+"##
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let command: str = if args.is_empty() { "" } else { args[0].to_str() ?? "" }
+    if command == "-h" || command == "--help" { return finish(errors.EXIT_OK, HELP, "") }
+    let rest: Vec<std.bytes.Bytes> = if args.is_empty() { [] } else { args.view_of()[1..].to_vec() }
+    try {
+        match command {
+            "dedupe" => dedupe(rest)?,
+            "write-output" => write_output(rest)?,
+            "apply-artifact" => apply_artifact(rest)?,
+            "check-hold" => check_hold(rest)?,
+            _ => fail errors.usage("$PROGRAM: error: expected dedupe, write-output, apply-artifact or check-hold"),
+        }
+    } catch {
+        errors.Error { kind, detail } => if kind is .Usage { finish(errors.exit_code(kind), "", "$detail\n") } else {
+            finish(errors.exit_code(.General), "", "bump-t3 $command: $detail\n")
+        },
+    }
+}
+
+priv fn finish(code: u8, out: str, err: str) -> reconcile_cli.Outcome { reconcile_cli.Outcome { code, out: out.clone(), err: err.clone(), command: [] } }
+
+priv fn grammar(command: str, valued: Vec<str>) -> flags.Grammar { flags.Grammar { place: "$PROGRAM $command", valued: valued.clone() } }
+
+priv fn read_object(path: str, label: str) -> json.Value needs { std.os.Libc } fails { errors.Error } {
+    let document: json.Value = parse_object(sys_posix.read_external(path, MAX_FILE_BYTES)?, label)?
+    document
+}
+
+priv fn parse_object(data: [u8], label: str) -> json.Value fails { errors.Error } {
+    let document: json.Value = json.parse(data, label) catch { errors.Error { detail, .. } => fail errors.general("$label is not valid JSON: $detail") }
+    if !(document is .Object(_)) { fail errors.general("$label is not a JSON object") }
+    document
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { errors.Error } {
+    try {
+        let file: std.os.Fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+    } catch { std.sys.IoError { .. } => fail errors.general("cannot append to $path") }
+}
+
+priv fn refuse_unsafe_tag(tag: str, shown: str) fails { errors.Error } { if !bump.is_tag(tag) { fail errors.general("refusing unsafe release tag: $shown") } }
+
+priv fn write_output(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs { std.sys.Fs, std.os.Libc } fails { errors.Error } {
+    let shape_: flags.Grammar = grammar("write-output", ["--pin", "--github-output"])
+    let parsed: flags.Parsed = flags.parse(args, shape_)?
+    if parsed.help { return finish(errors.EXIT_OK, HELP, "") }
+    let output: str = parsed.required(shape_, "--github-output")?
+    let pin: json.Value = read_object(parsed.value("--pin") ?? bump.PIN, bump.PIN)?
+    let tag: str = text_of(pin, "tag")
+    refuse_unsafe_tag(tag, json.shown(pin, "tag"))?
+    append(output, "changed=true\nnew_tag=$tag\n")?
+    finish(errors.EXIT_OK, "", "")
+}
+
+priv fn text_of(document: json.Value, key: str) -> str { if json.get(document, key) is .Some(found) && found is .Str(text) { text.clone() } else { "" } }
+
+priv fn dedupe(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { errors.Error } {
+    let shape_: flags.Grammar = grammar("dedupe", ["--repository", "--main-sha", "--candidate"])
+    let parsed: flags.Parsed = flags.parse(args, shape_)?
+    if parsed.help { return finish(errors.EXIT_OK, HELP, "") }
+    let search: Search = Search {
+        repository: parsed.required(shape_, "--repository")?,
+        main_sha: parsed.required(shape_, "--main-sha")?,
+        candidate: .Null,
+        token: "",
+        log: [],
+    }
+    let candidate: str = parsed.required(shape_, "--candidate")?
+    let duplicate: bool = search.run(candidate) catch { errors.Error { detail, .. } => {
+        search.log.push("check failed, continuing with the bump: $detail")
+        false
+    } }
+    let notes: str = ""
+    for line in search.log { notes.push("bump-t3 dedupe: $line\n") }
+    finish(errors.EXIT_OK, if duplicate { "duplicate\n" } else { "proceed\n" }, notes)
+}
+
+struct Search {
+    repository: str
+    main_sha: str
+    candidate: json.Value
+    token: str
+    log: Vec<str>
+}
+
+priv fn Search.run(mut search: Search, candidate: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { errors.Error } {
+    search.token = std.sys.Env.var(TOKEN) ?? ""
+    if search.token == "" { fail errors.general("$TOKEN is not set") }
+    let parts: Vec<str> = [part.clone() for part in search.repository.split("/")]
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" { fail errors.general("repository is not OWNER/NAME") }
+    if !shape.is_hex(search.main_sha, 40) { fail errors.general("main SHA is not a full commit SHA") }
+    search.candidate = read_object(candidate, "candidate pin")?
+    let base: str = "${github.API}/repos/${escaped(parts[0])}/${escaped(parts[1])}"
+    for branch in [BRANCH, HELD_BRANCH] {
+        let listed: json.Value = search.fetch("$base/pulls?state=open&head=${escaped("${parts[0]}:$branch")}&base=$BASE")?
+        let .List(pulls) = listed else { continue }
+        if pulls.is_empty() { search.log.push("no open bump pull request on $branch") }
+        for pull in pulls {
+            if search.matches(base, pull, branch)? { return true }
+        }
+    }
+    false
+}
+
+priv fn escaped(text: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+priv fn Search.fetch(search: Search, url: str) -> json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { errors.Error } {
+    let reply: github.Reply = github.get(AGENT, url, .Some(search.token.clone()))?
+    if reply.redirected { fail errors.general("GET $url failed: refusing redirect") }
+    if !reply.ok { fail errors.general("GET $url failed: ${reply.reason}") }
+    json.parse(std.bytes.of_str(reply.body), "reply")?
+}
+
+priv fn member_text(document: json.Value, path: [str]) -> str {
+    let at: json.Value = document.clone()
+    for key in path {
+        let .Some(found) = json.get(at, key) else { return "" }
+        let next: json.Value = found.to_owned()
+        at = next
+    }
+    if at is .Str(text) { text.clone() } else { "" }
+}
+
+priv fn Search.matches(mut search: Search, base: str, pull: json.Value, branch: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { errors.Error } {
+    if !(pull is .Object(_)) { return false }
+    let name: str = "pull request #${json.shown(pull, "number")}"
+    if member_text(pull, ["head", "ref"]) != branch || member_text(pull, ["base", "ref"]) != BASE {
+        search.log.push("$name does not merge $branch into $BASE")
+        return false
+    }
+    if branch == BRANCH && unicode.lower(member_text(pull, ["auto_merge", "merge_method"])) != "squash" {
+        search.log.push("$name does not have squash auto-merge enabled")
+        return false
+    }
+    let head: str = member_text(pull, ["head", "sha"])
+    if !shape.is_hex(head, 40) {
+        search.log.push("$name has an invalid head SHA")
+        return false
+    }
+    let commit: json.Value = search.fetch("$base/commits/$head")?
+    let parents: Vec<str> = if json.get(commit, "parents") is .Some(found) && found is .List(items) { [text_of(item, "sha") for item in items] } else { [] }
+    if parents.len() != 1 || parents[0] != search.main_sha {
+        search.log.push("$name head $head has parents ${quoted_list(parents)}, not current $BASE ${search.main_sha}")
+        return false
+    }
+    let contents: json.Value = search.fetch("$base/contents/${bump.PIN}?ref=$head")?
+    if text_of(contents, "encoding") != "base64" || text_of(contents, "content") == "" {
+        search.log.push("$name returned ${bump.PIN} without base64 content")
+        return false
+    }
+    let packed: str = text_of(contents, "content").replace("\n", "")
+    let data: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(packed), .Standard) catch { std.Malformed { .. } => fail errors.general("$name returned malformed base64") }
+    let pinned: json.Value = json.parse(data, bump.PIN)?
+    let tag: str = json.shown(search.candidate, "tag")
+    if !json.equal(pinned, search.candidate) {
+        search.log.push("$name pins ${json.shown(pinned, "tag")}, candidate pins $tag")
+        return false
+    }
+    search.log.push("$name already pins $tag on top of $BASE ${search.main_sha}")
+    true
+}
+
+priv fn quoted_list(items: Vec<str>) -> str { "[${std.text.join([unicode.quoted(item) for item in items], ", ")}]" }
+
+priv fn apply_artifact(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs { std.sys.Fs, std.os.Libc } fails { errors.Error } {
+    let shape_: flags.Grammar = grammar("apply-artifact", ["--artifact", "--dest", "--tag"])
+    let parsed: flags.Parsed = flags.parse(args, shape_)?
+    if parsed.help { return finish(errors.EXIT_OK, HELP, "") }
+    let tag: str = parsed.required(shape_, "--tag")?
+    refuse_unsafe_tag(tag, unicode.quoted(tag))?
+    let artifact: str = sys_posix.clean_path(parsed.value("--artifact") ?? ".bump-artifact")
+    let found: Vec<str> = collect(artifact)?
+    let unexpected: Vec<str> = [rel.clone() for rel in found if !contains(REQUIRED, rel) && !contains(OPTIONAL, rel)]
+    let missing: Vec<str> = [rel.clone() for rel in REQUIRED if !found.contains(rel)]
+    if !unexpected.is_empty() || !missing.is_empty() {
+        fail errors.general("artifact files do not match the allowlist: unexpected=${quoted_list(unexpected)} missing=${quoted_list(missing)}")
+    }
+    let payloads: Vec<std.bytes.Bytes> = []
+    for rel in found {
+        let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow("$artifact/$rel", MAX_FILE_BYTES) catch {
+            std.sys.IoError { .. } => fail errors.general("cannot read $rel as a regular file of at most $MAX_FILE_BYTES bytes"),
+        }
+        check_payload(rel, data, tag)?
+        payloads.push(data)
+    }
+    let root: str = sys_posix.resolve_path(parsed.value("--dest") ?? ".")?
+    for rel in found { check_destination(root, rel)? }
+    for i in 0..found.len() { bump.place("$root/${found[i]}", payloads[i])? }
+    std.sys.Fs.remove_tree(artifact) catch { std.sys.IoError { .. } => fail errors.general("cannot remove $artifact") }
+    finish(errors.EXIT_OK, "", "")
+}
+
+priv fn contains(names: [str], wanted: str) -> bool { std.slice.any(names, { name => name == wanted }) }
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { errors.Error } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch { std.sys.IoError { kind, .. } => {
+        if !(kind is .NotFound) { fail errors.general("cannot inspect $path") }
+        .None
+    } }
+}
+
+priv fn collect(root: str) -> Vec<str> needs { std.sys.Fs } fails { errors.Error } {
+    if !(kind_of(root)? is .Some(kind) && kind is .Dir) { fail errors.general("$root is not a real directory") }
+    let found: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let prefix: str = pending.pop() catch { std.NotFound { .. } => break }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("$root/$prefix") catch { std.sys.IoError { .. } => fail errors.general("cannot list $root") }
+        for entry in entries {
+            let rel: str = "$prefix${entry.name}"
+            let .Some(kind) = kind_of("$root/$rel")? else { fail errors.general("artifact changed while it was read: $rel") }
+            match kind {
+                .Symlink => fail errors.general("artifact contains a symlink: $rel"),
+                .Dir => pending.push("$rel/"),
+                .File => found.push(rel),
+                .Other => fail errors.general("artifact contains a non-regular file: $rel"),
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+priv fn check_payload(rel: str, data: [u8], tag: str) fails { errors.Error } {
+    if rel == CODEC {
+        let source: str = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail errors.general("$rel is not valid UTF-8") }
+        let seen: esm.Scan = esm.scan(source)
+        if seen.has_comment { fail errors.general("$rel contains a comment") }
+        if !seen.is_module { fail errors.general("$rel is not an ES module") }
+        return
+    }
+    let document: json.Value = parse_object(data, rel)?
+    if rel == bump.PIN && text_of(document, "tag") != tag { fail errors.general("$rel tag does not match the bump job output") }
+}
+
+priv fn check_destination(root: str, rel: str) needs { std.sys.Fs } fails { errors.Error } {
+    let parts: Vec<str> = [part.clone() for part in rel.split("/")]
+    let at: str = root.clone()
+    for part in parts.view_of()[..parts.len() - 1] {
+        at.push("/")
+        at.push(part)
+        if !(kind_of(at)? is .Some(kind) && kind is .Dir) { fail errors.general("refusing to write through non-directory or symlink: $at") }
+    }
+    let .Some(kind) = kind_of("$root/$rel")? else { return }
+    if kind is .Symlink { fail errors.general("refusing to overwrite symlink: $rel") }
+    if !(kind is .File) { fail errors.general("refusing to overwrite non-regular file: $rel") }
+}
+
+priv fn check_hold(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs { std.sys.Fs, std.os.Libc } fails { errors.Error } {
+    let shape_: flags.Grammar = grammar("check-hold", ["--base-facts", "--candidate-facts", "--t3-bin", "--github-output"])
+    let parsed: flags.Parsed = flags.parse(args, shape_)?
+    if parsed.help { return finish(errors.EXIT_OK, HELP, "") }
+    let base_path: str = parsed.required(shape_, "--base-facts")?
+    let candidate_path: str = parsed.required(shape_, "--candidate-facts")?
+    let reasons: Vec<str> = []
+    let base: Option<facts.Facts> = load_facts(base_path, "base", mut reasons)
+    let candidate: Option<facts.Facts> = load_facts(candidate_path, "candidate", mut reasons)
+    if candidate is .Some(next) {
+        reasons.append_move(identity_problems(next))
+        if parsed.value("--t3-bin") is .Some(binary) { reasons.append_move(binary_problems(next, binary)) }
+        if base is .Some(current) { reasons.append_move(differences(current, next)) }
+    }
+    let reason: str = unicode.collapse_spaces(std.text.join(reasons, "; "))
+    let out: str = "hold=${!reasons.is_empty()}\nhold_reason=$reason\n"
+    if parsed.value("--github-output") is .Some(path) { append(path, out)? }
+    finish(errors.EXIT_OK, out, "")
+}
+
+priv fn load_facts(path: str, role: str, mut reasons: Vec<str>) -> Option<facts.Facts> needs { std.os.Libc } {
+    let loaded: Option<facts.Facts> = try { .Some(facts.load(path)?) } catch { errors.Error { detail, .. } => {
+        reasons.push("the $role facts are unusable: $detail")
+        .None
+    } }
+    let .Some(found) = loaded else { return .None }
+    let capabilities: json.Value = found.section("capabilities")
+    if !(json.get(capabilities, CAPABILITY) is .Some(flag) && flag is .Bool(_)) { reasons.push("the $role facts do not state $CAPABILITY") }
+    if marker_names(found).is_empty() { reasons.push("the $role facts name no $MARKERS") }
+    .Some(found)
+}
+
+priv fn marker_names(catalog: facts.Facts) -> Vec<str> {
+    let names: Vec<str> = catalog.names("capabilities", MARKERS)
+    names.sort()
+    names
+}
+
+priv fn identity_problems(candidate: facts.Facts) -> Vec<str> {
+    let tag: str = text_of(candidate.root, "sourceTag")
+    if bump.version_of(tag) is .Some(version) && version == candidate.runtime { return [] }
+    ["the candidate facts describe runtime ${candidate.runtime} but were extracted from ${unicode.quoted(tag)}"]
+}
+
+priv fn binary_problems(candidate: facts.Facts, binary: str) -> Vec<str> needs { std.sys.Fs } {
+    let announced: bool = facts.announces_sync(binary) catch { errors.Error { detail, .. } => return ["the T3 runtime could not be inspected: $detail"] }
+    if announced == candidate.syncs_client_settings() { return [] }
+    ["the T3 runtime ${if announced { "contains" } else { "lacks" }} the client settings sync marker but the candidate facts say $CAPABILITY=${!announced} ($UPSTREAM_CHANGE)"]
+}
+
+priv fn differences(base: facts.Facts, candidate: facts.Facts) -> Vec<str> {
+    let out: Vec<str> = []
+    let before: bool = base.syncs_client_settings()
+    let after: bool = candidate.syncs_client_settings()
+    if before != after { out.push("$CAPABILITY changed from $before to $after ($UPSTREAM_CHANGE)") }
+    if marker_names(base) != marker_names(candidate) { out.push("$MARKERS changed") }
+    let .Object(sections) = base.root else { return out }
+    for section in sections {
+        if !(section.value is .Object(_)) || section.key == "capabilities" { continue }
+        let next: json.Value = candidate.section(section.key)
+        if degraded(section.value, next) { out.push("${section.key} shrank from ${size_of(section.value)} to ${size_of(next)} entries") }
+        if section.key == "clientSettings" || section.key == "desktopSettings" { continue }
+        let .Object(members) = section.value else { continue }
+        for member in members {
+            let found: json.Value = if json.get(next, member.key) is .Some(value) { value.to_owned() } else { .Null }
+            if degraded(member.value, found) { out.push("${section.key}.${member.key} shrank from ${size_of(member.value)} to ${size_of(found)} entries") }
+        }
+    }
+    out
+}
+
+priv fn degraded(before: json.Value, after: json.Value) -> bool { size_of(before) > 0 && size_of(after) * 2 < size_of(before) }
+
+priv fn size_of(value: json.Value) -> u64 {
+    match value {
+        .Object(entries) => entries.len(),
+        .List(items) => items.len(),
+        _ => 0,
+    }
+}

@@ -1,0 +1,188 @@
+namespace runner
+
+priv fn cli(base: str, line: str) -> reconcile_cli.Outcome needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} {
+    let args: Vec<std.bytes.Bytes> = []
+    for word in line.replace("@PROFILE@", "--state-dir @BASE@/state --manifest @BASE@/manifest.json").replace("@BASE@", base).split(" ") {
+        let raw: Vec<u8> = []
+        raw.push_str(word)
+        args.push(std.bytes.Bytes.from_vec(move raw))
+    }
+    reconcile_cli.run(args, NOON)
+}
+
+priv fn code_of(base: str, line: str) -> u8 needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} { cli(base, line).code }
+
+test "the command line reports each outcome with its exit code" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        put("$base/manifest.json", manifest_v2(base, Parts { operations: "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "2", "")}" }))?
+        for bad in [
+            "",
+            "nothing",
+            "apply",
+            "apply --state-dir @BASE@/state",
+            "apply @PROFILE@ --json",
+            "apply @PROFILE@ extra",
+            "diff @PROFILE@ --server-owner-db @BASE@/db",
+            "diff @PROFILE@ --verbose",
+            "adopt @PROFILE@",
+            "adopt @PROFILE@ --all --operation-id server.a",
+            "exec @PROFILE@",
+            "exec @PROFILE@ --",
+        ] {
+            let outcome: reconcile_cli.Outcome = cli(base, bad)
+            assert "$bad ${outcome.code}" == "$bad 2"
+            assert outcome.out == "" && outcome.err != ""
+        }
+        assert text_of("$base/state/settings.json") == "absent"
+        for good in ["--help", "apply --help", "diff -h", "adopt -h", "exec -h"] { assert code_of(base, good) == 0 }
+        assert code_of(base, "diff @PROFILE@") == 0
+        assert code_of(base, "diff @PROFILE@ --check") == 8
+        assert files_in("$base/state") == "absent"
+        assert cli(base, "apply @PROFILE@").out.contains("applied=2")
+        assert code_of(base, "diff @PROFILE@ --check") == 0
+        put("$base/state/settings.json", r#"{"a": 5}"#)?
+        assert code_of(base, "apply @PROFILE@") == 0
+        assert doc("$base/state/settings.json") == r#"{"a":5}"#
+        assert code_of(base, "adopt @PROFILE@ --operation-id server.a") == 0
+        assert doc("$base/state/settings.json") == r#"{"a":1}"#
+        assert code_of(base, "adopt @PROFILE@ --operation-id missing") == 7
+        put("$base/state/settings.json", r#"{"a": 1"#)?
+        assert code_of(base, "apply @PROFILE@") == 7 && code_of(base, "diff @PROFILE@ --check") == 7
+        put("$base/state/settings.json", "[]")?
+        assert code_of(base, "apply @PROFILE@") == 5 && code_of(base, "diff @PROFILE@") == 5 && code_of(base, "diff @PROFILE@ --check") == 8
+        assert code_of(base, "apply --state-dir @BASE@/state --manifest @BASE@/missing.json") != 0
+    }
+}
+
+test "diff --json lists events, totals and the pending desktop exit" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-json")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        put("$base/manifest.json", manifest_v2(base, Parts { operations: "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "2", "")}" }))?
+        assert code_of(base, "apply @PROFILE@") == 0
+        put("$base/manifest.json", manifest_v2(base, Parts { operations: "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "3", "")}" }))?
+        hold(base, "elsewhere-1")?
+        let outcome: reconcile_cli.Outcome = cli(base, "diff @PROFILE@ --json --check")
+        assert outcome.code == 8
+        let report: json.Value = json.parse(outcome.out, "diff")?
+        assert json.get(report, "pendingDesktopExit") is .Some(flag) && json.canonical(flag) == "true"
+        assert json.get(report, "pendingRecovery") is .Some(recovery) && json.canonical(recovery) == "false"
+        assert json.get(report, "summary") is .Some(summary)
+            && json.canonical(summary) == r#"{"applied":0,"deferred":1,"migrated":0,"preserved-user-edit":0,"retired":0,"unchanged":1}"#
+        assert json.get(report, "events") is .Some(events) && json.canonical(events).contains(r#""action":"deferred""#)
+        assert cli(base, "apply @PROFILE@").out.contains("Desktop changes are deferred until T3 Code Desktop exits.")
+        assert code_of(base, "diff @PROFILE@ --check") == 8
+    }
+}
+
+test "adopt asks for a retry when the desktop blocks a selected declaration" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-adopt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let server: str = "$base/state/settings.json"
+        let client: str = "$base/state/client.json"
+        let sea: str = "$base/state/themes/sea.json"
+        let locked: str = TARGETS.replace(r#""format": "theme-files","#, r#""format": "theme-files", "deferLocks": ["@BASE@/Lock"],"#)
+        let ops: str = "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "2", "")}, ${atomic("client", "c", "3", "")}"
+        let parts: Parts = Parts { operations: ops, themes: theme(base, "sea", "{}", "", "default")?, targets: locked }
+        assert run_with(base, parts, NOON)? == "a:applied b:applied c:applied sea:applied"
+        put(client, r#"{"b": 9, "c": 3}"#)?
+        put(sea, r#"{"mine":1}"#)?
+        for holder in [live_holder()?, "elsewhere-1"] {
+            put(server, r#"{"a": 9}"#)?
+            hold(base, holder)?
+            for line in ["--operation-id client.b", "--operation-id server.a --operation-id client.b", "--operation-id theme:sea", "--all"] {
+                let blocked: reconcile_cli.Outcome = cli(base, "adopt @PROFILE@ $line")
+                assert "$line ${blocked.code}" == "$line 8"
+                assert blocked.err.contains("Run the same adopt command again after T3 Code Desktop exits.") && blocked.out.contains("deferred=")
+            }
+            assert doc(server) == r#"{"a":1}"# && doc(client) == r#"{"b":9,"c":3}"# && doc(sea) == r#"{"mine":1}"#
+            put(server, r#"{"a": 9}"#)?
+            for line in ["--operation-id server.a", "--operation-id client.c", "--operation-id server.a --operation-id client.c"] {
+                let free: reconcile_cli.Outcome = cli(base, "adopt @PROFILE@ $line")
+                assert "$line ${free.code} ${free.err}" == "$line 0 "
+            }
+            assert doc(server) == r#"{"a":1}"#
+        }
+        release(base)?
+        assert code_of(base, "apply @PROFILE@") == 0 && doc(client) == r#"{"b":9,"c":3}"# && doc(sea) == r#"{"mine":1}"#
+        let settled: reconcile_cli.Outcome = cli(base, "adopt @PROFILE@ --all")
+        assert settled.code == 0 && settled.err == "" && doc(client) == r#"{"b":2,"c":3}"# && doc(sea) == "{}"
+    }
+}
+
+test "adopt asks for a retry when an unreadable file or a pending commit blocks it" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-stuck")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let client: str = "$base/state/client.json"
+        let nested: str = atomic("client", "b", "2", "").replace(r#""path": ["b"]"#, r#""path": ["box", "b"]"#)
+        let parts: Parts = Parts { operations: "${atomic("server", "a", "1", "")}, $nested" }
+        assert run_with(base, parts, NOON)? == "a:applied box.b:applied"
+        hold(base, "elsewhere-1")?
+        for torn in ["{\"box\": ", r#"{"box": 5}"#] {
+            put(client, torn)?
+            assert "$torn ${code_of(base, "adopt @PROFILE@ --operation-id client.b")}" == "$torn 8"
+            assert code_of(base, "adopt @PROFILE@ --operation-id server.a") == 0 && text_of(client) == torn
+        }
+        release(base)?
+        put(client, "{}")?
+        put("$base/state/settings.json", r#"{"a": 1, "z": 0}"#)?
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        assert crash_at("after_journal_write", base, parts)? == "crash after_journal_write"
+        hold(base, "elsewhere-1")?
+        let stuck: reconcile_cli.Outcome = cli(base, "adopt @PROFILE@ --operation-id server.a")
+        assert stuck.code == 8 && stuck.err.contains("Run the same adopt command again") && stuck.out.contains("Recovery of a pending commit is deferred")
+        assert code_of(base, "apply @PROFILE@") == 0
+        release(base)?
+        assert code_of(base, "adopt @PROFILE@ --operation-id server.a") == 0
+        assert doc(client) == r#"{"box":{"b":2}}"#
+    }
+}
+
+test "exec hands over its command only when the profile is settled" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-exec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let parts: Parts = Parts { operations: "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "2", "")}" }
+        let line: str = "exec @PROFILE@ -- program --state-dir x -- y"
+        put("$base/manifest.json", manifest_v2(base, parts))?
+        assert cli(base, line).command.len() == 5
+        std.os.unlink("$base/state/settings.json")?
+        std.os.unlink("$base/state/client.json")?
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        assert crash_at("after_replace:settings.json", base, parts)? == "crash after_replace:settings.json"
+        hold(base, "elsewhere-1")?
+        let refused: reconcile_cli.Outcome = cli(base, line)
+        assert refused.code == 4 && refused.command.is_empty()
+        assert code_of(base, "apply @PROFILE@") == 0
+        assert text_of("$base/state/${commit.JOURNAL}") != "absent"
+        release(base)?
+        let settled: reconcile_cli.Outcome = cli(base, line)
+        assert settled.code == 0 && settled.command.len() == 5 && text_of("$base/state/client.json") != "absent"
+        put("$base/state/settings.json", "[]")?
+        let broken: reconcile_cli.Outcome = cli(base, line)
+        assert broken.code == 5 && broken.command.is_empty()
+    }
+}

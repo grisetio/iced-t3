@@ -1,0 +1,165 @@
+namespace inputs
+
+const MAX_BYTES: u64 = 67_108_864
+const CLIENT: str = "clientSettings"
+const LEGACY_WRAPPER: str = "settings"
+const FLAGS: [(str, str); 7] = [
+    ("--state-dir", "ICED_T3_STATE_DIR"),
+    ("--manifest", "ICED_T3_MANIFEST"),
+    ("--introspection", "ICED_T3_INTROSPECTION"),
+    ("--reconciler", "ICED_T3_RECONCILER"),
+    ("--facts", "ICED_T3_FACTS"),
+    ("--secret-rules", "ICED_T3_SECRET_RULES"),
+    ("--server-owner-db", "ICED_T3_SERVER_OWNER_DB"),
+]
+const STANDARD_FILES: [(str, str); 5] = [
+    ("serverSettings", "settings.json"),
+    ("desktopSettings", "desktop-settings.json"),
+    ("clientSettings", "client-settings.json"),
+    ("keybindings", "keybindings.json"),
+    ("themes", "themes"),
+]
+
+pub struct Split {
+    pub choices: Vec<flags.Choice>
+    pub rest: Vec<std.bytes.Bytes>
+}
+
+pub struct Config {
+    pub state_dir: Option<str>
+    pub manifest: Option<str>
+    pub introspection: Option<str>
+    pub reconciler: Option<str>
+    pub facts: Option<str>
+    pub rules: Option<str>
+    pub server_owner_db: Option<str>
+}
+
+pub struct Declared {
+    pub document: json.Value
+    pub plan: manifest.Manifest
+    pub ops: Vec<operations.Op>
+}
+
+pub struct Inputs {
+    pub declared: Option<Declared>
+    pub defaults: Option<json.Value>
+    pub runtime: Option<str>
+}
+
+pub fn split(args: [std.bytes.Bytes]) -> Split fails { errors.Error } {
+    let found: Split = Split { choices: [], rest: [] }
+    let at: u64 = 0
+    while at < args.len() {
+        let word: str = args[at].to_str() ?? ""
+        if word == "--" { break }
+        at += 1
+        let name: str = word.clone()
+        let value: Option<str> = .None
+        if (try std.text.split_once(word, "=")).ok() is .Some(pair) {
+            name = pair.before.clone()
+            value = .Some(pair.after.clone())
+        }
+        if !std.slice.any(FLAGS, { flag => flag.0 == name }) {
+            found.rest.push(args[at - 1].clone())
+            continue
+        }
+        if value is .None {
+            if at == args.len() { fail errors.usage("$name requires a value") }
+            value = .Some(args[at].to_str() catch { std.Malformed { .. } => fail errors.usage("$name must be valid UTF-8") })
+            at += 1
+        }
+        if std.slice.any(found.choices, { choice => choice.name == name }) { fail errors.usage("$name was given more than once") }
+        let text: str = value ?? ""
+        if text == "" { fail errors.usage("$name requires a non-empty value") }
+        found.choices.push(flags.Choice { name, value: text })
+    }
+    for i in at..args.len() { found.rest.push(args[i].clone()) }
+    found
+}
+
+pub fn resolve(choices: Vec<flags.Choice>) -> Config needs { std.sys.Env } {
+    let picked: Vec<Option<str>> = []
+    for flag in FLAGS { picked.push(oracle.chosen(given(choices, flag.0), flag.1)) }
+    let introspection: Option<str> = picked[2].clone()
+    if given(choices, "--introspection") is .None && given(choices, "--manifest") is .Some(_) { introspection = .None }
+    Config {
+        state_dir: picked[0].clone(),
+        manifest: picked[1].clone(),
+        introspection,
+        reconciler: picked[3].clone(),
+        facts: picked[4].clone(),
+        rules: picked[5].clone(),
+        server_owner_db: picked[6].clone(),
+    }
+}
+
+pub fn load(config: Config, rules: secrets.Rules) -> Inputs needs { std.os.Libc } fails { errors.Error } {
+    let found: Inputs = Inputs { declared: .None, defaults: .None, runtime: .None }
+    if config.manifest is .Some(path) {
+        let declared: Declared = read_manifest(path) catch { errors.Error { .. } => fail errors.general("cannot read a valid compiled manifest from $path") }
+        found.runtime = .Some(declared.plan.runtime.clone())
+        if json.get(declared.document, "defaults") is .Some(defaults) { found.defaults = .Some(defaults.to_owned()) }
+        found.declared = .Some(declared)
+    }
+    if config.introspection is .Some(path) {
+        let info: selected_runtime.Introspection = read_introspection(path, rules) catch {
+            errors.Error { .. } => fail errors.general("cannot read a valid runtime introspection from $path"),
+        }
+        let compiled: str = found.runtime ?? info.version.clone()
+        if compiled != info.version {
+            fail errors.general(
+                "runtime version mismatch: the introspection describes T3 ${json.canonical(json.text(info.version))} but the manifest was compiled for T3 ${json.canonical(json.text(compiled))}; pass matching --introspection and --manifest files",
+            )
+        }
+        found.runtime = .Some(info.version.clone())
+        found.defaults = .Some(info.defaults.clone())
+    }
+    found
+}
+
+pub fn read_manifest(path: str) -> Declared needs { std.os.Libc } fails { errors.Error } {
+    let document: json.Value = json.parse(sys_posix.read_external(path, MAX_BYTES)?, "compiled manifest")?
+    let plan: manifest.Manifest = manifest.load(document, [])?
+    let ops: Vec<operations.Op> = operations.read_all(document)?
+    Declared { document, plan, ops }
+}
+
+pub fn ops_of(found: Inputs) -> Vec<operations.Op> { if found.declared is .Some(declared) { declared.ops.clone() } else { [] } }
+
+pub fn file_of(found: Inputs, target: str) -> str {
+    if found.declared is .Some(declared) && manifest.find_target(declared.plan.targets, target) is .Some(spec) { return spec.path.clone() }
+    for known in STANDARD_FILES {
+        if known.0 == target { return known.1.clone() }
+    }
+    target.clone()
+}
+
+pub fn read_live(root: Option<view std.os.DirFd>, found: Inputs, target: str, record: bool) -> Option<json.Value> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(dir) = root else { return .None }
+    let path: str = file_of(found, target)
+    let .Some(data) = sys_posix.read_file(dir, path)? else { return .None }
+    let document: json.Value = json.parse(data, path) catch { errors.Error { detail, .. } => fail errors.general(detail) }
+    if record != (document is .Object(_)) || (!record && !(document is .List(_))) { fail errors.general("$path: unexpected JSON root type") }
+    if record && wrapper_of(found, target) is .Some(key) && json.has(document, key) { document = profile.unwrap(document, key, target)? }
+    .Some(document)
+}
+
+priv fn wrapper_of(found: Inputs, target: str) -> Option<str> {
+    let .Some(declared) = found.declared else { return if target == CLIENT { .Some(LEGACY_WRAPPER) } else { .None } }
+    for known in declared.plan.shapes {
+        if known.target == target { return known.wrapper_key.clone() }
+    }
+    .None
+}
+
+priv fn given(choices: Vec<flags.Choice>, name: str) -> Option<str> {
+    for choice in choices {
+        if choice.name == name { return .Some(choice.value.clone()) }
+    }
+    .None
+}
+
+priv fn read_introspection(path: str, rules: secrets.Rules) -> selected_runtime.Introspection needs { std.os.Libc } fails { errors.Error } {
+    selected_runtime.decode(json.parse(sys_posix.read_external(path, MAX_BYTES)?, "introspection")?, rules)?
+}

@@ -30,16 +30,24 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
 
-      - name: Formatting and lint
+      - name: Formatting, lint, codec differential, and schema checks
         run: >-
           nix build --no-link
           .#checks.x86_64-linux.formatting
           .#checks.x86_64-linux.deadnix
           .#checks.x86_64-linux.statix
           .#checks.x86_64-linux.workflow-lint
+          .#checks.x86_64-linux.codec-differential
+          .#checks.x86_64-linux.manifest-schema
+          .#checks.x86_64-linux.secret-corpus
 
-      - name: Run Python unit tests
-        run: python3 tests/run.py
+      - name: Build native Blood packages, run Blood checks, and verify closure purity
+        run: nix build --no-link .#checks.x86_64-linux.closure-purity
+
+      - name: Run schema and comment-scanner unit tests
+        run: |
+          python3 -m unittest tests/test_manifest_schema.py
+          python3 checks/no-comments/test_no_comments.py
 
   nix:
     name: Nix (${{ matrix.system }})

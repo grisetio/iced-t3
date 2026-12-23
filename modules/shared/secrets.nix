@@ -1,103 +1,277 @@
-{ lib, oracleLib }:
+{ lib, ... }:
 let
   inherit (builtins)
     all
+    any
     attrNames
+    elem
     elemAt
-    genList
     isAttrs
     isList
     isPath
     isString
     length
     match
+    split
     ;
 
+  rules = builtins.fromJSON (builtins.readFile ../../data/secret-rules.json);
+  fail = msg: throw "iced-t3: ${msg}";
+  reject =
+    path:
+    fail "plaintext secret forbidden at ${lib.showAttrPath path}; use a supported secret reference or supply it at runtime";
+  populated = v: v != null && v != "" && v != [ ] && v != { };
   isSecretProviderRef =
     v:
     isAttrs v
-    &&
-      attrNames v == [
-        "provider"
-        "reference"
-      ]
-    && isString v.provider
-    && v.provider != ""
-    && isString v.reference
-    && v.reference != "";
+    && attrNames v == rules.secretProviderRefKeys
+    && all (key: isString v.${key} && lib.trim v.${key} != "") rules.secretProviderRefKeys;
 
-  isEmptyOrRef = v: v == null || v == "" || v == [ ] || v == { } || isSecretProviderRef v;
-
-  nonSecretEnvNames = [
-    "T3_CLAUDE_LATCH_CAP"
-    "LATCH_AGENT_SOCKET"
-    "CLAUDE_CODE_MAX_CONTEXT_TOKENS"
-  ];
-  nonSecretEnvPatterns = [
-    ".*_PUBLISHABLE_KEY"
-    ".*_CLIENT_ID"
-    ".*_TOKENS"
-    ".*_TOKEN_LIMIT"
-  ];
-  secretEnvNames = [
-    "T3CODE_AUTH_TOKEN"
-    "GITHUB_TOKEN"
-    "GH_TOKEN"
-    "OPENAI_API_KEY"
-    "ANTHROPIC_API_KEY"
-  ];
-  secretEnvPattern = "(.*_)?(API_KEY|APIKEY|SECRET|SECRET_KEY|PASSWORD|PASSWD|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|BEARER_TOKEN|TOKEN)";
+  normalize =
+    name: lib.concatStrings (builtins.filter isString (split "[^a-z0-9]+" (lib.toLower name)));
+  endsWith = suffixes: name: any (suffix: lib.hasSuffix suffix name) suffixes;
+  genericKeys = map normalize rules.genericCredentialKeys;
+  credentialName = name: elem name genericKeys || endsWith rules.credentialKeySuffixes name;
+  headerNames = map normalize rules.secretHeaderNames;
+  envNames = map normalize rules.secretEnvNames;
+  envSuffixes = map normalize rules.secretEnvSuffixes;
+  safeEnvNames = map normalize rules.nonSecretEnvNames;
+  safeEnvSuffixes = map normalize rules.nonSecretEnvSuffixes;
 
   isSecretEnvName =
     name:
     let
-      upper = lib.toUpper (lib.trim name);
+      key = normalize name;
     in
-    !(builtins.elem upper nonSecretEnvNames)
-    && !(builtins.any (p: match p upper != null) nonSecretEnvPatterns)
-    && (builtins.elem upper secretEnvNames || match secretEnvPattern upper != null);
+    !(elem key safeEnvNames || endsWith safeEnvSuffixes key)
+    && (elem key envNames || endsWith envSuffixes key || credentialName key);
 
-  secretHeaderNames = [
-    "authorization"
-    "proxy-authorization"
-    "x-api-key"
-    "api-key"
-    "x-auth-token"
-    "x-access-token"
-    "cookie"
-  ];
-  isSecretHeaderName = name: builtins.elem (lib.toLower (lib.trim name)) secretHeaderNames;
+  isSecretHeaderName =
+    name:
+    let
+      key = normalize name;
+    in
+    elem key headerNames || credentialName key;
 
-  hasUrlCredentials =
-    v:
-    isString v
-    && (
-      match "(.*[^A-Za-z0-9+.-])?[A-Za-z][A-Za-z0-9+.-]*://[^/?#@[:space:]]*:[^/?#@[:space:]]*@.*" v
-      != null
-      || match "(.*[^A-Za-z0-9+.-])?[Hh][Tt][Tt][Pp][Ss]?://[^/?#@[:space:]]+@.*" v != null
+  ascii = lib.stringToCharacters "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_. ";
+  encoded = map (c: "%${lib.toLower (lib.toHexString (lib.strings.charToInt c))}") ascii;
+  decodeName = name: builtins.replaceStrings encoded ascii (lib.toLower name);
+  queryNames = map normalize rules.secretQueryNames;
+  secretQuery =
+    name:
+    let
+      key = normalize (decodeName name);
+    in
+    elem key queryNames || endsWith rules.secretQuerySuffixes key || isSecretEnvName key;
+
+  captures = pattern: text: builtins.filter isList (split pattern text);
+  hasMatch = pattern: text: captures pattern text != [ ];
+  headerPattern =
+    "(^|[^a-z0-9_-])("
+    + lib.concatStringsSep "|" rules.secretHeaderNames
+    + ")[[:space:]]*:[[:space:]]*[^[:space:]]";
+  flagNames = map normalize rules.secretFlagWords;
+  secretFlag =
+    name:
+    let
+      parts = builtins.filter isString (split "[-_]+" name);
+    in
+    any (i: elem (lib.concatStrings (lib.drop i parts)) flagNames) (lib.range 0 (length parts - 1));
+
+  hasSecretArgs =
+    args:
+    let
+      unquoted = builtins.replaceStrings [ "'" "\"" ] [ "" "" ] (lib.toLower args);
+      tokens = builtins.filter (s: isString s && s != "") (split "[[:space:]]+" unquoted);
+      inspect =
+        i: token:
+        let
+          flag = match "--?([a-z0-9_-]+)(=(.*))?" token;
+          next = if i + 1 < length tokens then elemAt tokens (i + 1) else "";
+        in
+        flag != null
+        && secretFlag (elemAt flag 0)
+        && (if elemAt flag 1 != null then elemAt flag 2 != "" else next != "" && !lib.hasPrefix "-" next);
+    in
+    any lib.id (lib.imap0 inspect tokens);
+
+  hasSecretString =
+    text:
+    let
+      lower = lib.toLower text;
+    in
+    (
+      lib.hasInfix "://" text
+      && (
+        hasMatch "://[^/?#@[:space:]]*:[^/?#@[:space:]]*@" text
+        || hasMatch "https?://[^/?#@[:space:]]+@" lower
+      )
+    )
+    || (
+      lib.hasInfix "=" text
+      && (
+        any (m: secretQuery (builtins.head m)) (
+          captures "[?#&;]([^=?#&;[:space:]]+)=[^&#;[:space:]'\"<>)]" text
+        )
+        || any (m: isSecretEnvName (elemAt m 1)) (
+          captures "(^|[[:space:]'\"])([A-Za-z_][A-Za-z0-9_]*)=['\"]?[^[:space:]'\"]" text
+        )
+      )
+    )
+    || (lib.hasInfix ":" text && hasMatch headerPattern lower)
+    || (
+      lib.hasInfix "bearer" lower && hasMatch "(^|[^a-z0-9_])bearer[[:space:]]+[-a-z0-9._~+/=]+" lower
+    )
+    || (lib.hasInfix "-" text && hasSecretArgs text);
+
+  pathMatches =
+    path: pattern:
+    let
+      offset = length path - length pattern;
+    in
+    offset >= 0
+    && all lib.id (lib.imap0 (i: part: part == "*" || elemAt path (offset + i) == part) pattern);
+
+  last = path: if path == [ ] then "" else lib.last path;
+  parent = path: if path == [ ] then [ ] else lib.init path;
+  entryKind =
+    path:
+    let
+      key = last path;
+    in
+    if elem key rules.envKeys then
+      "env"
+    else if elem key rules.headerKeys then
+      "header"
+    else
+      null;
+
+  scopedContainer =
+    path:
+    any (
+      rule:
+      last path == rule.containerKey
+      && length path >= rule.minDepth
+      && elem rule.root (lib.take (length path - rule.minDepth + 1) path)
+    ) rules.sensitiveContainerRules;
+
+  walk =
+    path: value:
+    let
+      key = last path;
+      prefix = parent path;
+      container = entryKind prefix;
+      entryName = if isAttrs value && isString (value.name or null) then value.name else null;
+      secretName = if container == "header" then isSecretHeaderName else isSecretEnvName;
+      sensitiveEntry =
+        isAttrs value
+        && (
+          (value.sensitive or false) == true
+          || (container != null && entryName != null && secretName entryName)
+        );
+      sensitivePath = any (pathMatches path) rules.sensitivePathPatterns;
+      scopedKey = any (
+        root: elem root (parent prefix) && elem key rules.rootScopedKeys.${root}.credentials
+      ) (attrNames rules.rootScopedKeys);
+      refAllowed =
+        sensitivePath || scopedContainer prefix || (key == "value" && scopedContainer (parent prefix));
+      sensitive =
+        sensitivePath
+        || scopedKey
+        || (
+          if container != null then
+            secretName key
+          else if elem key rules.credentialRootKeys then
+            !isAttrs value
+          else
+            credentialName (normalize key)
+        );
+      args = elem key rules.argKeys || key == "extraArgs";
+    in
+    if isSecretProviderRef value then
+      if refAllowed && all (s: !hasSecretString s) (builtins.attrValues value) then true else reject path
+    else if sensitive && populated value then
+      reject path
+    else if sensitiveEntry && populated (value.value or null) && !isSecretProviderRef value.value then
+      reject (path ++ [ "value" ])
+    else if isString value && hasSecretString value then
+      reject path
+    else if
+      args && isList value && hasSecretString (lib.concatStringsSep " " (builtins.filter isString value))
+    then
+      reject path
+    else if isAttrs value && !(value ? outPath && lib.isDerivation value) then
+      all (k: walk (path ++ [ k ]) value.${k}) (attrNames value)
+    else if isList value then
+      all lib.id (lib.imap0 (i: item: walk (path ++ [ (toString i) ]) item) value)
+    else
+      true;
+
+  checkAt = path: value: walk [ ] (lib.setAttrByPath path value);
+
+  checkUnit =
+    unit:
+    let
+      check = checkAt (unit.path or [ ]);
+      checkForm = form: form == { __iced_t3_absent__ = true; } || check form;
+    in
+    check (unit.value or null)
+    && all checkForm ((unit.expectedPersistedForms or [ ]) ++ (unit.unsetForms or [ ]))
+    && all checkUnit (unit.leafUnits or [ ]);
+
+  readableSource =
+    path:
+    isPath path
+    || (
+      isString path
+      && lib.hasPrefix "/" path
+      && !any (ctx: ctx ? outputs) (builtins.attrValues (builtins.getContext path))
     );
 
-  fail = msg: throw "iced-t3: ${msg}";
+  checkTheme =
+    id: theme:
+    walk [ "themes" id ] theme
+    && (
+      !readableSource (theme.sourcePath or null)
+      || walk [ "themes" id ] (builtins.fromJSON (builtins.readFile theme.sourcePath))
+    );
 
-  assertNoServiceEnvSecrets =
-    where: envAttrs:
+  assertNoManifestSecrets =
+    source:
     let
-      check =
-        name:
-        let
-          value = envAttrs.${name};
-          upper = lib.toUpper name;
-        in
-        if upper == "T3CODE_AUTH_TOKEN" && value != null then
-          fail "${where}: environment variable '${name}' must not be set in a Nix service definition; the T3 server generates its own auth token"
-        else if value != null && value != "" && isSecretEnvName name then
-          fail "${where}: environment variable '${name}' looks like a secret; deliver it through an environmentFile (a runtime path outside the Nix store) instead of a plaintext value"
-        else if hasUrlCredentials (if isString value then value else "") then
-          fail "${where}: environment variable '${name}' contains URL credentials (user:password@); deliver it through an environmentFile instead"
-        else
-          true;
+      manifest = if readableSource source then builtins.fromJSON (builtins.readFile source) else source;
     in
-    if envAttrs == null then true else all check (attrNames envAttrs);
+    all checkUnit (manifest.operations or [ ])
+    && all lib.id (
+      lib.mapAttrsToList (key: entry: checkAt (lib.splitString "." key) (entry.value or null)) (
+        manifest.defaults or { }
+      )
+    )
+    && all (
+      migration:
+      let
+        params = migration.params or { };
+      in
+      !(params ? onlyIfValueEquals) || checkAt (params.path or [ ]) params.onlyIfValueEquals
+    ) (manifest.migrations or [ ])
+    && all lib.id (lib.mapAttrsToList checkTheme (manifest.themes or { }));
+
+  assertNoPolicySecrets =
+    document:
+    walk [ "policy" ] (removeAttrs document [ "settings" ])
+    && all lib.id (
+      lib.mapAttrsToList (key: entry: checkAt (lib.splitString "." key) entry.value) (
+        document.settings or { }
+      )
+    );
+
+  assertNoServiceSecrets =
+    where: server:
+    if any (name: lib.toUpper name == "T3CODE_AUTH_TOKEN") (attrNames server.environment) then
+      fail "${where}.environment: T3CODE_AUTH_TOKEN must not be set in a Nix service definition"
+    else
+      walk [ "server" ] { inherit (server) environment extraArgs; }
+      && assertSafeEnvironmentFile "${where}.environmentFile" server.environmentFile;
 
   assertSafeEnvironmentFile =
     where: pathOrNull:
@@ -118,113 +292,16 @@ let
       fail "${where}: environmentFile must be an absolute path"
     else
       true;
-
-  checkEntry =
-    kind: where: name: value:
-    let
-      secretName = if kind == "header" then isSecretHeaderName name else isSecretEnvName name;
-      label = if kind == "header" then "header" else "environment variable";
-    in
-    if !(isString name) || isEmptyOrRef value then
-      true
-    else if secretName then
-      fail "plaintext secret forbidden at ${where} (${label} '${lib.trim name}'); leave the value empty and supply it at runtime, or use a { provider; reference; } secret reference"
-    else
-      true;
-
-  containerKind =
-    segs:
-    let
-      n = length segs;
-      parent = if n >= 1 then elemAt segs (n - 1) else null;
-      root = if n >= 1 then elemAt segs 0 else null;
-    in
-    if root == "mcpServers" && n >= 3 && parent == "headers" then
-      "header"
-    else if root == "mcpServers" && n >= 3 && parent == "env" then
-      "env"
-    else if root == "providerInstances" && n >= 3 && parent == "environment" then
-      "env"
-    else if root == "textGenerators" && n >= 3 && (parent == "environment" || parent == "env") then
-      "env"
-    else
-      null;
-
-  walk =
-    segs: value:
-    let
-      path = lib.concatStringsSep "." segs;
-      n = length segs;
-      entryKind = if n >= 1 then containerKind (lib.sublist 0 (n - 1) segs) else null;
-      urlCredsOk =
-        if isString value && hasUrlCredentials value then
-          fail "plaintext secret forbidden at ${path} (URL credentials); supply credentials at runtime instead"
-        else
-          true;
-      entryOk =
-        if entryKind == null then
-          true
-        else if isAttrs value && value ? name && !(isSecretProviderRef value) then
-          checkEntry entryKind "${path}.value" value.name (value.value or null)
-        else if isAttrs value || isList value then
-          true
-        else
-          checkEntry entryKind path (elemAt segs (n - 1)) value;
-    in
-    urlCredsOk
-    && entryOk
-    && (
-      if isAttrs value && !(lib.isDerivation value) && !(isSecretProviderRef value) then
-        all (k: walk (segs ++ [ k ]) value.${k}) (attrNames value)
-      else if isList value then
-        all (i: walk (segs ++ [ (toString i) ]) (elemAt value i)) (genList (i: i) (length value))
-      else
-        true
-    );
-
-  checkOperation =
-    op:
-    walk (op.path or [ ]) (op.value or null)
-    && all (unit: walk (unit.path or [ ]) (unit.value or null)) (op.leafUnits or [ ]);
-
-  checkMigration =
-    migration:
-    let
-      params = migration.params or { };
-    in
-    !(params ? onlyIfValueEquals) || walk (params.path or [ ]) params.onlyIfValueEquals;
-
-  assertNoManifestExtraSecrets =
-    manifest:
-    oracleLib.assertNoManifestSecrets manifest
-    && all checkOperation (manifest.operations or [ ])
-    && all checkMigration (manifest.migrations or [ ]);
-
-  assertNoPolicySecrets =
-    where: settingsAttrs:
-    let
-      unwrap =
-        v:
-        if isAttrs v && v ? value && all (k: k == "locked" || k == "value") (attrNames v) then
-          v.value
-        else
-          v;
-      operations = map (key: {
-        id = "${where}.${key}";
-        path = lib.splitString "." key;
-        value = unwrap settingsAttrs.${key};
-      }) (attrNames settingsAttrs);
-    in
-    assertNoManifestExtraSecrets { inherit operations; };
 in
 {
   inherit
-    assertNoServiceEnvSecrets
-    assertSafeEnvironmentFile
+    assertNoManifestSecrets
+    assertNoServiceSecrets
     assertNoPolicySecrets
-    assertNoManifestExtraSecrets
     isSecretEnvName
     isSecretHeaderName
     isSecretProviderRef
     ;
+  assertNoSecretsAt = walk;
+  secretRules = rules;
 }

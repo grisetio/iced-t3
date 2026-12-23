@@ -1,0 +1,157 @@
+namespace facts
+
+const MAX_BYTES: u64 = 16_777_216
+const WIRE_MARKER: str = "clientSettingsUpdated"
+const SCAN_CHUNK: u64 = 4_194_304
+
+pub struct Facts {
+    pub runtime: str
+    pub root: json.Value
+}
+
+pub fn load(path: str) -> Facts needs { std.os.Libc } fails { errors.Error } { read(json.parse(sys_posix.read_external(path, MAX_BYTES)?, path)?, path)? }
+
+pub fn read(move root: json.Value, where_: str) -> Facts fails { errors.Error } {
+    if !(json.get(root, "schemaVersion") is .Some(version) && version is .Int(1)) { fail errors.validation("$where_: unsupported facts schemaVersion (expected 1)") }
+    let runtime: str = shape.name(root, "runtimeVersion", where_)?
+    for section in ["capabilities", "clientSettings", "desktopSettings", "keybindings", "providers", "sidebarRowLayout", "themes"] {
+        let entries: view Vec<json.Entry> = shape.object(root, section, where_)?
+        if section != "clientSettings" && section != "desktopSettings" { continue }
+        for entry in entries.view_of() {
+            let at: str = "$where_.$section.${entry.key}"
+            let _ = shape.member(entry.value, "default", at)?
+            let _ = shape.name(entry.value, "type", at)?
+        }
+    }
+    let themes: view json.Value = shape.member(root, "themes", where_)?
+    for key in ["reservedIds", "backgroundExtensions"] { require_names(themes, key, "$where_.themes")? }
+    for limit in ["maxThemes", "maxFileBytes", "maxTotalBytes", "maxCssLength", "maxBackgroundBytes"] { let _ = shape.version(themes, limit, "$where_.themes")? }
+    let providers: view json.Value = shape.member(root, "providers", where_)?
+    for key in ["alwaysDisabledDrivers", "defaultDisabledDrivers"] { require_names(providers, key, "$where_.providers")? }
+    Facts { runtime, root }
+}
+
+priv fn require_names(section: json.Value, key: str, where_: str) fails { errors.Error } {
+    let _ = shape.member(section, key, where_)?
+    let _ = shape.strings(section, key, where_)?
+}
+
+pub fn Facts.section(catalog: Facts, name: str) -> json.Value { if json.get(catalog.root, name) is .Some(found) { found.to_owned() } else { .Object([]) } }
+
+pub fn Facts.settings(catalog: Facts, target: str) -> Vec<json.Entry> {
+    let .Object(entries) = catalog.section(target) else { return [] }
+    entries
+}
+
+pub fn Facts.default_of(catalog: Facts, target: str, key: str) -> Option<json.Value> {
+    let .Some(found) = json.get(catalog.root, target) else { return .None }
+    let .Some(spec) = json.get(found, key) else { return .None }
+    let .Some(value) = json.get(spec, "default") else { return .None }
+    .Some(value.to_owned())
+}
+
+pub fn Facts.names(catalog: Facts, section: str, key: str) -> Vec<str> { shape.strings(catalog.section(section), key, section) catch { errors.Error { .. } => [] } }
+
+pub fn Facts.theme_limit(catalog: Facts, key: str) -> u64 {
+    let bound: i64 = shape.version(catalog.section("themes"), key, "themes") catch { errors.Error { .. } => 0 }
+    bound.to_u64()
+}
+
+pub fn Facts.syncs_client_settings(catalog: Facts) -> bool { shape.flag(catalog.section("capabilities"), "serverClientSettingsSync", "capabilities", false) catch { errors.Error { .. } => false } }
+
+pub fn Facts.problems(catalog: Facts, target: str, document: json.Value) -> Vec<str> {
+    let .Object(entries) = document else { return ["expected a JSON object"] }
+    let known: json.Value = catalog.section(target)
+    let out: Vec<str> = []
+    for entry in entries {
+        if json.get(known, entry.key) is .Some(spec) {
+            if mismatch(spec, entry.value) is .Some(expected) { out.push("${entry.key}: expected $expected") }
+        } else {
+            out.push("unknown setting key: ${entry.key}")
+        }
+    }
+    out
+}
+
+pub fn Facts.rule_problems(catalog: Facts, rules: json.Value) -> Vec<str> {
+    let .List(items) = rules else { return ["expected an array of keybinding rules"] }
+    let commands: Vec<str> = catalog.names("keybindings", "commands")
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(id) = keybindings.identity(items[i]) else {
+            out.push("[$i]: invalid shortcut")
+            continue
+        }
+        let parts: json.Value = json.parse(std.bytes.of_str(id), "identity") catch { errors.Error { .. } => continue }
+        if parts is .List(fields) && fields[1] is .List(chords) && chords.len() > 1 { out.push("[$i]: T3 accepts one key chord per rule") }
+        if json.get(items[i], "command") is .Some(found) && found is .Str(command) && !commands.contains(command) && !catalog.is_dynamic_command(command) {
+            out.push("[$i]: unknown command $command")
+        }
+    }
+    out
+}
+
+priv fn Facts.is_dynamic_command(catalog: Facts, command: str) -> bool {
+    let grammar: json.Value = catalog.section("keybindings")
+    let template: str = shape.text(grammar, "dynamicCommandPattern", "keybindings") catch { errors.Error { .. } => return false }
+    let around: std.text.Pair = std.text.split_once(template, "<id>") catch { std.NotFound { .. } => return false }
+    let fixed: u64 = around.before.len() + around.after.len()
+    if command.len() <= fixed || !command.starts_with(around.before) || !command.ends_with(around.after) { return false }
+    let id: str = command[around.before.len()..command.len() - around.after.len()].clone()
+    let limit: i64 = shape.version(grammar, "maxScriptIdLength", "keybindings") catch { errors.Error { .. } => return false }
+    let allowed: str = shape.text(grammar, "scriptIdPattern", "keybindings") catch { errors.Error { .. } => return false }
+    id.len().to_i64() <= limit && (pattern.finds(allowed, id) catch { errors.Error { .. } => false })
+}
+
+pub fn sync_state(catalog: Option<Facts>, runtime: str, binary: str) -> str needs { std.sys.Fs } fails { errors.Error } {
+    let .Some(known) = catalog else { return "unknown" }
+    if known.runtime != runtime { return "unknown" }
+    let marked: bool = announces_sync(binary)?
+    if marked != known.syncs_client_settings() { return "unknown" }
+    if marked { "supported" } else { "unsupported" }
+}
+
+pub fn announces_sync(binary: str) -> bool needs { std.sys.Fs } fails { errors.Error } { contains_text(binary, WIRE_MARKER)? }
+
+priv fn contains_text(path: str, needle: str) -> bool needs { std.sys.Fs } fails { errors.Error } {
+    try {
+        let file: std.os.Fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let window: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SCAN_CHUNK)
+        while std.sys.Fs.read_some(file, mut window)? > 0 {
+            if window.len() < SCAN_CHUNK { continue }
+            if std.bytes.find(window, 0, window.len(), needle) < window.len() { return true }
+            let keep: u64 = window.len() + 1 - needle.len()
+            window.consume(keep)
+        }
+        std.bytes.find(window, 0, window.len(), needle) < window.len()
+    } catch { std.sys.IoError { .. } => fail errors.general("cannot read $path") }
+}
+
+priv fn mismatch(spec: json.Value, value: json.Value) -> Option<str> {
+    let types: str = if json.get(spec, "type") is .Some(found) && found is .Str(name) { name.clone() } else { return .None }
+    let choices: Vec<json.Value> = if json.get(spec, "enum") is .Some(found) && found is .List(items) { items.clone() } else { [] }
+    for name in types.split("|") {
+        let accepted: bool = match name {
+            "boolean" => value is .Bool(_),
+            "string" => value is .Str(_),
+            "object" => value is .Object(_),
+            "array" => value is .List(_),
+            "null" => value is .Null,
+            "integer" => value is .Int(number) && in_range(spec, number),
+            "number" => value is .Int(_) || value is .Float(_),
+            "enum" => std.slice.any(choices, { choice => json.equal(choice, value) }),
+            _ => true,
+        }
+        if accepted { return .None }
+    }
+    let expected: str = types.clone()
+    if !choices.is_empty() { expected.push(" ${json.spaced(.List(choices))}") }
+    if json.get(spec, "min") is .Some(low) && json.get(spec, "max") is .Some(high) { expected.push(" in ${json.canonical(low)}..${json.canonical(high)}") }
+    .Some(expected)
+}
+
+priv fn in_range(spec: json.Value, number: i64) -> bool {
+    if json.get(spec, "min") is .Some(low) && low is .Int(least) && number < least { return false }
+    !(json.get(spec, "max") is .Some(high) && high is .Int(most) && number > most)
+}

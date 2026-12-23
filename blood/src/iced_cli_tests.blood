@@ -1,0 +1,506 @@
+namespace iced_cli
+
+const NOON: i64 = 1_766_491_200_000
+const SERVER: str = "serverSettings"
+const CLIENT: str = "clientSettings"
+const DESKTOP: str = "desktopSettings"
+
+priv fn ask(base: str, line: str) -> reconcile_cli.Outcome needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.Malformed } { ask_with(base, line, [])? }
+
+priv fn ask_with(base: str, line: str, extra: [(str, str)]) -> reconcile_cli.Outcome needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.Malformed } {
+    let wrapped: Vec<(str, str)> = [("ICED_T3_STATE_DIR", "$base/state"), ("ICED_T3_MANIFEST", "$base/manifest.json"), ("ICED_T3_FACTS", "$base/facts.json")]
+    for pair in extra { wrapped.push((pair.0.clone(), pair.1.clone())) }
+    provide { std.sys.Env.Fixed(sandbox.environment(base, wrapped)?) } { run(sandbox.words(line.replace("@BASE@", base)), NOON) }
+}
+
+priv fn setting(document: json.Value, name: str) -> json.Value {
+    if json.get(document, "settings") is .Some(found) && found is .List(rows) {
+        for row in rows {
+            if sandbox.at(row, "name") == json.canonical(json.text(name)) { return row.clone() }
+        }
+    }
+    .Null
+}
+
+priv fn unit(document: json.Value, status: str, path: str) -> json.Value {
+    if json.get(document, status) is .Some(found) && found is .List(units) {
+        for item in units {
+            if sandbox.at(item, "path") == json.canonical(json.texts([part.clone() for part in path.split("/")])) { return item.clone() }
+        }
+    }
+    .Null
+}
+
+priv fn prepare(base: str) needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.Malformed, std.os.Errno, std.sys.IoError } {
+    sandbox.install(base)?
+    let ops: Vec<str> = [
+        sandbox.op(SERVER, "autoArchive", "enforce", "atomic", "true"),
+        sandbox.op(SERVER, "panel", "default", "leaves", r#"{"size":9}"#),
+        sandbox.op(CLIENT, "diffLayout", "default", "atomic", "\"split\""),
+        sandbox.op(CLIENT, "favorites", "default", "setMembers", r#"["a","b"]"#),
+        sandbox.op("keybindings", "", "default", "keybindingRules", r#"[{"key":"ctrl+k","command":"script.build.run"}]"#),
+    ]
+    assert sandbox.compile(base, ops, sandbox.theme(base, "sea", sandbox.SEA, ",\"mode\":\"default\",\"retire\":\"removeFile\"")?)? == ""
+    let applied: reconcile_cli.Outcome = ask(base, "apply")?
+    assert "${applied.code} ${applied.err}" == "0 "
+}
+
+test "settings lists server defaults with their owners by default" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let listed: reconcile_cli.Outcome = ask(base, "settings --json")?
+        assert listed.code == 0 && listed.err == ""
+        let document: json.Value = sandbox.parsed(listed.out)
+        assert sandbox.at(document, "runtimeVersion") == "\"9.8.7\"" && sandbox.at(document, "settingCount") == "14" && sandbox.at(document, "matchedCount") == "14"
+        assert json.canonical(setting(document, "autoArchive")) == r#"{"default":false,"hasDefault":true,"modes":["enforce"],"name":"autoArchive","operationIds":["serverSettings.autoArchive"],"ownership":"enforce","sources":["programs.t3.settings.enforce.autoArchive"]}"#
+        assert json.canonical(setting(document, "locale")) == r#"{"hasDefault":false,"modes":[],"name":"locale","operationIds":[],"ownership":"unmanaged","sources":[]}"#
+        assert sandbox.at(setting(document, "panel.size"), "ownership") == "\"default\"" && sandbox.at(setting(document, "panel.side"), "ownership") == "\"unmanaged\""
+        assert sandbox.at(sandbox.parsed(ask(base, "settings --json PANEL")?.out), "matchedCount") == "2"
+        assert sandbox.at(sandbox.parsed(ask(base, "settings --json panel.s[a-j]*")?.out), "matchedCount") == "2"
+        assert sandbox.at(sandbox.parsed(ask(base, "settings --json panel.s[!i]*")?.out), "matchedCount") == "0"
+        let table: str = ask(base, "settings panel")?.out
+        assert table == "T3 9.8.7: 2 of 14 settings shown (default 1, unmanaged 1)\nSETTING     OWNERSHIP  DEFAULT\npanel.side  unmanaged  \"left\"\npanel.size  default    3\n"
+        assert ask(base, "settings zebra")?.out.contains("No settings match the filter.")
+        assert ask_with(base, "settings", [("ICED_T3_MANIFEST", "")])?.err.contains("settings needs --introspection or --manifest")
+    }
+}
+
+test "settings describes every other surface from the catalog and the live profile" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-scopes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        sandbox.put("$base/state/client-settings.json", r#"{"diffLayout":"split","favorites":["a","b"],"fontSizeCode":14,"mystery":{"apiKey":"hunter2hunter2","ok":1}}"#)?
+        let shown: reconcile_cli.Outcome = ask(base, "settings --target client --json")?
+        assert shown.code == 0 && !shown.out.contains("hunter2")
+        let client: json.Value = sandbox.parsed(shown.out)
+        assert json.canonical(setting(client, "diffLayout")) == r#"{"catalogVersion":"9.8.7","default":"stacked","deprecated":false,"enum":["stacked","split"],"hasDefault":true,"modes":["default"],"name":"diffLayout","operationIds":["clientSettings.diffLayout"],"ownership":"default","reach":"desktop-only","scrubbedLiveValue":"split","shadowedBy":null,"sources":["programs.t3.clientSettings.default.diffLayout"],"target":"clientSettings","type":"enum"}"#
+        assert sandbox.at(setting(client, "favorites"), "shadowedBy") == "\"serverSettings.favorites\""
+        assert sandbox.at(setting(client, "oldToggle"), "deprecated") == "true"
+        assert sandbox.at(setting(client, "fontSizeCode"), "scrubbedLiveValue") == "14"
+        assert sandbox.at(setting(client, "mystery"), "type") == "\"unknown\"" && sandbox.at(setting(client, "mystery"), "liveValueWithheld") == "true"
+        let desktop: json.Value = sandbox.parsed(ask(base, "settings --target desktop --json")?.out)
+        assert sandbox.at(setting(desktop, "mainWindowBounds"), "bookkeeping") == "true"
+        let keys: json.Value = sandbox.parsed(ask(base, "settings --target keybindings --json")?.out)
+        assert sandbox.at(setting(keys, "script.build.run"), "type") == "\"dynamic-command\"" && sandbox.at(setting(keys, "script.build.run"), "ownership") == "\"default\""
+        assert sandbox.at(setting(keys, "thread.new"), "ownership") == "\"unmanaged\""
+        let themes: json.Value = sandbox.parsed(ask(base, "settings --target themes --json")?.out)
+        assert sandbox.at(setting(themes, "nord"), "type") == "\"built-in-theme\"" && sandbox.at(setting(themes, "sea"), "sources") == r#"["programs.t3.themes.sea"]"#
+        let chrome: json.Value = sandbox.parsed(ask(base, "settings --target chrome --json")?.out)
+        assert sandbox.at(setting(chrome, ".sidebar"), "styles") == "\"the sidebar\"" && sandbox.at(setting(chrome, "canvas"), "type") == "\"color-role\""
+        assert sandbox.at(setting(chrome, "themes.maxBackgroundBytes"), "value") == "16777216"
+        assert sandbox.at(setting(chrome, "themes.backgroundExtensions"), "value") == r#"["webp","png","jpg","jpeg"]"#
+        for name in ["defaultTheme", "defaultAppearance", "defaultSidebarRowLayout", "customFrontend"] { assert sandbox.at(setting(chrome, name), "name") != "absent" }
+        let all: json.Value = sandbox.parsed(ask(base, "settings --target all --json")?.out)
+        for name in ["autoArchive", "diffLayout", "autoUpdate", "thread.new", "sea", ".sidebar"] { assert sandbox.at(setting(all, name), "name") != "absent" }
+        assert ask(base, "settings --target all layout")?.out.contains("clientSettings  diffLayout")
+        assert ask_with(base, "settings --target client", [("ICED_T3_FACTS", "")])?.err.contains("settings --target client needs --facts")
+    }
+}
+
+test "freezing an untouched dense Desktop profile emits nothing" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-dense")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let flags: str = "freeze --target client --state-dir @BASE@/state --facts @BASE@/facts.json --format json"
+        let dense: str = r#"{"settings":{"confirmThreadDelete":true,"diffLayout":"stacked","favorites":[],"fontSizeCode":@SIZE@,"glass":{"blur":4,"tint":"none"},"oldToggle":false}}"#
+        let bare: [(str, str); 1] = [("ICED_T3_MANIFEST", "")]
+        sandbox.put("$base/state/client-settings.json", dense.replace("@SIZE@", "12"))?
+        let quiet: json.Value = sandbox.parsed(ask_with(base, flags, bare)?.out)
+        assert sandbox.at(quiet, "unmanaged") == "[]" && sandbox.at(quiet, "catalogVersion") == "\"9.8.7\""
+        let full: json.Value = sandbox.parsed(ask_with(base, "$flags --include-defaults", bare)?.out)
+        assert sandbox.at(full, "unmanaged/5/path") == r#"["oldToggle"]"# && sandbox.at(full, "unmanaged/6") == "absent"
+        sandbox.put("$base/state/client-settings.json", dense.replace("@SIZE@", "15"))?
+        let edited: json.Value = sandbox.parsed(ask_with(base, flags, bare)?.out)
+        assert sandbox.at(edited, "unmanaged/0") == r#"{"kind":"value","path":["fontSizeCode"],"scrubbed":false,"target":"clientSettings","value":15}"# && sandbox.at(edited, "unmanaged/1") == "absent"
+        let nix: reconcile_cli.Outcome = ask_with(base, "freeze --target client --state-dir @BASE@/state --mode enforce", bare)?
+        assert nix.out.contains("programs.t3.clientSettings.enforce.fontSizeCode = 15;")
+        assert nix.err == "iced-t3 freeze: 1 unmanaged, 0 diverged, 0 managed\n"
+    }
+}
+
+test "freeze captures edits, withholds secrets and drops bookkeeping" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-freeze")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        sandbox.put("$base/state/settings.json", r#"{"autoArchive":true,"panel":{"size":11,"side":"right"},"locale":"fr","defaultTheme":"nord","defaultSidebarRowLayoutSetAt":5,"providerInstances":{"work":{"driver":"codex","config":{"apiKey":"hunter2hunter2","binaryPath":"/bin/x"}},"odd":{"enabled":true}},"providerModelPreferences":{"work":{"hiddenModels":["m"],"modelOrder":[]}},"defaultModelSelection":{"instanceId":"ghost","model":"m"}}"#)?
+        sandbox.put("$base/state/client-settings.json", r#"{"diffLayout":"stacked","favorites":["b","c"]}"#)?
+        sandbox.put("$base/state/desktop-settings.json", r#"{"mainWindowBounds":{"x":1},"mainWindowMaximized":true,"updateChannelConfiguredByUser":true,"autoUpdate":false}"#)?
+        sandbox.put("$base/state/keybindings.json", r#"[{"key":"ctrl+j","command":"thread.new"},{"key":"ctrl+k","command":"script.build.run"},{"odd":1}]"#)?
+        let frozen: reconcile_cli.Outcome = ask(base, "freeze --format json")?
+        assert frozen.code == 0
+        for secret in ["hunter2", "SetAt", "mainWindow", "updateChannelConfigured"] { assert !frozen.out.contains(secret) }
+        let document: json.Value = sandbox.parsed(frozen.out)
+        assert sandbox.at(unit(document, "diverged", "panel/size"), "value") == "11" && sandbox.at(unit(document, "diverged", "panel/size"), "operationId") == "\"serverSettings.panel\""
+        assert sandbox.at(unit(document, "unmanaged", "panel/side"), "value") == "\"right\""
+        assert sandbox.at(unit(document, "unmanaged", "providerInstances/work"), "value") == r#"{"config":{"binaryPath":"/bin/x"},"driver":"codex"}"#
+        assert sandbox.at(unit(document, "unmanaged", "providerInstances/work"), "scrubbed") == "true"
+        assert sandbox.at(unit(document, "unmanaged", "defaultModelSelection"), "missingProvider") == "\"ghost\""
+        assert sandbox.at(unit(document, "diverged", "diffLayout"), "value") == "\"stacked\""
+        assert sandbox.at(unit(document, "unmanaged", "favorites"), "value") == r#"["c"]"# && sandbox.at(unit(document, "diverged", "favorites"), "removedCount") == "1"
+        assert sandbox.at(unit(document, "unmanaged", "autoUpdate"), "value") == "false"
+        assert sandbox.at(document, "skipped/invalid-provider") == "1" && sandbox.at(document, "skipped/unsupported-keybinding") == "1"
+        assert sandbox.at(document, "skipped/credentials") == "1"
+        assert json.canonical(unit(document, "managed", "autoArchive")) == "null"
+        assert sandbox.at(unit(sandbox.parsed(ask(base, "freeze --target server --include-managed --format json")?.out), "managed", "autoArchive"), "value") == "true"
+        let nix: str = ask(base, "freeze")?.out
+        assert !nix.contains("hunter2")
+        for line in [
+            "programs.t3.settings.default.locale = \"fr\";",
+            "programs.t3.defaultTheme = \"nord\";",
+            "programs.t3.settings.leaves.panel.value.size = 11;",
+            "programs.t3.settings.default.\"providerInstances.work\" = {",
+            "strategy = \"recordEntry\";",
+            "programs.t3.desktopSettings.default.autoUpdate = false;",
+            "references undeclared provider instance \"ghost\"",
+            "command = \"thread.new\";",
+        ] { assert sandbox.mention(nix, line) == line }
+        assert ask(base, "freeze --mode enforce --target server")?.err.contains("incomplete-after-scrub=1")
+        sandbox.put("$base/state/settings.json", "{")?
+        assert ask(base, "freeze")?.code == 7
+    }
+}
+
+test "freeze exports theme files without following links" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        sandbox.put("$base/state/themes/dusk.json", sandbox.SEA.replace("Sea", "Dusk"))?
+        sandbox.put_bytes("$base/state/themes/dusk.png", sandbox.png("pixels"))?
+        sandbox.put("$base/state/themes/fake.json", sandbox.SEA)?
+        sandbox.put("$base/state/themes/fake.png", "not an image")?
+        sandbox.put("$base/state/themes/leak.json", sandbox.SEA.replace("}", ",\"apiKey\":\"hunter2hunter2\"}"))?
+        sandbox.put("$base/state/themes/broken.json", "{")?
+        let line: str = "freeze --target themes --output-dir @BASE@/export"
+        let nix: reconcile_cli.Outcome = ask(base, line)?
+        assert nix.code == 0 && nix.err == "iced-t3 freeze: 2 unmanaged, 0 diverged, 0 managed; skipped credentials=1, unsupported-background=1, unsupported-theme=1 (values withheld)\n"
+        assert nix.out.contains("programs.t3.themes.dusk.source = $base/export/dusk.json;")
+        assert nix.out.contains("programs.t3.themes.dusk.background = $base/export/dusk.png;") && nix.out.contains("programs.t3.themes.dusk.mode = \"default\";")
+        assert sandbox.text_of("$base/export/dusk.json") == sandbox.SEA.replace("Sea", "Dusk") && sandbox.text_of("$base/export/dusk.png") == "binary"
+        for name in ["fake.png", "leak.json", "broken.json", "sea.json"] { assert sandbox.text_of("$base/export/$name") == "absent" }
+        let document: json.Value = sandbox.parsed(ask(base, "$line --format json")?.out)
+        assert sandbox.at(unit(document, "unmanaged", "dusk"), "files") == json.canonical(json.texts(["$base/export/dusk.json", "$base/export/dusk.png"]))
+        assert ask(base, "freeze --target themes")?.out.contains("programs.t3.themes.dusk.settings = {")
+        sandbox.put("$base/state/themes/sea.json", sandbox.SEA.replace("#012", "#fff"))?
+        assert ask(base, line)?.err.contains("1 diverged") && sandbox.text_of("$base/export/sea.json").contains("#fff")
+        sandbox.put("$base/victim", "untouched")?
+        std.os.unlink("$base/export/dusk.json")?
+        std.sys.Fs.symlink("$base/victim", "$base/export/dusk.json")?
+        assert ask(base, line)?.code == 6 && sandbox.text_of("$base/victim") == "untouched"
+        std.os.unlink("$base/state/themes/dusk.json")?
+        std.sys.Fs.symlink("$base/victim", "$base/state/themes/dusk.json")?
+        assert ask(base, "freeze --target themes")?.code == 6
+    }
+}
+
+test "check validates files without a build" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-check")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let good: reconcile_cli.Outcome = ask(base, "check")?
+        assert good.code == 0 && good.out.starts_with("ok manifest ")
+        assert sandbox.at(sandbox.parsed(ask(base, "check --json")?.out), "ok") == "true"
+        let raw: reconcile_cli.Outcome = ask(base, "check --manifest @BASE@/raw.json")?
+        assert sandbox.mention(raw.out, "note: raw manifest: t3-oracle must still check server settings") == "note: raw manifest: t3-oracle must still check server settings"
+        assert raw.code == 0
+        sandbox.put("$base/client.json", r#"{"diffLayout":"unified","fontSizeCode":4,"zzz":1}"#)?
+        let bad: reconcile_cli.Outcome = ask(base, "check --client @BASE@/client.json")?
+        assert bad.code == 7 && !bad.out.contains(" manifest ")
+        for line in ["problem: diffLayout: expected enum", "problem: fontSizeCode: expected integer in 8..32", "problem: unknown setting key: zzz"] { assert sandbox.mention(bad.out, line) == line }
+        sandbox.put("$base/desktop.json", r#"{"autoUpdate":true}"#)?
+        assert ask(base, "check --desktop @BASE@/desktop.json")?.code == 0
+        sandbox.put("$base/night.json", sandbox.SEA.replace("}", ",\"css\":\"@import 'https://example.invalid/night.css';\"}"))?
+        let theme: reconcile_cli.Outcome = ask(base, "check --theme @BASE@/night.json")?
+        assert theme.code == 7 && theme.out.contains("css: @import loads remote files, which T3 rejects") && theme.out.contains("the limit is 40")
+        sandbox.put("$base/nord.json", sandbox.SEA)?
+        assert ask(base, "check --theme @BASE@/nord.json")?.out.contains("reserved built-in theme ID")
+        sandbox.put("$base/ember.json", sandbox.SEA)?
+        assert ask(base, "check --theme @BASE@/ember.json")?.out.contains("reserved built-in theme ID")
+        sandbox.answer(base, [["remote file loading is forbidden"]])?
+        let strict: reconcile_cli.Outcome = ask(base, "check --theme @BASE@/night.json --codec @BASE@/codec.mjs")?
+        assert strict.code == 7 && strict.out.contains("css: remote file loading is forbidden")
+        sandbox.answer(base, [[]])?
+        assert ask_with(base, "check --client @BASE@/client.json --json", [("ICED_T3_CODEC", "$base/codec.mjs")])?.code == 0
+        assert sandbox.at(sandbox.asked(base), "0/strict") == "true"
+        sandbox.put("$base/leak.json", r#"{"voice":{"apiKey":"hunter2hunter2"}}"#)?
+        let leak: reconcile_cli.Outcome = ask(base, "check --client @BASE@/leak.json --desktop @BASE@/desktop.json")?
+        assert leak.code == 6 && leak.out.contains("plaintext secret at voice.apiKey") && !leak.out.contains("hunter2")
+        sandbox.put("$base/twice.json", r#"{"a":1,"a":2}"#)?
+        assert ask(base, "check --client @BASE@/twice.json")?.code == 7
+        sandbox.put("$base/stale.json", sandbox.text_of("$base/manifest.json").replace("\"diffLayout\"", "\"dropped\""))?
+        assert sandbox.mention(ask(base, "check --manifest @BASE@/stale.json")?.out, "clientSettings: unknown setting key: dropped") == "clientSettings: unknown setting key: dropped"
+        assert ask_with(base, "check", [("ICED_T3_MANIFEST", "")])?.code == 2
+    }
+}
+
+test "check fails when a requested codec cannot run" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-codec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        for missing in ["/missing.mjs", base.clone()] {
+            for (line, extra) in [("check --manifest @BASE@/manifest.json --codec $missing --json", ""), ("check --json", missing.clone())] {
+                let refused: reconcile_cli.Outcome = ask_with(base, line, [("ICED_T3_CODEC", extra.clone())])?
+                assert refused.code == 1 && refused.out == ""
+                assert refused.err == "iced-t3: cannot find the settings codec at $missing (from --codec or ICED_T3_CODEC)\n"
+            }
+        }
+        std.os.unlink("$base/bin/node")?
+        let nodeless: reconcile_cli.Outcome = ask(base, "check --codec @BASE@/codec.mjs --json")?
+        assert nodeless.code == 1 && nodeless.out == "" && nodeless.err == "iced-t3: --codec (or ICED_T3_CODEC) needs node on PATH\n"
+        let plain: reconcile_cli.Outcome = ask(base, "check --json")?
+        assert plain.code == 0 && plain.err == "" && sandbox.at(sandbox.parsed(plain.out), "codec") == "false"
+    }
+}
+
+test "doctor reports the lock, reach, shadows and pending work without writing" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-doctor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let healthy: reconcile_cli.Outcome = ask(base, "doctor --json")?
+        assert healthy.code == 0
+        let report: json.Value = sandbox.parsed(healthy.out)
+        assert sandbox.at(report, "ok") == "true" && sandbox.at(report, "catalogMatchesRuntime") == "true"
+        assert sandbox.at(report, "capabilities") == r#"{"serverClientSettingsSync":"unsupported"}"#
+        assert sandbox.at(report, "desktopLocks/0/state") == "\"absent\"" && sandbox.at(report, "pendingChanges") == "0"
+        assert healthy.out.contains("clientSettings.favorites is replaced by serverSettings.favorites in this runtime")
+        std.sys.Fs.symlink("elsewhere-1", "$base/SingletonLock")?
+        sandbox.put("$base/state/client-settings.json", r#"{"diffLayout":"stacked","favorites":["a"]}"#)?
+        let image: str = sandbox.image(base, "sea.png", sandbox.png("x"))?
+        assert sandbox.compile(base, [sandbox.op(CLIENT, "diffLayout", "default", "atomic", "\"split\""), sandbox.op(DESKTOP, "autoUpdate", "default", "atomic", "false")], sandbox.theme(base, "sea", sandbox.SEA, image)?)? == ""
+        sandbox.put("$base/state/themes/sea.webp", "RIFF")?
+        let before: str = sandbox.text_of("$base/state/client-settings.json")
+        let sick: reconcile_cli.Outcome = ask(base, "doctor --json")?
+        assert sick.code == 1 && sandbox.text_of("$base/state/client-settings.json") == before
+        let found: json.Value = sandbox.parsed(sick.out)
+        assert sandbox.at(found, "desktopLocks/0/state") == "\"indeterminate\""
+        assert sandbox.at(found, "backgroundShadows") == r#"[{"managed":"png","shadowedBy":"webp","theme":"sea"}]"#
+        assert ask(base, "apply")?.code == 5
+        std.os.unlink("$base/state/themes/sea.webp")?
+        assert ask(base, "apply")?.out.contains("deferred until T3 Code Desktop exits")
+        let waiting: json.Value = sandbox.parsed(ask(base, "doctor --json")?.out)
+        assert sandbox.at(waiting, "deferredTargets").contains("desktopSettings")
+        assert ask(base, "doctor")?.out.contains("warning deferred: desktopSettings has changes waiting for T3 Code Desktop to exit")
+        sandbox.put("$base/facts.json", sandbox.FACTS.replace("\"runtimeVersion\": \"9.8.7\"", "\"runtimeVersion\": \"9.9.0\""))?
+        let drifted: reconcile_cli.Outcome = ask(base, "doctor")?
+        assert drifted.out.contains("warning catalog: the manifest was compiled for T3 9.8.7 but the settings catalog describes T3 9.9.0")
+        assert ask_with(base, "doctor", [("ICED_T3_MANIFEST", ""), ("ICED_T3_FACTS", "")])?.out.contains("warning inputs: no compiled manifest was read")
+        assert ask(base, "doctor --manifest @BASE@/missing.json")?.code == 1
+    }
+}
+
+priv fn ask_while_locked(base: str, line: str) -> reconcile_cli.Outcome needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.Malformed, errors.Error } {
+    let .Some(root) = sys_posix.open_state_dir("$base/state", false)? else { fail errors.general("no profile") }
+    defer std.os.DirFd.close_quiet(move root)
+    let lock: sys_posix.ProfileLock = sys_posix.lock_profile(root)?
+    defer sys_posix.unlock_profile(move lock)
+    let .Some(guard) = sys_posix.lock_database("$base/owner.sqlite", 0)? else { fail errors.general("no database") }
+    defer sys_posix.unlock_database(move guard)
+    ask_with(base, line, [("ICED_T3_SERVER_OWNER_DB", "$base/owner.sqlite")])?
+}
+
+test "doctor reports the ledger version, the profile lock and the server owner database" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-locks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let owned: [(str, str); 1] = [("ICED_T3_SERVER_OWNER_DB", "$base/owner.sqlite")]
+        let idle: json.Value = sandbox.parsed(ask(base, "doctor --json")?.out)
+        assert sandbox.at(idle, "ledgerSchemaVersion") == "2" && sandbox.at(idle, "profileLock") == "\"free\"" && sandbox.at(idle, "serverOwnerDb") == "null"
+        assert sandbox.at(idle, "stateDir") == json.canonical(json.text("$base/state")) && sandbox.at(idle, "pendingDesktopExit") == "false"
+        let missing: json.Value = sandbox.parsed(ask_with(base, "doctor --json", owned)?.out)
+        assert json.canonical(missing) != "null" && sandbox.at(missing, "serverOwnerDb/state") == "\"absent\"" && sandbox.text_of("$base/owner.sqlite") == "absent"
+        sandbox.put("$base/owner.sqlite", "")?
+        assert sandbox.at(sandbox.parsed(ask(base, "doctor --json --server-owner-db @BASE@/owner.sqlite")?.out), "serverOwnerDb") == "{\"path\":\"$base/owner.sqlite\",\"state\":\"free\"}"
+        let held: reconcile_cli.Outcome = ask_while_locked(base, "doctor --json")?
+        assert held.code == 0
+        let busy: json.Value = sandbox.parsed(held.out)
+        assert sandbox.at(busy, "ok") == "true" && sandbox.at(busy, "profileLock") == "\"busy\"" && sandbox.at(busy, "serverOwnerDb/state") == "\"busy\""
+        let shown: str = ask_while_locked(base, "doctor")?.out
+        for line in [
+            "warning profile-lock: $base/state/.iced-t3.lock is held by another process; the next run waits for it",
+            "warning server-owner-db: $base/owner.sqlite is held by another process; apply, adopt and exec fail until it is released",
+            "ok ledger: the profile ledger uses schema version 2",
+        ] { assert sandbox.mention(shown, line) == line }
+        assert sandbox.compile(base, [sandbox.op(SERVER, "autoArchive", "enforce", "atomic", "true")], "")? == "" && ask(base, "apply")?.code == 0
+        assert sandbox.at(sandbox.parsed(ask(base, "doctor --json")?.out), "ledgerSchemaVersion") == "1"
+        let fresh: json.Value = sandbox.parsed(ask(base, "doctor --json --state-dir @BASE@/new")?.out)
+        assert sandbox.at(fresh, "ok") == "true" && sandbox.at(fresh, "ledgerSchemaVersion") == "null" && sandbox.at(fresh, "profileLock") == "\"absent\""
+        std.os.unlink("$base/state/.iced-t3.lock")?
+        std.sys.Fs.symlink("$base/owner.sqlite", "$base/state/.iced-t3.lock")?
+        std.sys.Fs.symlink("$base/owner.sqlite", "$base/link.sqlite")?
+        let unsafe: reconcile_cli.Outcome = ask(base, "doctor --json --server-owner-db @BASE@/link.sqlite")?
+        let report: json.Value = sandbox.parsed(unsafe.out)
+        assert unsafe.code == 1 && sandbox.at(report, "ok") == "false"
+        assert sandbox.at(report, "profileLock") == "\"error\"" && sandbox.at(report, "serverOwnerDb/state") == "\"error\"" && sandbox.at(report, "ledgerSchemaVersion") == "1"
+        assert unsafe.out.contains(".iced-t3.lock: symlink or unexpected file type") && unsafe.out.contains("server database: symlink or unexpected file type")
+    }
+}
+
+test "check includes the live profile health" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-health")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        sandbox.put("$base/owner.sqlite", "")?
+        let line: str = "check --manifest @BASE@/manifest.json --state-dir @BASE@/state"
+        let bare: [(str, str); 2] = [("ICED_T3_MANIFEST", ""), ("ICED_T3_STATE_DIR", "")]
+        let good: reconcile_cli.Outcome = ask_with(base, "$line --json", bare)?
+        let health: json.Value = sandbox.parsed(good.out)
+        assert good.code == 0 && sandbox.at(health, "ok") == "true" && sandbox.at(health, "health/ok") == "true"
+        assert sandbox.at(health, "health/capabilities/serverClientSettingsSync") == "\"unsupported\"" && sandbox.at(health, "health/ledgerSchemaVersion") == "2"
+        assert sandbox.at(health, "health/profileLock") == "\"free\"" && sandbox.at(health, "health/pendingRecovery") == "false"
+        let alone: reconcile_cli.Outcome = ask_with(base, "check --manifest @BASE@/manifest.json", bare)?
+        assert alone.code == 0 && alone.out.contains("pingdotgg/t3code#58867") && alone.out.contains("warning profile: no profile directory; pass --state-dir")
+        assert sandbox.at(sandbox.parsed(ask_with(base, "check --manifest @BASE@/manifest.json --json", bare)?.out), "health/stateDir") == "null"
+        let held: reconcile_cli.Outcome = ask_while_locked(base, line)?
+        assert held.code == 0 && held.out.starts_with("ok manifest ")
+        for wanted in ["  warning profile-lock: $base/state/.iced-t3.lock is held", "  warning server-owner-db: $base/owner.sqlite is held", "  ok client-settings-sync: this runtime does not sync"] {
+            assert sandbox.mention(held.out, wanted) == wanted
+        }
+        assert sandbox.at(sandbox.parsed(ask_while_locked(base, "$line --json")?.out), "health/serverOwnerDb/state") == "\"busy\""
+        std.sys.Fs.symlink("elsewhere-1", "$base/SingletonLock")?
+        let image: str = sandbox.image(base, "sea.png", sandbox.png("x"))?
+        assert sandbox.compile(base, [sandbox.op(CLIENT, "diffLayout", "default", "atomic", "\"stacked\"")], sandbox.theme(base, "sea", sandbox.SEA, image)?)? == ""
+        let early: json.Value = sandbox.parsed(ask(base, "check --json")?.out)
+        assert sandbox.at(early, "ok") == "true" && sandbox.at(early, "health/pendingDesktopExit") == "true" && sandbox.at(early, "health/deferredTargets") == "[]"
+        assert ask(base, "apply")?.code == 0
+        let waiting: reconcile_cli.Outcome = ask(base, "check --json")?
+        let report: json.Value = sandbox.parsed(waiting.out)
+        assert waiting.code == 0 && sandbox.at(report, "health/desktopLocks/0/state") == "\"indeterminate\""
+        assert sandbox.at(report, "health/deferredTargets") == r#"["clientSettings"]"# && sandbox.at(report, "health/pendingDesktopExit") == "true"
+        let told: str = ask(base, "check")?.out
+        for wanted in ["  warning deferred: clientSettings has changes waiting", "  warning pending-desktop-exit: the next run defers Desktop changes"] { assert sandbox.mention(told, wanted) == wanted }
+        sandbox.put("$base/state/themes/sea.webp", "RIFF")?
+        let shadowed: reconcile_cli.Outcome = ask(base, "check --json")?
+        let sick: json.Value = sandbox.parsed(shadowed.out)
+        assert shadowed.code == 7 && sandbox.at(sick, "ok") == "false" && sandbox.at(sick, "checks/0/ok") == "false" && sandbox.at(sick, "health/ok") == "false"
+        assert sandbox.at(sick, "health/backgroundShadows") == r#"[{"managed":"png","shadowedBy":"webp","theme":"sea"}]"#
+        assert ask(base, "check")?.out.contains("  problem: background-shadow: themes/sea.webp is not managed by iced-t3")
+        assert ask(base, "check --manifest @BASE@/raw.json --json")?.out.contains("\"health\": null")
+        std.os.unlink("$base/state/themes/sea.webp")?
+        std.os.unlink("$base/state/.iced-t3.lock")?
+        std.sys.Fs.symlink("$base/owner.sqlite", "$base/state/.iced-t3.lock")?
+        let linked: reconcile_cli.Outcome = ask(base, "check")?
+        assert linked.code == 7 && linked.out.contains("  problem: profile-lock: .iced-t3.lock: symlink or unexpected file type")
+    }
+}
+
+test "doctor warns when no Desktop will read the declared client settings" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-reach")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let headless: str = sandbox.text_of("$base/manifest.json").replace("\"$base/SingletonLock\"", "")
+        sandbox.put("$base/headless.json", headless)?
+        let seen: reconcile_cli.Outcome = ask(base, "doctor --manifest @BASE@/headless.json")?
+        assert seen.out.contains("warning consumer: clientSettings is declared but T3 Code Desktop is not enabled")
+        sandbox.put("$base/synced.json", headless.replace("\"unsupported\"", "\"supported\""))?
+        let synced: reconcile_cli.Outcome = ask(base, "doctor --manifest @BASE@/synced.json")?
+        assert !synced.out.contains("warning consumer") && synced.out.contains("ok client-settings-sync: this runtime syncs client settings through the server")
+    }
+}
+
+test "profile commands run in process and accept global options on either side" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-delegate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let bare: [(str, str); 2] = [("ICED_T3_MANIFEST", ""), ("ICED_T3_STATE_DIR", "")]
+        for line in [
+            "--state-dir @BASE@/state --manifest @BASE@/manifest.json diff --check",
+            "diff --check --state-dir=@BASE@/state --manifest @BASE@/manifest.json",
+            "--state-dir @BASE@/state diff --manifest=@BASE@/manifest.json --check",
+        ] { assert ask_with(base, line, bare)?.code == 0 }
+        assert ask_with(base, "diff", bare)?.err == "iced-t3: diff needs --state-dir and --manifest (or ICED_T3_STATE_DIR and ICED_T3_MANIFEST)\n"
+        sandbox.put("$base/state/settings.json", r#"{"autoArchive":false,"panel":{"size":2}}"#)?
+        assert ask(base, "diff --check")?.code == 8
+        assert ask(base, "adopt --operation-id serverSettings.panel")?.code == 0
+        assert sandbox.text_of("$base/state/settings.json").contains("\"size\": 9")
+        let started: reconcile_cli.Outcome = ask(base, "exec -- program --state-dir x --json")?
+        let argv: Vec<str> = [word.to_str() ?? "" for word in started.command]
+        assert std.text.join(argv, " ") == "program --state-dir x --json"
+        for line in ["", "nothing", "settings a b", "settings --target moon", "freeze --mode loud", "freeze --target client --output-dir x", "check --what", "doctor extra", "--manifest"] {
+            assert "$line ${ask(base, line)?.code}" == "$line 2"
+        }
+        for line in ["--help", "help", "settings --help", "freeze -h", "check -h", "doctor -h", "diff --help"] { assert "$line ${ask(base, line)?.code}" == "$line 0" }
+    }
+}
+
+test "an external reconciler receives the whole command line" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-external")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        sandbox.script("$base/bin/other", "#!/bin/sh\n")?
+        let handed: reconcile_cli.Outcome = ask(base, "diff --json --reconciler @BASE@/bin/other")?
+        let argv: Vec<str> = [word.to_str() ?? "" for word in handed.command]
+        assert std.text.join(argv, " ") == "$base/bin/other diff --state-dir $base/state --manifest $base/manifest.json --json"
+        assert !ask_with(base, "diff", [("ICED_T3_RECONCILER", "$base/bin/other")])?.command.is_empty()
+        assert ask(base, "diff --reconciler @BASE@/bin/none")?.err == "iced-t3: cannot run the configured reconciler\n"
+        let owned: [(str, str); 2] = [("ICED_T3_RECONCILER", "$base/bin/other"), ("ICED_T3_SERVER_OWNER_DB", "$base/owner.sqlite")]
+        for command in ["apply", "adopt --all", "exec -- run --server-owner-db x", "diff"] {
+            let sent: Vec<str> = [word.to_str() ?? "" for word in ask_with(base, command, owned)?.command]
+            let words: str = std.text.join(sent, " ")
+            let given: str = if command == "diff" { "" } else { " --server-owner-db $base/owner.sqlite" }
+            let tail: str = (std.text.strip_prefix(command, command.split(" ")[0]) ?? "").clone()
+            assert words == "$base/bin/other ${command.split(" ")[0]} --state-dir $base/state --manifest $base/manifest.json$given$tail"
+        }
+        let flagged: Vec<str> = [word.to_str() ?? "" for word in ask_with(base, "apply --verbose --server-owner-db @BASE@/flag.sqlite", owned)?.command]
+        assert std.text.join(flagged, " ").ends_with("--server-owner-db $base/flag.sqlite --verbose")
+        let own: str = std.sys.Fs.resolve("/proc/self/exe") catch { std.sys.IoError { .. } => return }
+        assert ask(base, "diff --check --reconciler $own")?.command.is_empty()
+    }
+}

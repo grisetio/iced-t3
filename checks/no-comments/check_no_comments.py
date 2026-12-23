@@ -115,6 +115,7 @@ EXT_LANG = {
     ".fish": "shell",
     ".just": "just",
     ".rs": "rust",
+    ".blood": "blood",
     ".c": "c",
     ".h": "c",
     ".cc": "c",
@@ -899,6 +900,88 @@ def scan_rust(text: str) -> list[CommentSpan]:
             continue
 
         i += 1
+
+    return spans
+
+
+BLOOD_RAW_STRING_RE = re.compile(r'r(#*)"')
+BLOOD_CHAR_RE = re.compile(r"'(?:\\[^\n][^'\n]*|[^\\'\n])'")
+BLOOD_TEXT_CLOSERS = {"string": '"', "block": '"""'}
+
+
+def scan_blood(text: str) -> list[CommentSpan]:
+    """Find `//` and `///` comments, plus the `/*` blocks and in-hole comments Blood refuses."""
+    lines = LineIndex(text)
+    spans: list[CommentSpan] = []
+    n = len(text)
+    i = 0
+    if text.startswith("#!"):
+        nl = text.find("\n")
+        i = n if nl == -1 else nl + 1
+    stack: list[str] = ["code"]
+
+    while i < n:
+        closer = BLOOD_TEXT_CLOSERS.get(stack[-1])
+        if closer is not None:
+            if text[i] == "\\":
+                i = min(n, i + 2)
+            elif text.startswith("$$", i):
+                i += 2
+            elif text.startswith("${", i):
+                stack.append("hole")
+                i += 2
+            elif text.startswith(closer, i):
+                stack.pop()
+                i += len(closer)
+            else:
+                i += 1
+            continue
+
+        ch = text[i]
+        if text.startswith("//", i):
+            start = i
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl
+            spans.append(make_span(text, lines, start, i))
+        elif text.startswith("/*", i):
+            start = i
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            spans.append(make_span(text, lines, start, i))
+        elif _is_ident_char(ch):
+            raw = BLOOD_RAW_STRING_RE.match(text, i)
+            if raw is not None:
+                raw_closer = '"' + raw.group(1)
+                end = text.find(raw_closer, raw.end())
+                i = n if end == -1 else end + len(raw_closer)
+            elif text.startswith('b"', i):
+                i += 2
+                while i < n and text[i] != '"':
+                    i += 2 if text[i] == "\\" else 1
+                i = min(n, i + 1)
+            else:
+                if text.startswith("r#", i):
+                    i += 2
+                while i < n and _is_ident_char(text[i]):
+                    i += 1
+        elif text.startswith('"""', i):
+            stack.append("block")
+            i += 3
+        elif ch == '"':
+            stack.append("string")
+            i += 1
+        elif ch == "'":
+            char = BLOOD_CHAR_RE.match(text, i)
+            i = i + 1 if char is None else char.end()
+        elif ch == "{":
+            stack.append("brace")
+            i += 1
+        elif ch == "}":
+            if len(stack) > 1:
+                stack.pop()
+            i += 1
+        else:
+            i += 1
 
     return spans
 
@@ -2405,6 +2488,7 @@ SCANNERS: dict[str, Callable[[str], list[CommentSpan]]] = {
     "nix": scan_nix,
     "shell": scan_shell,
     "rust": scan_rust,
+    "blood": scan_blood,
     "c": scan_c,
     "go": scan_go,
     "lua": scan_lua,

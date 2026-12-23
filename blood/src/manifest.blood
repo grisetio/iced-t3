@@ -1,0 +1,736 @@
+namespace manifest
+
+pub const ABSENT_KEY: str = "__iced_t3_absent__"
+pub const MAX_THEME_BYTES: u64 = 2_097_152
+pub const MAX_BACKGROUND_BYTES: u64 = 16_777_216
+const MAX_THEMES: u64 = 32
+const DENSE_DEFAULTS_ID: str = "reconcile-dense-defaults"
+const RESERVED_THEMES: [str; 14] = [
+    "system",
+    "light",
+    "dark",
+    "t3-code",
+    "t3-chat",
+    "grove",
+    "ocean",
+    "ember",
+    "iris",
+    "t3-chat-dark",
+    "t3-grove",
+    "t3-ocean",
+    "t3-ember",
+    "t3-iris",
+]
+const FORMATS: [Format; 3] = [.Record, .Rules, .Themes]
+const MODES: [Mode; 3] = [.Enforce, .Default, .SeedOnce]
+const STRATEGIES: [Strategy; 5] = [.Atomic, .Leaves, .RecordEntry, .SetMembers, .KeybindingRules]
+const RETIREMENTS: [Retire; 5] = [.Keep, .RemoveKey, .RemoveEntry, .RemoveMembers, .RemoveFile]
+const SYNC_STATES: [str; 3] = ["supported", "unsupported", "unknown"]
+
+@derive(Copy, Eq)
+pub enum Format {
+    Record
+    Rules
+    Themes
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Enforce
+    Default
+    SeedOnce
+}
+
+@derive(Copy, Eq)
+pub enum Strategy {
+    Atomic
+    Leaves
+    RecordEntry
+    SetMembers
+    KeybindingRules
+}
+
+@derive(Copy, Eq)
+pub enum Retire {
+    Keep
+    RemoveKey
+    RemoveEntry
+    RemoveMembers
+    RemoveFile
+}
+
+pub struct Target {
+    pub id: str
+    pub path: str
+    pub format: Format
+    pub mode: u32
+    pub dir_mode: Option<u32>
+    pub defer_locks: Vec<str>
+    pub backgrounds: Vec<str>
+}
+
+pub struct Shape {
+    pub target: str
+    pub wrapper_key: Option<str>
+    pub nullable: Vec<Vec<str>>
+}
+
+pub struct Unit {
+    pub path: Vec<str>
+    pub value: json.Value
+    pub forms: Vec<json.Value>
+    pub unset: Vec<json.Value>
+}
+
+pub struct Stamp {
+    pub path: Vec<str>
+    pub group: Option<str>
+    pub dependency: Option<str>
+    pub absorbs: Vec<Vec<str>>
+}
+
+pub struct Operation {
+    pub id: str
+    pub target: str
+    pub path: Vec<str>
+    pub mode: Mode
+    pub strategy: Strategy
+    pub retire: Retire
+    pub units: Vec<Unit>
+    pub stamp: Option<Stamp>
+}
+
+pub struct Background {
+    pub extension: str
+    pub source: str
+    pub digest: str
+    pub size: u64
+}
+
+pub struct Theme {
+    pub id: str
+    pub source: str
+    pub digest: str
+    pub mode: Mode
+    pub retire: Retire
+    pub background: Option<Background>
+}
+
+pub enum Change {
+    ImportSeeds { path: str, remove: bool }
+    RemoveKey { path: Vec<str>, only_if: Option<json.Value> }
+    ReconcileDefaults { paths: Vec<Vec<str>> }
+}
+
+pub struct Migration {
+    pub id: str
+    pub version: i64
+    pub target: str
+    pub kind: str
+    pub change: Change
+}
+
+pub struct Manifest {
+    pub runtime: str
+    pub targets: Vec<Target>
+    pub shapes: Vec<Shape>
+    pub operations: Vec<Operation>
+    pub themes: Vec<Theme>
+    pub migrations: Vec<Migration>
+}
+
+struct Owned {
+    target: str
+    path: Vec<str>
+    owner: str
+}
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Record => "json-object",
+        .Rules => "json-array",
+        .Themes => "theme-files",
+    }
+}
+
+pub fn Mode.name(m: Mode) -> str {
+    match m {
+        .Enforce => "enforce",
+        .Default => "default",
+        .SeedOnce => "seedOnce",
+    }
+}
+
+pub fn Strategy.name(s: Strategy) -> str {
+    match s {
+        .Atomic => "atomic",
+        .Leaves => "leaves",
+        .RecordEntry => "recordEntry",
+        .SetMembers => "setMembers",
+        .KeybindingRules => "keybindingRules",
+    }
+}
+
+pub fn Retire.name(r: Retire) -> str {
+    match r {
+        .Keep => "none",
+        .RemoveKey => "removeKey",
+        .RemoveEntry => "removeEntryIfOwned",
+        .RemoveMembers => "removeOwnedMembers",
+        .RemoveFile => "removeFile",
+    }
+}
+
+pub fn contains(target: Target, path: str) -> bool { path == target.path || path.starts_with("${target.path}/") }
+
+pub fn Strategy.is_members(s: Strategy) -> bool { s is .SetMembers | .KeybindingRules }
+
+pub fn Strategy.allows(s: Strategy, retire: Retire) -> bool {
+    match retire {
+        .Keep => true,
+        .RemoveKey => !(s is .KeybindingRules),
+        .RemoveEntry => s is .RecordEntry,
+        .RemoveMembers => s.is_members(),
+        .RemoveFile => false,
+    }
+}
+
+pub fn read_mode(value: json.Value, where_: str) -> Mode fails { errors.Error } {
+    let found: str = shape.text(value, "mode", where_)?
+    for mode in MODES {
+        if mode.name() == found { return mode }
+    }
+    fail errors.validation("$where_: invalid mode")
+}
+
+pub fn read_strategy(value: json.Value, where_: str) -> Strategy fails { errors.Error } {
+    let found: str = shape.text(value, "strategy", where_)?
+    for strategy in STRATEGIES {
+        if strategy.name() == found { return strategy }
+    }
+    fail errors.validation("$where_: invalid strategy")
+}
+
+pub fn read_retire(value: json.Value, where_: str) -> Retire fails { errors.Error } {
+    let found: str = shape.text(value, "retire", where_)?
+    for retire in RETIREMENTS {
+        if retire.name() == found { return retire }
+    }
+    fail errors.validation("$where_: invalid retire")
+}
+
+pub fn read_file_retire(value: json.Value, mode: Mode, where_: str) -> Retire fails { errors.Error } {
+    let retire: Retire = read_retire(value, where_)?
+    shape.require(retire is .Keep | .RemoveFile, "$where_: invalid retire")?
+    shape.require(!(mode is .SeedOnce) || retire is .Keep, "$where_: seedOnce requires retire=none")?
+    retire
+}
+
+pub fn check_target_id(id: str, where_: str) fails { errors.Error } {
+    let valid: bool = id.len() >= 1 && id.len() <= 64 && std.text.is_ascii_alpha(id.byte(0))
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { valid = false }
+    }
+    shape.require(valid, "$where_: invalid target ID")?
+}
+
+pub fn is_reserved_theme(id: str) -> bool { std.slice.any(RESERVED_THEMES, { name => name == id }) }
+
+pub fn check_theme_id(id: str, where_: str) fails { errors.Error } {
+    let valid: bool = id.len() >= 1 && id.len() <= 48 && id.byte(0) != '-'
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'z') || c == '-') { valid = false }
+    }
+    shape.require(valid, "$where_: invalid theme ID")?
+    shape.require(!is_reserved_theme(id), "$where_: reserved built-in theme ID")?
+}
+
+pub fn check_extension(extension: str, where_: str) fails { errors.Error } {
+    let valid: bool = !extension.is_empty() && extension != "json"
+    for i in 0..extension.len() {
+        let c: u8 = extension.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'z')) { valid = false }
+    }
+    shape.require(valid, "$where_: invalid background extension")?
+}
+
+pub fn is_absent_form(value: json.Value) -> bool {
+    if value is .Object(entries) && entries.len() == 1 && entries[0].key == ABSENT_KEY {
+        return entries[0].value is .Bool(flag) && flag
+    }
+    false
+}
+
+pub fn absent_form() -> json.Value { .Object([json.field(ABSENT_KEY, .Bool(true))]) }
+
+pub fn read_forms(value: json.Value, where_: str) -> Vec<json.Value> fails { errors.Error } {
+    let forms: Vec<json.Value> = shape.values(value, "expectedPersistedForms", where_)?
+    shape.require(!forms.is_empty(), "$where_: expectedPersistedForms must be a non-empty array")?
+    forms
+}
+
+pub fn read_target(id: str, spec: json.Value, where_: str, optional: [str]) -> Target fails { errors.Error } {
+    check_target_id(id, where_)?
+    shape.fields(spec, where_, ["relativePath", "format", "permissions"], optional)?
+    let path: str = shape.text(spec, "relativePath", where_)?
+    shape.relative_path(path, "$where_.relativePath", false)?
+    let dir_mode: Option<u32> = .None
+    if json.has(spec, "dirPermissions") {
+        dir_mode = .Some(shape.octal(shape.text(spec, "dirPermissions", where_)?, "$where_.dirPermissions")?)
+    }
+    let locks: Vec<str> = shape.strings(spec, "deferLocks", where_)?
+    for lock in locks { shape.absolute_path(lock, "$where_.deferLocks")? }
+    let backgrounds: Vec<str> = shape.strings(spec, "themeBackgroundPrecedence", where_)?
+    for extension in backgrounds { check_extension(extension, "$where_.themeBackgroundPrecedence")? }
+    Target {
+        id: id.clone(),
+        path,
+        format: read_format(spec, where_)?,
+        mode: shape.octal(shape.text(spec, "permissions", where_)?, "$where_.permissions")?,
+        dir_mode,
+        defer_locks: locks,
+        backgrounds,
+    }
+}
+
+pub fn check_targets(targets: Vec<Target>, reserved: Vec<str>, where_: str) fails { errors.Error } {
+    let taken: Vec<Vec<str>> = [shape.folded_parts(path) for path in reserved]
+    for target in targets {
+        let parts: Vec<str> = shape.folded_parts(target.path)
+        for other in taken { shape.require(!shape.overlaps(parts, other), "$where_.${target.id}: relativePath collides")? }
+        taken.push(parts)
+    }
+}
+
+pub fn find_target(targets: Vec<Target>, id: str) -> Option<view Target> {
+    for i in 0..targets.len() {
+        if targets[i].id == id { return .Some(targets[i]) }
+    }
+    .None
+}
+
+pub fn load(document: json.Value, reserved: Vec<str>) -> Manifest fails { errors.Error } {
+    let .Some(version) = json.get(document, "schemaVersion") else { fail errors.validation("manifest: missing schemaVersion") }
+    let .Int(number) = version else { fail errors.validation("manifest: invalid schemaVersion") }
+    match number {
+        1 => v1_compat.load(document, reserved)?,
+        2 => read(document, reserved)?,
+        _ => fail errors.validation("manifest: unsupported schemaVersion (expected 1 or 2)"),
+    }
+}
+
+pub fn read(document: json.Value, reserved: Vec<str>) -> Manifest fails { errors.Error } {
+    shape.fields(
+        document,
+        "manifest",
+        [
+            "schemaVersion",
+            "runtimeVersion",
+            "targets",
+            "operations",
+            "themes",
+            "migrations",
+            "defaults",
+            "nullableAncestors",
+            "capabilities",
+        ],
+        [],
+    )?
+    let runtime: str = shape.name(document, "runtimeVersion", "manifest")?
+    for path in reserved { shape.relative_path(path, "reserved path", true)? }
+    let targets: Vec<Target> = []
+    let shapes: Vec<Shape> = []
+    for entry in shape.object(document, "targets", "manifest")?.view_of() {
+        let where_: str = "targets.${entry.key}"
+        let target: Target = read_target(
+            entry.key,
+            entry.value,
+            where_,
+            ["dirPermissions", "consumer", "persistence", "legacyWrapperKey", "deferLocks", "themeBackgroundPrecedence"],
+        )?
+        check_choice(entry.value, "consumer", where_, ["server", "desktop"])?
+        check_choice(entry.value, "persistence", where_, ["sparse", "dense"])?
+        if !target.backgrounds.is_empty() {
+            shape.require(target.format is .Themes, "$where_: themeBackgroundPrecedence requires theme-files")?
+        }
+        let wrapper: Option<str> = .None
+        if json.has(entry.value, "legacyWrapperKey") {
+            shape.require(target.format is .Record, "$where_: legacyWrapperKey requires a json-object target")?
+            wrapper = .Some(shape.name(entry.value, "legacyWrapperKey", where_)?)
+        }
+        shapes.push(Shape { target: target.id.clone(), wrapper_key: wrapper, nullable: [] })
+        targets.push(target)
+    }
+    shape.require(!targets.is_empty(), "targets must be a non-empty object")?
+    check_targets(targets, reserved, "targets")?
+    let theme_targets: u64 = 0
+    for target in targets {
+        if target.format is .Themes { theme_targets += 1 }
+    }
+    shape.require(theme_targets <= 1, "targets: more than one theme-files target")?
+    read_nullable(document, mut shapes)?
+    check_capabilities(document)?
+    let operations: Vec<Operation> = read_operations(document, targets)?
+    let themes: Vec<Theme> = read_themes(document, targets)?
+    let migrations: Vec<Migration> = read_migrations(document, targets, reserved)?
+    check_stamps(operations, migrations)?
+    check_defaults(document)?
+    Manifest { runtime, targets, shapes, operations, themes, migrations }
+}
+
+priv fn read_format(spec: json.Value, where_: str) -> Format fails { errors.Error } {
+    let found: str = shape.text(spec, "format", where_)?
+    for format in FORMATS {
+        if format.name() == found { return format }
+    }
+    fail errors.validation("$where_: invalid format")
+}
+
+priv fn check_choice(value: json.Value, key: str, where_: str, choices: [str]) fails { errors.Error } {
+    if !json.has(value, key) { return }
+    let found: str = shape.text(value, key, where_)?
+    for choice in choices {
+        if choice == found { return }
+    }
+    fail errors.validation("$where_.$key: unexpected value")
+}
+
+priv fn check_capabilities(document: json.Value) fails { errors.Error } {
+    let capabilities: view json.Value = shape.member(document, "capabilities", "manifest")?
+    shape.fields(capabilities, "capabilities", ["serverClientSettingsSync"], [])?
+    check_choice(capabilities, "serverClientSettingsSync", "capabilities", SYNC_STATES)?
+}
+
+priv fn read_nullable(document: json.Value, mut shapes: Vec<Shape>) fails { errors.Error } {
+    let nullable: view json.Value = shape.member(document, "nullableAncestors", "manifest")?
+    for entry in shape.object(document, "nullableAncestors", "manifest")?.view_of() {
+        check_target_id(entry.key, "nullableAncestors")?
+        let paths: Vec<Vec<str>> = shape.paths(nullable, entry.key, "nullableAncestors")?
+        let known: bool = false
+        for i in 0..shapes.len() {
+            if shapes[i].target == entry.key {
+                shapes[i].nullable = paths.clone()
+                known = true
+            }
+        }
+        if !known { shapes.push(Shape { target: entry.key.clone(), wrapper_key: .None, nullable: paths }) }
+    }
+}
+
+priv fn contains_absent(value: json.Value) -> bool {
+    match value {
+        .Object(entries) => {
+            if is_absent_form(value) { return true }
+            for entry in entries {
+                if contains_absent(entry.value) { return true }
+            }
+            false
+        }
+        .List(items) => {
+            for item in items {
+                if contains_absent(item) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn read_unit(value: json.Value, path: Vec<str>, where_: str) -> Unit fails { errors.Error } {
+    let declared: view json.Value = shape.member(value, "value", where_)?
+    shape.plain(declared, "$where_.value", 0)?
+    shape.require(!contains_absent(declared), "$where_: reserved absence sentinel inside value")?
+    let forms: Vec<json.Value> = read_forms(value, where_)?
+    let wanted: str = json.canonical(declared)
+    let declares: bool = false
+    for form in forms {
+        if !is_absent_form(form) && json.canonical(form) == wanted { declares = true }
+    }
+    shape.require(declares, "$where_: expectedPersistedForms must include the declared value")?
+    let unset: Vec<json.Value> = shape.values(value, "unsetForms", where_)?
+    for form in unset { shape.require(!contains_absent(form), "$where_: reserved absence sentinel inside unsetForms")? }
+    Unit { path: path.clone(), value: declared.to_owned(), forms, unset }
+}
+
+priv fn push_leaves(value: json.Value, path: Vec<str>, where_: str, mut out: Vec<str>) fails { errors.Error } {
+    if value is .Object(entries) && !entries.is_empty() {
+        for entry in entries {
+            shape.require(!unicode.is_blank(entry.key), "$where_: empty leaf path segment")?
+            let child: Vec<str> = path.clone()
+            child.push(entry.key.clone())
+            push_leaves(entry.value, child, where_, mut out)?
+        }
+        return
+    }
+    out.push(leaf_key(path, value))
+}
+
+priv fn leaf_key(path: Vec<str>, value: json.Value) -> str {
+    let out: str = json.canonical(json.texts(path))
+    out.push(json.canonical(value))
+    out
+}
+
+priv fn read_leaves(op: json.Value, path: Vec<str>, where_: str) -> Vec<Unit> fails { errors.Error } {
+    let units: Vec<Unit> = []
+    let actual: Vec<str> = []
+    let listed: view Vec<json.Value> = shape.list(op, "leafUnits", where_)?
+    for i in 0..listed.len() {
+        let at: str = "$where_ leafUnits[$i]"
+        shape.fields(listed[i], at, ["path", "value", "expectedPersistedForms"], ["unsetForms"])?
+        let leaf: Vec<str> = shape.segments(shape.member(listed[i], "path", at)?, at, 1)?
+        let unit: Unit = read_unit(listed[i], leaf, at)?
+        actual.push(leaf_key(leaf, unit.value))
+        units.push(unit)
+    }
+    let expected: Vec<str> = []
+    push_leaves(shape.member(op, "value", where_)?, path, where_, mut expected)?
+    actual.sort()
+    expected.sort()
+    shape.require(actual == expected, "$where_: leafUnits do not match the expanded leaves of value")?
+    units
+}
+
+priv fn check_members(value: json.Value, where_: str) fails { errors.Error } {
+    let .List(items) = value else { fail errors.validation("$where_: setMembers requires an array value") }
+    let seen: Vec<str> = [json.canonical(item) for item in items]
+    seen.sort()
+    for i in 1..seen.len() { shape.require(seen[i - 1] != seen[i], "$where_: duplicate set member")? }
+}
+
+priv fn read_stamp(op: json.Value, target: Target, strategy: Strategy, path: Vec<str>, where_: str) -> Option<Stamp> fails { errors.Error } {
+    if !json.has(op, "stampPath") {
+        for key in ["coupledGroup", "dependencyHash", "absorbLegacyUnitPaths"] {
+            shape.require(!json.has(op, key), "$where_: $key requires stampPath")?
+        }
+        return .None
+    }
+    shape.require(target.format is .Record && strategy is .Atomic && !path.is_empty(), "$where_: stampPath requires an atomic key")?
+    let group: Option<str> = .None
+    if json.has(op, "coupledGroup") { group = .Some(shape.name(op, "coupledGroup", where_)?) }
+    let dependency: Option<str> = .None
+    if json.has(op, "dependencyHash") { dependency = .Some(shape.name(op, "dependencyHash", where_)?) }
+    .Some(Stamp {
+        path: shape.segments(shape.member(op, "stampPath", where_)?, "$where_.stampPath", 1)?,
+        group,
+        dependency,
+        absorbs: shape.paths(op, "absorbLegacyUnitPaths", where_)?,
+    })
+}
+
+priv fn read_operation(op: json.Value, index: u64, targets: Vec<Target>) -> Operation fails { errors.Error } {
+    let place: str = "operations[$index]"
+    shape.fields(
+        op,
+        place,
+        ["id", "target", "path", "mode", "strategy", "value", "expectedPersistedForms", "retire"],
+        [
+            "leafUnits",
+            "source",
+            "allowExternalInstance",
+            "unsetForms",
+            "stampPath",
+            "coupledGroup",
+            "dependencyHash",
+            "absorbLegacyUnitPaths",
+        ],
+    )?
+    let id: str = shape.name(op, "id", place)?
+    let where_: str = "$place ($id)"
+    let .Some(target) = find_target(targets, shape.text(op, "target", where_)?) else {
+        fail errors.validation("$where_: unknown target")
+    }
+    shape.require(!(target.format is .Themes), "$where_: theme-files target")?
+    let rules: bool = target.format is .Rules
+    let path: Vec<str> = shape.segments(shape.member(op, "path", where_)?, where_, if rules { 0 } else { 1 })?
+    shape.require(!rules || path.is_empty(), "$where_: json-array requires path []")?
+    if json.has(op, "source") { let _ = shape.name(op, "source", where_)? }
+    let _ = shape.flag(op, "allowExternalInstance", where_, false)?
+    let mode: Mode = read_mode(op, where_)?
+    let strategy: Strategy = read_strategy(op, where_)?
+    let retire: Retire = read_retire(op, where_)?
+    shape.require(strategy.allows(retire), "$where_: retire is incompatible with strategy")?
+    shape.require(!(mode is .SeedOnce) || retire is .Keep, "$where_: seedOnce requires retire=none")?
+    if rules {
+        shape.require(strategy is .Atomic | .KeybindingRules, "$where_: invalid strategy for json-array target")?
+        shape.require(!(strategy is .Atomic) || retire is .Keep, "$where_: atomic json-array requires retire=none")?
+    }
+    let whole: Unit = read_unit(op, path, where_)?
+    match strategy {
+        .Atomic => {}
+        .KeybindingRules => {
+            shape.require(rules, "$where_: keybindingRules requires a json-array target")?
+            keybindings.check_rules(whole.value, where_)?
+        }
+        .RecordEntry => shape.require(path.len() >= 2 && whole.value is .Object(_), "$where_: recordEntry requires a record path and an object value")?,
+        .Leaves => shape.require(whole.value is .Object(entries) && !entries.is_empty(), "$where_: leaves requires a non-empty object value")?,
+        .SetMembers => check_members(whole.value, where_)?,
+    }
+    shape.require(json.has(op, "leafUnits") == (strategy is .Leaves), "$where_: leafUnits belong to the leaves strategy")?
+    let stamp: Option<Stamp> = read_stamp(op, target, strategy, path, where_)?
+    let units: Vec<Unit> = if strategy is .Leaves { read_leaves(op, path, where_)? } else { [whole] }
+    Operation { id, target: target.id.clone(), path, mode, strategy, retire, units, stamp }
+}
+
+priv fn read_operations(document: json.Value, targets: Vec<Target>) -> Vec<Operation> fails { errors.Error } {
+    let listed: view Vec<json.Value> = shape.list(document, "operations", "manifest")?
+    let operations: Vec<Operation> = []
+    let ids: Map<str, bool> = Map.new()
+    let owned: Vec<Owned> = []
+    for i in 0..listed.len() {
+        let op: Operation = read_operation(listed[i], i, targets)?
+        shape.require(!ids.contains(op.id), "operations[$i]: duplicate operation id")?
+        ids.insert(op.id.clone(), true)
+        owned.push(Owned { target: op.target.clone(), path: op.path.clone(), owner: op.id.clone() })
+        if op.strategy is .Leaves {
+            for unit in op.units { owned.push(Owned { target: op.target.clone(), path: unit.path.clone(), owner: op.id.clone() }) }
+        }
+        operations.push(op)
+    }
+    owned.sort_by { a, b => a.path.len().cmp(b.path.len()) }
+    let owners: Map<str, str> = Map.new()
+    for item in owned {
+        let prefix: Vec<str> = []
+        for depth in 0..item.path.len() + 1 {
+            if depth > 0 { prefix.push(item.path[depth - 1].clone()) }
+            if owners.get_view(shape.path_key(item.target, prefix)) is .Some(owner) {
+                shape.require(owner == item.owner, "overlapping paths between operations")?
+            }
+        }
+        owners.insert(shape.path_key(item.target, item.path), item.owner.clone())
+    }
+    operations
+}
+
+priv fn check_stamps(operations: Vec<Operation>, migrations: Vec<Migration>) fails { errors.Error } {
+    for i in 0..operations.len() {
+        let .Some(stamp) = operations[i].stamp else { continue }
+        let where_: str = "operations[$i].stampPath"
+        let target: view str = operations[i].target
+        for j in 0..operations.len() {
+            if operations[j].target != target { continue }
+            shape.require(!shape.overlaps(stamp.path, operations[j].path), "$where_: overlaps an operation")?
+            for absorbed in stamp.absorbs {
+                shape.require(!shape.overlaps(absorbed, operations[j].path), "$where_: an absorbed path overlaps an operation")?
+            }
+            if i != j && operations[j].stamp is .Some(other) {
+                shape.require(!shape.overlaps(stamp.path, other.path), "$where_: overlaps another stamp")?
+            }
+        }
+        for migration in migrations {
+            if migration.target != target { continue }
+            match migration.change {
+                .ImportSeeds { .. } => {}
+                .RemoveKey { path, .. } => shape.require(!shape.overlaps(stamp.path, path), "$where_: overlaps a migration")?,
+                .ReconcileDefaults { paths } => {
+                    for path in paths { shape.require(!shape.overlaps(stamp.path, path), "$where_: overlaps a migration")? }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_background(theme: json.Value, order: Vec<str>, where_: str) -> Option<Background> fails { errors.Error } {
+    let .Some(value) = json.get(theme, "background") else { return .None }
+    shape.fields(value, where_, ["extension", "sourcePath", "contentHash", "sizeBytes"], [])?
+    shape.require(!order.is_empty(), "$where_: background needs themeBackgroundPrecedence on the theme target")?
+    let extension: str = shape.text(value, "extension", where_)?
+    shape.require(order.contains(extension), "$where_: unsupported background extension")?
+    let source: str = shape.text(value, "sourcePath", where_)?
+    shape.absolute_path(source, where_)?
+    let size: i64 = shape.version(value, "sizeBytes", where_)?
+    shape.require(size.to_u64() <= MAX_BACKGROUND_BYTES, "$where_: background exceeds the size limit")?
+    .Some(Background { extension, source, digest: shape.digest(shape.text(value, "contentHash", where_)?, where_)?, size: size.to_u64() })
+}
+
+priv fn read_themes(document: json.Value, targets: Vec<Target>) -> Vec<Theme> fails { errors.Error } {
+    let order: Option<Vec<str>> = .None
+    for target in targets {
+        if target.format is .Themes { order = .Some(target.backgrounds.clone()) }
+    }
+    let listed: view Vec<json.Entry> = shape.object(document, "themes", "manifest")?
+    shape.require(listed.len() <= MAX_THEMES, "themes must have at most $MAX_THEMES entries")?
+    shape.require(listed.is_empty() || order is .Some(_), "themes require a theme-files target")?
+    let themes: Vec<Theme> = []
+    for entry in listed.view_of() {
+        let where_: str = "themes.${entry.key}"
+        check_theme_id(entry.key, where_)?
+        shape.fields(entry.value, where_, ["sourcePath", "contentHash", "mode", "retire"], ["background"])?
+        let source: str = shape.text(entry.value, "sourcePath", where_)?
+        shape.absolute_path(source, where_)?
+        let mode: Mode = read_mode(entry.value, where_)?
+        themes.push(Theme {
+            id: entry.key.clone(),
+            source,
+            digest: shape.digest(shape.text(entry.value, "contentHash", where_)?, where_)?,
+            mode,
+            retire: read_file_retire(entry.value, mode, where_)?,
+            background: read_background(entry.value, order ?? [], "$where_.background")?,
+        })
+    }
+    themes
+}
+
+priv fn read_change(kind: str, target: Target, params: json.Value, targets: Vec<Target>, reserved: Vec<str>, where_: str) -> Change fails { errors.Error } {
+    if kind == "importLegacySeedLedger" {
+        shape.fields(params, where_, ["legacyRelativePath"], ["deleteAfterImport"])?
+        let path: str = shape.text(params, "legacyRelativePath", where_)?
+        shape.relative_path(path, "$where_.legacyRelativePath", false)?
+        let parts: Vec<str> = shape.folded_parts(path)
+        for other in targets { shape.require(!shape.overlaps(parts, shape.folded_parts(other.path)), "$where_: legacyRelativePath collides with a target")? }
+        for other in reserved { shape.require(!shape.overlaps(parts, shape.folded_parts(other)), "$where_: legacyRelativePath collides with a reserved path")? }
+        return .ImportSeeds { path, remove: shape.flag(params, "deleteAfterImport", where_, false)? }
+    }
+    shape.require(target.format is .Record, "$where_: $kind requires a json-object target")?
+    if kind == "reconcileDenseDefaults" {
+        shape.fields(params, where_, ["target"], ["paths"])?
+        shape.require(shape.text(params, "target", where_)? == target.id, "$where_: target mismatch")?
+        return .ReconcileDefaults(shape.paths(params, "paths", where_)?)
+    }
+    shape.require(kind == "removeKey" || kind == "removeRecordEntry", "$where_: unknown kind")?
+    shape.fields(params, where_, ["path"], ["onlyIfValueEquals"])?
+    let only_if: Option<json.Value> = .None
+    if json.get(params, "onlyIfValueEquals") is .Some(value) {
+        shape.plain(value, "$where_.onlyIfValueEquals", 0)?
+        only_if = .Some(value.to_owned())
+    }
+    .RemoveKey { path: shape.segments(shape.member(params, "path", where_)?, where_, if kind == "removeKey" { 1 } else { 2 })?, only_if }
+}
+
+priv fn read_migrations(document: json.Value, targets: Vec<Target>, reserved: Vec<str>) -> Vec<Migration> fails { errors.Error } {
+    let listed: view Vec<json.Value> = shape.list(document, "migrations", "manifest")?
+    let migrations: Vec<Migration> = []
+    for i in 0..listed.len() {
+        let where_: str = "migrations[$i]"
+        shape.fields(listed[i], where_, ["id", "version", "kind", "target", "params"], [])?
+        let id: str = shape.name(listed[i], "id", where_)?
+        let version: i64 = shape.version(listed[i], "version", where_)?
+        for other in migrations { shape.require(other.id != id || other.version != version, "$where_: duplicate migration id/version")? }
+        let kind: str = shape.text(listed[i], "kind", where_)?
+        let .Some(target) = find_target(targets, shape.text(listed[i], "target", where_)?) else {
+            fail errors.validation("$where_: unknown target")
+        }
+        shape.require(!(target.format is .Themes), "$where_: theme-files target")?
+        let change: Change = read_change(kind, target, shape.member(listed[i], "params", where_)?, targets, reserved, "$where_.params")?
+        let dense: bool = change is .ReconcileDefaults { .. }
+        shape.require(dense == (id == DENSE_DEFAULTS_ID) && (!dense || version == 1), "$where_: $DENSE_DEFAULTS_ID is reserved")?
+        migrations.push(Migration { id, version, target: target.id.clone(), kind, change })
+    }
+    migrations
+}
+
+priv fn check_defaults(document: json.Value) fails { errors.Error } {
+    for entry in shape.object(document, "defaults", "manifest")?.view_of() {
+        let where_: str = "defaults.${entry.key}"
+        shape.require(!entry.key.is_empty(), "defaults: empty setting name")?
+        let set: bool = shape.flag(entry.value, "hasDefault", where_, false)?
+        if set {
+            shape.fields(entry.value, where_, ["hasDefault", "value"], [])?
+            shape.plain(shape.member(entry.value, "value", where_)?, "$where_.value", 0)?
+        } else {
+            shape.fields(entry.value, where_, ["hasDefault"], [])?
+        }
+    }
+}
