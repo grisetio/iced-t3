@@ -1,0 +1,184 @@
+namespace nix_format
+
+const KEYWORDS: [str; 10] = ["assert", "else", "if", "in", "inherit", "let", "or", "rec", "then", "with"]
+const INDENT: str = "  "
+const LEAST_NORMAL: f64 = 2.2250738585072014e-308
+
+pub struct Group {
+    pub comments: Vec<str>
+    pub items: Vec<json.Value>
+}
+
+pub enum Entry {
+    Assign { path: Vec<str>, value: json.Value, comments: Vec<str> }
+    Listing { path: Vec<str>, groups: Vec<Group> }
+    Path { path: Vec<str>, file: str, comments: Vec<str> }
+    Note(Vec<str>)
+}
+
+pub fn string(text: str) -> str fails { errors.Error } {
+    let points: Vec<u32> = json.code_points(text)
+    let out: str = "\""
+    for i in 0..points.len() {
+        let c: u32 = points[i]
+        match c {
+            0x00 => fail unsupported("a string contains a NUL character, which Nix cannot represent"),
+            0x5c => out.push("\\\\"),
+            0x22 => out.push("\\\""),
+            0x0a => out.push("\\n"),
+            0x0d => out.push("\\r"),
+            0x09 => out.push("\\t"),
+            0x24 if i + 1 < points.len() && points[i + 1] == 0x7b => out.push("\\$$"),
+            _ => {
+                if c >= 0xd800 && c < 0xe000 { fail unsupported("a string contains an unpaired UTF-16 surrogate") }
+                out.push_scalar(c)
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn name(text: str) -> str fails { errors.Error } {
+    if is_identifier(text) && !std.slice.any(KEYWORDS, { word => word == text }) { text.clone() } else { string(text)? }
+}
+
+pub fn path(segments: Vec<str>) -> str fails { errors.Error } {
+    let out: str = ""
+    for segment in segments {
+        if out != "" { out.push(".") }
+        out.push(name(segment)?)
+    }
+    out
+}
+
+pub fn value(item: json.Value, level: u64, in_list: bool) -> str fails { errors.Error } {
+    match item {
+        .Null => "null",
+        .Bool(on) => if on { "true" } else { "false" },
+        .Int(number) => integer(number, in_list),
+        .BigInt(_) => fail unsupported("an integer is outside the 64-bit range Nix supports"),
+        .Float(number) => float(number, in_list)?,
+        .Str(text) => string(text)?,
+        .List(items) => {
+            if items.is_empty() { return "[ ]" }
+            let out: str = "[\n"
+            for child in items {
+                push_indent(mut out, level + 1)
+                out.push(value(child, level + 1, true)?)
+                out.push("\n")
+            }
+            push_indent(mut out, level)
+            out.push("]")
+            out
+        }
+        .Object(entries) => {
+            if entries.is_empty() { return "{ }" }
+            let keys: Vec<str> = [entry.key.clone() for entry in entries]
+            keys.sort_by { a, b => json.compare_text(a, b) }
+            let out: str = "{\n"
+            for key in keys {
+                let .Some(child) = json.get(item, key) else { continue }
+                push_indent(mut out, level + 1)
+                out.push(name(key)?)
+                out.push(" = ")
+                out.push(value(child, level + 1, false)?)
+                out.push(";\n")
+            }
+            push_indent(mut out, level)
+            out.push("}")
+            out
+        }
+    }
+}
+
+pub fn location(file: str) -> str fails { errors.Error } {
+    let rest: str = ""
+    for part in file.split("/") {
+        if part != "" && part != "." { rest.push("/$part") }
+    }
+    let base: str = if file.starts_with("/") { "/." } else { "./." }
+    if rest == "" { return base }
+    if !std.slice.all(std.bytes.of_str(rest), { c => is_path_byte(c) }) { return "$base + ${string(rest)?}" }
+    if file.starts_with("/") { rest } else { ".$rest" }
+}
+
+pub fn comment(text: str) -> str {
+    let quoted: str = ""
+    json.push_string(mut quoted, text)
+    if quoted.len() == 2 { return "#" }
+    let inner: str = quoted[1..quoted.len() - 1].clone()
+    let shown: str = inner.replace("\\\"", "\"").clone()
+    "# $shown"
+}
+
+pub fn document(header: Vec<str>, body: Vec<Entry>) -> str fails { errors.Error } {
+    let out: str = ""
+    push_comments(mut out, header, 0)
+    let lines: str = ""
+    for entry in body {
+        match entry {
+            .Note(notes) => push_comments(mut lines, notes, 1),
+            .Assign { path: at, value: item, comments } => {
+                push_comments(mut lines, comments, 1)
+                lines.push("$INDENT${path(at)?} = ${value(item, 1, false)?};\n")
+            }
+            .Path { path: at, file, comments } => {
+                push_comments(mut lines, comments, 1)
+                lines.push("$INDENT${path(at)?} = ${location(file)?};\n")
+            }
+            .Listing { path: at, groups } => {
+                if !std.slice.any(groups, { group => !group.items.is_empty() }) { continue }
+                lines.push("$INDENT${path(at)?} = [\n")
+                for group in groups {
+                    if group.items.is_empty() { continue }
+                    push_comments(mut lines, group.comments, 2)
+                    for item in group.items { lines.push("$INDENT$INDENT${value(item, 2, true)?}\n") }
+                }
+                lines.push("$INDENT];\n")
+            }
+        }
+    }
+    if lines == "" { out.push("{ }\n") } else { out.push("{\n$lines}\n") }
+    out
+}
+
+priv fn unsupported(reason: str) -> errors.Error { errors.general("cannot render Nix: $reason; use --format json") }
+
+priv fn is_identifier(text: str) -> bool {
+    if text == "" { return false }
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let letter: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && (i == 0 || !(std.text.is_ascii_digit(c) || c == '\'' || c == '-')) { return false }
+    }
+    true
+}
+
+priv fn is_path_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || std.text.is_ascii_digit(c) || c == '/' || c == '.' || c == '_' || c == '-' || c == '+'
+}
+
+priv fn push_indent(mut out: str, level: u64) {
+    for _ in 0..level { out.push(INDENT) }
+}
+
+priv fn push_comments(mut out: str, lines: Vec<str>, level: u64) {
+    for line in lines {
+        push_indent(mut out, level)
+        out.push(comment(line))
+        out.push("\n")
+    }
+}
+
+priv fn integer(number: i64, in_list: bool) -> str {
+    if number == std.i64.MIN { return "(${std.i64.MIN + 1} - 1)" }
+    if in_list && number < 0 { "($number)" } else { "$number" }
+}
+
+priv fn float(number: f64, in_list: bool) -> str fails { errors.Error } {
+    if number.abs() > 0.0 && number.abs() < LEAST_NORMAL { fail unsupported("a float is subnormal, which Nix cannot parse") }
+    let text: str = json.canonical(.Float(number))
+    if (try std.text.split_once(text, "e")).ok() is .Some(parts) && !parts.before.contains(".") { text = "${parts.before}.0e${parts.after}" }
+    if in_list && text.starts_with("-") { "($text)" } else { text }
+}

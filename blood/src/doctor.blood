@@ -1,0 +1,281 @@
+namespace doctor
+
+const SERVER: str = "serverSettings"
+const CLIENT: str = "clientSettings"
+const DESKTOP: str = "desktopSettings"
+const SYNC: str = "serverClientSettingsSync"
+
+pub struct Request {
+    pub config: inputs.Config
+    pub catalog: Option<facts.Facts>
+    pub rules: secrets.Rules
+    pub json: bool
+    pub now_ms: i64
+}
+
+struct Finding {
+    level: str
+    id: str
+    message: str
+}
+
+struct Lock {
+    path: str
+    state: str
+}
+
+struct Shadow {
+    theme: str
+    managed: str
+    shadow: str
+}
+
+struct Audit {
+    findings: Vec<Finding>
+    found: inputs.Inputs
+    sync: str
+    locks: Vec<Lock>
+    deferred: Vec<str>
+    recovery: bool
+    shadows: Vec<Shadow>
+    migrations: Vec<reconcile.Event>
+    pending: u64
+    preserved: u64
+}
+
+pub fn run(request: Request) -> reconcile_cli.Outcome needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } {
+    let audit: Audit = Audit {
+        findings: [],
+        found: inputs.Inputs { declared: .None, defaults: .None, runtime: .None },
+        sync: "unknown",
+        locks: [],
+        deferred: [],
+        recovery: false,
+        shadows: [],
+        migrations: [],
+        pending: 0,
+        preserved: 0,
+    }
+    try { audit.found = inputs.load(request.config, request.rules)? } catch { errors.Error { detail, .. } => note(mut audit, "error", "inputs", detail) }
+    if audit.found.declared is .None { note(mut audit, "warning", "inputs", "no compiled manifest was read, so ownership, locks and migrations are unknown; pass --manifest") }
+    audit_runtime(request, mut audit)
+    if audit.found.declared is .Some(declared) {
+        let held: inputs.Declared = declared.clone()
+        audit_sync(request, held, mut audit)
+        audit_consumers(request, held, mut audit)
+        audit_locks(held, mut audit)
+    }
+    try { audit_profile(request, mut audit)? } catch { errors.Error { kind, detail } => {
+        note(mut audit, "error", "profile", if kind is .General | .Conflict | .Security { detail } else { errors.message(errors.Error { kind, detail }) })
+    } }
+    let healthy: bool = !std.slice.any(audit.findings, { finding => finding.level == "error" })
+    reconcile_cli.Outcome {
+        code: if healthy { errors.EXIT_OK } else { errors.exit_code(.General) },
+        out: if request.json { json.readable(encode(request, audit, healthy)) } else { describe(audit) },
+        err: "",
+        command: [],
+    }
+}
+
+priv fn note(mut audit: Audit, level: str, id: str, message: str) { audit.findings.push(Finding { level: level.clone(), id: id.clone(), message: message.clone() }) }
+
+priv fn audit_runtime(request: Request, mut audit: Audit) {
+    let .Some(catalog) = request.catalog else {
+        note(mut audit, "warning", "catalog", "no settings catalog; pass --facts or set ICED_T3_FACTS")
+        return
+    }
+    let .Some(runtime) = audit.found.runtime.clone() else { return }
+    if runtime == catalog.runtime {
+        note(mut audit, "ok", "catalog", "the manifest and the settings catalog both describe T3 $runtime")
+    } else {
+        note(mut audit, "warning", "catalog", "the manifest was compiled for T3 $runtime but the settings catalog describes T3 ${catalog.runtime}")
+    }
+}
+
+priv fn audit_sync(request: Request, declared: inputs.Declared, mut audit: Audit) {
+    if json.get(declared.document, "capabilities") is .Some(found) && freeze.text_of(found, SYNC) is .Some(state) { audit.sync = state }
+    let message: str = match audit.sync {
+        "supported" => "this runtime syncs client settings through the server (pingdotgg/t3code#58867)",
+        "unsupported" => "this runtime does not sync client settings through the server (pingdotgg/t3code#58867 is not included); only T3 Code Desktop reads client-settings.json",
+        _ => "it is unknown whether this runtime syncs client settings through the server (pingdotgg/t3code#58867)",
+    }
+    note(mut audit, if audit.sync == "unknown" { "note" } else { "ok" }, "client-settings-sync", message)
+    let upstream: bool = request.catalog is .Some(catalog) && catalog.syncs_client_settings()
+    if upstream && audit.sync == "unsupported" { note(mut audit, "warning", "client-settings-sync", "the catalog reports client settings sync; recompile the manifest to pick it up") }
+}
+
+priv fn audit_consumers(request: Request, declared: inputs.Declared, mut audit: Audit) {
+    let server: Option<json.Value> = declared_document(declared, SERVER)
+    for target in [CLIENT, DESKTOP] {
+        let owned: Vec<operations.Op> = [op.clone() for op in declared.ops if op.target == target]
+        if owned.is_empty() { continue }
+        let waits: bool = manifest.find_target(declared.plan.targets, target) is .Some(spec) && !spec.defer_locks.is_empty()
+        let synced: bool = target == CLIENT && audit.sync == "supported"
+        if !waits && !synced {
+            note(mut audit, "warning", "consumer", "$target is declared but T3 Code Desktop is not enabled, and a standalone server does not read that file; set programs.t3.desktop.enable = true")
+        }
+        let .Some(catalog) = request.catalog else { continue }
+        let known: json.Value = catalog.section(target)
+        let told: Vec<str> = []
+        for op in owned {
+            let key: str = op.path[0].clone()
+            if told.contains(key) { continue }
+            told.push(key.clone())
+            let .Some(spec) = json.get(known, key) else {
+                note(mut audit, "warning", "unknown-setting", "$target.$key is not a setting in T3 ${catalog.runtime} (declared by ${op.origin()})")
+                continue
+            }
+            if freeze.text_of(spec, "shadowedBy") is .Some(shadow) {
+                let parts: Vec<str> = [part.clone() for part in shadow.split(".")]
+                let used: bool = server is .Some(document) && json.has(document, parts[parts.len() - 1])
+                note(mut audit, "warning", "shadowed-setting", "$target.$key is replaced by $shadow in this runtime (declared by ${op.origin()})${if used { ", which is also declared" } else { "" }}")
+            }
+            if json.get(spec, "deprecated") is .Some(flag) && flag is .Bool(old) && old {
+                note(mut audit, "warning", "deprecated-setting", "$target.$key is deprecated upstream (declared by ${op.origin()})")
+            }
+        }
+    }
+}
+
+priv fn declared_document(declared: inputs.Declared, target: str) -> Option<json.Value> {
+    if !std.slice.any(declared.ops, { op => op.target == target }) { return .None }
+    .Some(operations.assemble(declared.ops, target))
+}
+
+priv fn audit_locks(declared: inputs.Declared, mut audit: Audit) needs { std.os.Libc, sys_posix.Proc } {
+    for target in declared.plan.targets {
+        for path in target.defer_locks {
+            if std.slice.any(audit.locks, { lock => lock.path == path }) { continue }
+            let state: sys_posix.LockState = sys_posix.inspect_lock(path)
+            let name: str = match state {
+                .Absent => "absent",
+                .Stale => "stale",
+                .Active => "active",
+                .Indeterminate => "indeterminate",
+            }
+            audit.locks.push(Lock { path: path.clone(), state: name.clone() })
+            let message: str = match state {
+                .Absent => "T3 Code Desktop is not running",
+                .Stale => "T3 Code Desktop left a stale lock at $path; writes are not blocked",
+                .Active => "T3 Code Desktop is running; its settings files are written after it exits",
+                .Indeterminate => "the owner of $path cannot be identified, so Desktop writes are deferred",
+            }
+            note(mut audit, if state is .Indeterminate { "warning" } else { "ok" }, "desktop-lock", message)
+        }
+    }
+}
+
+priv fn audit_profile(request: Request, mut audit: Audit) needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } fails { errors.Error } {
+    let .Some(state_dir) = request.config.state_dir else {
+        note(mut audit, "warning", "profile", "no profile directory; pass --state-dir")
+        return
+    }
+    let .Some(root) = sys_posix.open_state_dir(state_dir, false)? else {
+        note(mut audit, "note", "profile", "$state_dir does not exist yet; the next activation creates it")
+        return
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    let recorded: Option<ledger.Ledger> = .None
+    if sys_posix.read_file(root, ledger.FILE)? is .Some(data) {
+        let state: ledger.Ledger = ledger.decode(json.parse(data, ledger.FILE)?)?
+        audit.deferred = state.deferred.clone()
+        recorded = .Some(state)
+    }
+    for target in audit.deferred.clone() { note(mut audit, "warning", "deferred", "$target has changes waiting for T3 Code Desktop to exit") }
+    audit.recovery = commit.has_journal(root)?
+    if audit.recovery { note(mut audit, "warning", "recovery", "a commit was interrupted; the next activation or t3-reconcile apply recovers it") }
+    let .Some(declared) = audit.found.declared.clone() else { return }
+    audit_backgrounds(root, declared, recorded, mut audit)?
+    assets.check_frontend(declared.ops, operations.assemble(declared.ops, DESKTOP))?
+    let .Some(path) = request.config.manifest else { return }
+    if audit.recovery { return }
+    let report: runner.Report = runner.preview(runner.Request {
+        state_dir: state_dir.clone(),
+        manifest: path.clone(),
+        database: .None,
+        operations: [],
+        all: false,
+        now_ms: request.now_ms,
+    })?
+    for event in report.events {
+        if event.kind == "migration" && !(event.action is .Unchanged) { audit.migrations.push(event.clone()) }
+        if event.action is .PreservedUserEdit { audit.preserved += 1 }
+        if event.action is .Applied | .Retired | .Migrated | .Deferred { audit.pending += 1 }
+    }
+    for event in audit.migrations.clone() {
+        let place: str = if event.path.is_empty() { event.target.clone() } else { "${event.target} ${json.spaced(json.texts(event.path))}" }
+        note(mut audit, "note", "migration", "${event.id} will run once on $place")
+    }
+    if audit.pending > 0 { note(mut audit, "note", "pending", "${audit.pending} change(s) are pending; run iced-t3 diff to list them") }
+    if audit.preserved > 0 { note(mut audit, "note", "diverged", "${audit.preserved} declaration(s) were changed in T3; run iced-t3 freeze to capture them or iced-t3 adopt to overwrite them") }
+}
+
+priv fn audit_backgrounds(root: std.os.DirFd, declared: inputs.Declared, recorded: Option<ledger.Ledger>, mut audit: Audit) needs { std.os.Libc } fails { errors.Error } {
+    let dir: str = inputs.file_of(audit.found, "themes")
+    let order: Vec<str> = if manifest.find_target(declared.plan.targets, "themes") is .Some(target) { target.backgrounds.clone() } else { [] }
+    if order.is_empty() { return }
+    let names: Vec<str> = sys_posix.list_names(root, dir)?
+    for theme in declared.plan.themes {
+        let .Some(background) = theme.background else { continue }
+        for extension in order {
+            if extension == background.extension { break }
+            let owned: bool = recorded is .Some(state)
+                && std.slice.any(state.themes, { known => known.id == theme.id && known.background is .Some(old) && old.extension == extension })
+            if owned || !names.contains("${theme.id}.$extension") { continue }
+            audit.shadows.push(Shadow { theme: theme.id.clone(), managed: background.extension.clone(), shadow: extension.clone() })
+            note(mut audit, "error", "background-shadow", "$dir/${theme.id}.$extension is not managed by iced-t3 and hides the declared ${background.extension} background; delete or rename it")
+        }
+    }
+}
+
+priv fn encode(request: Request, audit: Audit, healthy: bool) -> json.Value {
+    let runtime: json.Value = if audit.found.runtime is .Some(version) { json.text(version) } else { .Null }
+    let catalog: json.Value = if request.catalog is .Some(known) { json.text(known.runtime) } else { .Null }
+    let matches: json.Value = if runtime is .Null || catalog is .Null { .Null } else { .Bool(json.equal(runtime, catalog)) }
+    let migrations: Vec<json.Value> = []
+    for event in audit.migrations {
+        migrations.push(.Object([
+            json.field("id", json.text(event.id)),
+            json.field("target", json.text(event.target)),
+            json.field("path", json.texts(event.path)),
+            json.field("action", json.text(event.action.name())),
+        ]))
+    }
+    let shadows: Vec<json.Value> = []
+    for item in audit.shadows {
+        shadows.push(.Object([
+            json.field("theme", json.text(item.theme)),
+            json.field("managed", json.text(item.managed)),
+            json.field("shadowedBy", json.text(item.shadow)),
+        ]))
+    }
+    let findings: Vec<json.Value> = []
+    for item in audit.findings {
+        findings.push(.Object([
+            json.field("level", json.text(item.level)),
+            json.field("id", json.text(item.id)),
+            json.field("message", json.text(item.message)),
+        ]))
+    }
+    .Object([
+        json.field("ok", .Bool(healthy)),
+        json.field("runtimeVersion", runtime),
+        json.field("catalogVersion", catalog),
+        json.field("catalogMatchesRuntime", matches),
+        json.field("capabilities", .Object([json.field(SYNC, json.text(audit.sync))])),
+        json.field("desktopLocks", .List([json.Value.Object([json.field("path", json.text(lock.path)), json.field("state", json.text(lock.state))]) for lock in audit.locks])),
+        json.field("deferredTargets", json.texts(audit.deferred)),
+        json.field("pendingRecovery", .Bool(audit.recovery)),
+        json.field("backgroundShadows", .List(shadows)),
+        json.field("pendingMigrations", .List(migrations)),
+        json.field("pendingChanges", .Int(audit.pending.to_i64())),
+        json.field("preservedUserEdits", .Int(audit.preserved.to_i64())),
+        json.field("findings", .List(findings)),
+    ])
+}
+
+priv fn describe(audit: Audit) -> str {
+    let out: str = ""
+    for item in audit.findings { out.push("${item.level} ${item.id}: ${item.message}\n") }
+    out
+}

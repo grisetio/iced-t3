@@ -100,3 +100,10 @@ test "deep nesting is refused instead of exhausting the stack" {
     fine.push("]".repeat(900))
     assert !refused(fine)
 }
+
+test "readable output keeps characters and indents by two" {
+    let value: Value = parse(std.bytes.of_str(r#"{"b":[1,{}],"a":"é\u0001","c":[]}"#), "test")?
+    assert readable(value) == "{\n  \"a\": \"é\\u0001\",\n  \"b\": [\n    1,\n    {}\n  ],\n  \"c\": []\n}\n"
+    assert readable_line(value) == r#"{"a":"é\u0001","b":[1,{}],"c":[]}"#
+    assert shown(value, "a") == "'é\\x01'" && shown(value, "b") == "[1,{}]" && shown(value, "z") == "None"
+}

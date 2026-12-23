@@ -1,0 +1,36 @@
+namespace json_schema
+
+priv fn verdict(schema: str, value: str) -> str {
+    let rule: str = r#"{"$defs": {"rawManifest": @RULE@, "name": {"type": "string", "minLength": 2}}}"#.replace("@RULE@", schema)
+    try {
+        if accepts(json.parse(rule, "schema")?, json.parse(value, "value")?, true)? { "yes" } else { "no" }
+    } catch { errors.Error { detail, .. } => detail.clone() }
+}
+
+test "every schema keyword decides both ways" {
+    for case in [
+        (r#"{"type": "integer", "minimum": 1, "maximum": 3}"#, "3", "4"),
+        (r#"{"type": "integer"}"#, "1", "true"),
+        (r#"{"type": "object", "required": ["a"], "additionalProperties": false, "properties": {"a": {"const": 1}}}"#, r#"{"a": 1}"#, r#"{"a": true}"#),
+        (r#"{"additionalProperties": false, "properties": {"a": true}}"#, r#"{"a": 1}"#, r#"{"a": 1, "b": 2}"#),
+        (r#"{"patternProperties": {"^x": {"type": "string"}}, "additionalProperties": {"type": "null"}}"#, r#"{"xa": "1", "b": null}"#, r#"{"xa": 1}"#),
+        (r#"{"propertyNames": {"pattern": "^[a-z]+$"}}"#, r#"{"abc": 1}"#, r#"{"a1": 1}"#),
+        (r#"{"minProperties": 1, "maxProperties": 1}"#, r#"{"a": 1}"#, "{}"),
+        (r##"{"items": {"$ref": "#/$defs/name"}, "minItems": 1, "maxItems": 2, "uniqueItems": true}"##, r#"["ab", "cd"]"#, r#"["ab", "ab"]"#),
+        (r#"{"enum": ["a", 2]}"#, "2", "2.0"),
+        (r#"{"allOf": [{"type": "string"}, {"minLength": 1}]}"#, r#""a""#, r#""""#),
+        (r#"{"anyOf": [{"const": 1}, {"const": 2}]}"#, "2", "3"),
+        (r#"{"oneOf": [{"type": "integer"}, {"minimum": 5}]}"#, "4", "6"),
+        (r#"{"not": {"type": "null"}}"#, "1", "null"),
+        (r#"{"if": {"type": "string"}, "then": {"minLength": 3}, "else": {"type": "null"}}"#, r#""abc""#, "1"),
+    ] {
+        assert "${case.0} ${verdict(case.0, case.1)}" == "${case.0} yes"
+        assert "${case.0} ${verdict(case.0, case.2)}" == "${case.0} no"
+    }
+}
+
+test "unknown rules and references are refused instead of ignored" {
+    assert verdict(r#"{"contains": {}}"#, "[]") == "unsupported manifest schema rule"
+    assert verdict(r##"{"$ref": "#/$defs/missing"}"##, "1") == "unknown schema reference"
+    for bad in ["(a", "[a", "a{2", "*a", r"\\d", "[z-a]"] { assert verdict(r#"{"pattern": "@P@"}"#.replace("@P@", bad), r#""a""#) == "malformed pattern" }
+}

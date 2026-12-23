@@ -1,0 +1,68 @@
+namespace process
+
+pub const PATIENCE_NS: u64 = 600_000_000_000
+
+pub struct Job {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Option<Vec<str>> = Option.None
+    pub input: Option<str> = Option.None
+    pub discard: bool = false
+    pub timeout_ns: u64 = PATIENCE_NS
+}
+
+pub struct Finished {
+    pub ok: bool
+    pub status: str
+    pub out: str
+    pub err: str
+}
+
+pub fn run(job: Job) -> Finished needs { std.sys.Process } fails { errors.Error } {
+    let command: std.sys.Command = std.sys.command(job.program)
+    command.args = job.args.clone()
+    command.env = job.env.clone()
+    command.timeout_ns = job.timeout_ns
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    options.stdin = if job.input is .Some(_) { .Pipe } else { .Null }
+    options.stdout = if job.discard { .Null } else { .Capture }
+    options.stderr = .Capture
+    let name: str = std.path.file_name(job.program) ?? job.program.clone()
+    let finished: Option<std.sys.Output> = try {
+        let child: std.sys.IoChild = std.sys.spawn_io(command, options)?
+        let sent: Option<std.sys.IoError> = if job.input is .Some(text) { (try child.write_all(text)).err() } else { .None }
+        if sent is .Some(failure) && !(failure.kind is .BrokenPipe) {
+            child.abort()
+            .None
+        } else {
+            .Some(child.close()?)
+        }
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(output) = finished else { fail errors.general("cannot run $name") }
+    let status: str = match output.status {
+        .Code { code } => "$code",
+        .Signal { number } => "-$number",
+        .Unknown => "unknown",
+    }
+    Finished { ok: status == "0", status, out: output.stdout.clone(), err: output.stderr.clone() }
+}
+
+pub fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") { return if is_runnable(name) { .Some(name.clone()) } else { .None } }
+    let .Some(paths) = std.sys.Env.var("PATH") else { return .None }
+    for dir in paths.split(":") {
+        let candidate: str = "${if dir == "" { "." } else { dir }}/$name"
+        if is_runnable(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+pub fn scratch_dir() -> str needs { std.sys.Env, std.os.Libc } fails { errors.Error } {
+    std.os.temp_dir(std.sys.temp_dir(), "iced-t3") catch { std.os.Errno { .. } => fail errors.general("cannot create a scratch directory") }
+}
+
+pub fn discard_dir(path: str) needs { std.sys.Fs } { let _ = (try std.sys.Fs.remove_tree(path)).ok() }
+
+pub fn follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() }
+
+priv fn is_runnable(path: str) -> bool needs { std.sys.Fs } { follow(path) is .Some(stat) && stat.kind is .File && stat.mode & 0o111 != 0 }

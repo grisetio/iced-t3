@@ -1,0 +1,87 @@
+namespace github
+
+pub const API: str = "https://api.github.com"
+const CLIENT: str = "curl"
+const TOO_MANY_REDIRECTS: str = "47"
+const DOWNLOAD_PATIENCE_NS: u64 = 3_600_000_000_000
+
+pub struct Reply {
+    pub ok: bool
+    pub redirected: bool
+    pub body: str
+    pub reason: str
+}
+
+pub fn get(agent: str, url: str, token: Option<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { errors.Error } {
+    let args: Vec<str> = common(agent)
+    for header in ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"] {
+        args.push("--header")
+        args.push(header.clone())
+    }
+    let config: Option<str> = .None
+    if token is .Some(secret) {
+        if !is_header_safe(secret) { fail errors.general("the GitHub token contains a character that a header cannot carry") }
+        config = .Some("header = \"Authorization: Bearer $secret\"\nmax-redirs = 0\n")
+        args.push("--config")
+        args.push("-")
+    }
+    args.push(url.clone())
+    let finished: process.Finished = process.run(process.Job { program: client()?, args, input: config })?
+    Reply { ok: finished.ok, redirected: finished.status == TOO_MANY_REDIRECTS, body: finished.out, reason: reason_of(finished) }
+}
+
+pub fn download(agent: str, url: str, target: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { errors.Error } {
+    let args: Vec<str> = common(agent)
+    args.push("--output")
+    args.push(target.clone())
+    args.push(url.clone())
+    let finished: process.Finished = process.run(process.Job { program: client()?, args, discard: true, timeout_ns: DOWNLOAD_PATIENCE_NS })?
+    if !finished.ok { fail errors.general("download $url failed: ${reason_of(finished)}") }
+}
+
+priv fn client() -> str needs { std.sys.Env, std.sys.Fs } fails { errors.Error } {
+    let .Some(program) = process.find_program(CLIENT) else { fail errors.general("cannot find $CLIENT on PATH") }
+    program
+}
+
+priv fn common(agent: str) -> Vec<str> {
+    [
+        "-q",
+        "--proto",
+        "=https",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "60",
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        "60",
+        "--globoff",
+        "--user-agent",
+        agent.clone(),
+    ]
+}
+
+priv fn is_header_safe(token: str) -> bool {
+    for byte in std.bytes.of_str(token) {
+        if byte <= ' ' || byte >= 0x7f || byte == '"' || byte == '\\' { return false }
+    }
+    true
+}
+
+priv fn reason_of(finished: process.Finished) -> str {
+    let first: str = ""
+    for line in finished.err.split("\n") {
+        first = unicode.strip(line)
+        if first != "" { break }
+    }
+    if (try std.text.split_once(first, "returned error: ")).ok() is .Some(parts) { return "HTTP ${parts.after}" }
+    if first == "" { return "$CLIENT exited ${finished.status}" }
+    let said: std.text.Pair = std.text.split_once(first, ") ") catch { std.NotFound { .. } => return first }
+    if first.starts_with("$CLIENT: (") { said.after.clone() } else { first }
+}

@@ -140,7 +140,7 @@ priv fn covers(nullable: Vec<Vec<str>>, path: Vec<str>, length: u64) -> bool {
     false
 }
 
-priv fn unwrap(root: json.Value, key: str, target: str) -> json.Value fails { errors.Error } {
+pub fn unwrap(root: json.Value, key: str, target: str) -> json.Value fails { errors.Error } {
     let .Some(inner) = json.get(root, key) else { return root.clone() }
     let .Object(wrapped) = inner else { fail errors.conflict("$target: malformed legacy settings wrapper") }
     let .Object(entries) = root else { fail errors.conflict("$target: malformed legacy settings wrapper") }

@@ -1,0 +1,13 @@
+namespace process
+
+test "a job passes its input, its environment and its exit status through" {
+    provide { std.sys.Host } {
+        let echo: Finished = run(Job { program: "/bin/sh", args: ["-c", "read -r line; echo $$line; echo $$NAME >&2; exit 3"], env: .Some(["NAME=blood"]), input: .Some("hello\n") })?
+        assert !echo.ok && echo.status == "3" && echo.out == "hello\n" && echo.err == "blood\n"
+        let quiet: Finished = run(Job { program: "/bin/sh", args: ["-c", "echo loud"], discard: true })?
+        assert quiet.ok && quiet.out == ""
+        let ignored: Finished = run(Job { program: "/bin/sh", args: ["-c", "exit 0"], input: .Some("x".repeat(1_000_000)) })?
+        assert ignored.ok
+        assert (try run(Job { program: "/missing/program", args: [] })).err() is .Some(error) && error.detail == "cannot run program"
+    }
+}

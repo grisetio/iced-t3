@@ -1,0 +1,161 @@
+namespace assets
+
+const MAX_THEME_FILE_BYTES: u64 = 616_384
+const MAX_THEMES: u64 = 32
+const FRONTEND: str = "customFrontend"
+const DESKTOP: str = "desktopSettings"
+
+pub struct Theme {
+    pub id: str
+    pub source: str
+    pub document: Option<json.Value>
+    pub spec: json.Value
+}
+
+pub fn check_ids(themes: json.Value, catalog: Option<facts.Facts>) fails { errors.Error } {
+    let .Object(entries) = themes else { fail errors.validation("themes must be an object with at most $MAX_THEMES entries") }
+    shape.require(entries.len() <= MAX_THEMES, "themes must be an object with at most $MAX_THEMES entries")?
+    let reserved: Vec<str> = if catalog is .Some(known) { known.names("themes", "reservedIds") } else { [] }
+    for entry in entries {
+        let where_: str = "themes.${entry.key}"
+        shape.require(!reserved.contains(entry.key) && !manifest.is_reserved_theme(entry.key), "$where_: reserved theme ID")?
+        if json.get(entry.value, "contentHash") is .Some(found) && !(found is .Str(text) && is_digest(text)) { fail errors.validation("$where_: invalid contentHash") }
+    }
+}
+
+pub fn load(themes: json.Value, must_exist: bool, rules: secrets.Rules) -> Vec<Theme> needs { std.sys.Fs, std.os.Libc } fails { errors.Error } {
+    let loaded: Vec<Theme> = []
+    let sizes: Vec<u64> = []
+    let remaining: u64 = manifest.MAX_THEME_BYTES
+    let .Object(entries) = themes else { return loaded }
+    for entry in entries {
+        let where_: str = "themes.${entry.key}"
+        let source: str = shape.text(entry.value, "sourcePath", where_)?
+        let spec: json.Value = measure_background(entry.value, where_, must_exist)?
+        let theme: Theme = Theme { id: entry.key.clone(), source: source.clone(), document: .None, spec }
+        if !must_exist && !exists(source) {
+            loaded.push(theme)
+            sizes.push(0)
+            continue
+        }
+        let data: Vec<u8> = sys_posix.read_external(source, manifest.MAX_THEME_BYTES) catch { errors.Error { detail, .. } => {
+            fail errors.validation(if detail.ends_with("size limit") { "$where_: themes exceed the 2 MiB total limit" } else { "$where_: missing or non-regular theme file" })
+        } }
+        shape.require(data.len() <= remaining, "themes exceed the 2 MiB total limit")?
+        remaining -= data.len()
+        sizes.push(data.len())
+        let digest: str = shape.digest(shape.text(entry.value, "contentHash", where_)?, where_)?
+        shape.require(sys_posix.sha256_hex(data) == digest, "$where_: SHA-256 hash mismatch")?
+        let document: json.Value = json.parse(data, where_)?
+        check_theme(document, entry.key, where_, rules)?
+        theme.document = .Some(document)
+        loaded.push(theme)
+    }
+    for i in 0..loaded.len() { shape.require(sizes[i] <= MAX_THEME_FILE_BYTES, "themes.${loaded[i].id}: theme JSON exceeds $MAX_THEME_FILE_BYTES bytes")? }
+    loaded
+}
+
+pub fn check_theme(document: json.Value, id: str, where_: str, rules: secrets.Rules) fails { errors.Error } {
+    selected_runtime.reject_secret(rules, ["themes", id.clone()], document, where_)?
+    shape.require(is_name(document, "name"), "$where_: missing theme name")?
+    let appearance: bool = json.get(document, "appearance") is .Some(found) && found is .Str(text) && (text == "light" || text == "dark")
+    shape.require(appearance, "$where_: invalid appearance")?
+    let colored: bool = json.get(document, "colors") is .Some(colors) && colors is .Object(roles) && !roles.is_empty()
+    shape.require(colored || (is_name(document, "canvas") && is_name(document, "accent")), "$where_: expected colors or canvas and accent")?
+}
+
+pub fn Theme.css(theme: Theme) -> Option<json.Value> {
+    let .Some(document) = theme.document else { return .None }
+    let .Some(css) = json.get(document, "css") else { return .None }
+    .Some(css.to_owned())
+}
+
+pub fn publish(binary: str, themes: Vec<Theme>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { errors.Error } {
+    let problems: Vec<str> = []
+    if themes.is_empty() { return problems }
+    let base: str = process.scratch_dir()?
+    defer process.discard_dir(base)
+    for theme in themes {
+        if theme.document is .None { continue }
+        let finished: process.Finished = selected_runtime.run(binary, ["theme", "set", theme.source.clone(), "--id", theme.id.clone(), "--base-dir", base.clone()], .None)?
+        if finished.ok { continue }
+        let reason: str = selected_runtime.reason_of(finished.err)
+        if reason == "" { reason = "t3 theme set exited ${finished.status}" }
+        problems.push("themes.${theme.id}: $reason${cause_of(finished.err)}")
+    }
+    problems
+}
+
+priv fn cause_of(stderr: str) -> str {
+    let after: str = (std.text.split_once(stderr, "SchemaError(") catch { std.NotFound { .. } => return "" }).after
+    let detail: str = (std.text.split_once(after, ")])") catch { std.NotFound { .. } => return "" }).before
+    " (${unicode.collapse_spaces(std.text.strip_suffix(detail, ")") ?? detail.clone())})"
+}
+
+pub fn check_background(spec: json.Value, where_: str) -> u64 needs { std.sys.Fs } fails { errors.Error } {
+    let source: str = shape.text(spec, "sourcePath", where_)?
+    let extension: str = shape.text(spec, "extension", where_)?
+    let digest: str = shape.digest(shape.text(spec, "contentHash", where_)?, where_)?
+    let stat: std.sys.Stat = std.sys.Fs.lstat(source) catch { std.sys.IoError { .. } => fail errors.validation("$where_: missing background image") }
+    shape.require(stat.kind is .File, "$where_: the background image must be a regular file")?
+    shape.require(stat.len > 0 && stat.len <= manifest.MAX_BACKGROUND_BYTES, "$where_: background size ${stat.len} is outside 1..${manifest.MAX_BACKGROUND_BYTES} bytes")?
+    let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(source, manifest.MAX_BACKGROUND_BYTES) catch {
+        std.sys.IoError { .. } => fail errors.validation("$where_: cannot read the background image"),
+    }
+    shape.require(sys_posix.sha256_hex(data) == digest, "$where_: SHA-256 hash mismatch")?
+    shape.require(has_signature(data, extension), "$where_: the file content is not a $extension image")?
+    if json.get(spec, "sizeBytes") is .Some(declared) {
+        shape.require(declared is .Int(size) && size == data.len().to_i64(), "$where_: sizeBytes does not match the file")?
+    }
+    data.len()
+}
+
+pub fn has_signature(data: [u8], extension: str) -> bool {
+    match extension {
+        "webp" => data.len >= 12 && std.bytes.starts_with(data, "RIFF") && std.bytes.starts_with(data[8..], "WEBP"),
+        "png" => std.bytes.starts_with(data, [0x89, 'P', 'N', 'G', 13, 10, 0x1a, 10]),
+        "jpg" | "jpeg" => std.bytes.starts_with(data, [0xff, 0xd8, 0xff]),
+        _ => false,
+    }
+}
+
+pub fn check_frontend(ops: Vec<operations.Op>, desktop: json.Value) needs { std.sys.Fs } fails { errors.Error } {
+    let label: Option<str> = .None
+    for op in ops {
+        if op.target != DESKTOP || op.path[0] != FRONTEND { continue }
+        if op.mode == "enforce" { fail errors.validation("${op.describe()}: $FRONTEND must not use enforce mode, so Desktop can recover from a broken frontend") }
+        if label is .None { label = .Some(op.describe()) }
+    }
+    let .Some(where_) = label else { return }
+    let .Some(frontend) = json.get(desktop, FRONTEND) else { return }
+    if frontend is .Null { return }
+    let .Some(value) = json.get(frontend, "directory") else { fail errors.validation("$where_: $FRONTEND needs a directory") }
+    if value is .Null { return }
+    let .Str(text) = value else { fail errors.validation("$where_: $FRONTEND.directory must be a string") }
+    let directory: str = text.clone()
+    shape.require(std.path.is_abs(directory) && !directory.contains("\0"), "$where_: $FRONTEND.directory must be an absolute path")?
+    if !exists(directory) { return }
+    let real: str = std.sys.Fs.resolve(directory) catch { std.sys.IoError { .. } => fail errors.validation("$where_: cannot resolve $FRONTEND.directory") }
+    shape.require(real == directory, "$where_: $FRONTEND.directory must be a real path without symbolic links")?
+    let index: str = std.sys.Fs.resolve("$directory/index.html") catch { std.sys.IoError { .. } => fail errors.validation("$where_: $FRONTEND.directory has no index.html") }
+    shape.require(process.follow(index) is .Some(stat) && stat.kind is .File, "$where_: $FRONTEND.directory has no index.html")?
+    shape.require(index.starts_with(if directory == "/" { "/" } else { "$directory/" }), "$where_: $FRONTEND index.html resolves outside its directory")?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { process.follow(path) is .Some(_) }
+
+priv fn is_digest(text: str) -> bool { shape.is_hex(std.text.strip_prefix(text, "sha256:") ?? text.clone(), 64) }
+
+priv fn is_name(value: json.Value, key: str) -> bool { json.get(value, key) is .Some(found) && found is .Str(text) && !unicode.is_blank(text) }
+
+priv fn measure_background(spec: json.Value, where_: str, must_exist: bool) -> json.Value needs { std.sys.Fs } fails { errors.Error } {
+    let .Some(background) = json.get(spec, "background") else { return spec.clone() }
+    let at: str = "$where_.background"
+    let source: str = shape.text(background, "sourcePath", at)?
+    if !must_exist && !exists(source) {
+        shape.require(json.has(background, "sizeBytes"), "$at: the image is missing, so its size is unknown")?
+        return spec.clone()
+    }
+    let size: u64 = check_background(background, at)?
+    json.put(spec.clone(), ["background", "sizeBytes"], 0, .Int(size.to_i64()))
+}

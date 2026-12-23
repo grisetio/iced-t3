@@ -235,6 +235,8 @@ pub fn check_target_id(id: str, where_: str) fails { errors.Error } {
     shape.require(valid, "$where_: invalid target ID")?
 }
 
+pub fn is_reserved_theme(id: str) -> bool { std.slice.any(RESERVED_THEMES, { name => name == id }) }
+
 pub fn check_theme_id(id: str, where_: str) fails { errors.Error } {
     let valid: bool = id.len() >= 1 && id.len() <= 48 && id.byte(0) != '-'
     for i in 0..id.len() {
@@ -242,7 +244,7 @@ pub fn check_theme_id(id: str, where_: str) fails { errors.Error } {
         if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'z') || c == '-') { valid = false }
     }
     shape.require(valid, "$where_: invalid theme ID")?
-    for reserved in RESERVED_THEMES { shape.require(id != reserved, "$where_: reserved built-in theme ID")? }
+    shape.require(!is_reserved_theme(id), "$where_: reserved built-in theme ID")?
 }
 
 pub fn check_extension(extension: str, where_: str) fails { errors.Error } {

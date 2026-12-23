@@ -1,0 +1,23 @@
+namespace flags
+
+priv fn seen(line: str) -> str {
+    let grammar: Grammar = Grammar { place: "tool", valued: ["--name", "--path"], switches: ["--fast"], operands: 1 }
+    let parsed: Parsed = parse(sandbox.words(line), grammar) catch { errors.Error { kind, detail } => return "${errors.exit_code(kind)} $detail" }
+    if parsed.help { return "help" }
+    let name: str = parsed.value("--name") ?? "none"
+    "$name ${parsed.has("--fast")} ${std.text.join(parsed.operands, ",")}"
+}
+
+test "flags follow the usual command line rules" {
+    assert seen("--name a --fast x") == "a true x" && seen("--name=a=b") == "a=b false "
+    assert seen("--name a --name b") == "b false " && seen("--name= x") == " false x"
+    assert seen("--name -") == "- false " && seen("-- --fast") == "none false --fast"
+    assert seen("x --help --what") == "help" && seen("-h") == "help"
+    assert seen("--name") == "2 tool: error: argument --name: expected one argument"
+    assert seen("--name --fast") == "2 tool: error: argument --name: expected one argument"
+    assert seen("--what") == "2 tool: error: unrecognized arguments: --what"
+    assert seen("--fast=1") == "2 tool: error: unrecognized arguments: --fast"
+    assert seen("x y") == "2 tool: error: unrecognized arguments: y"
+    let odd: std.bytes.Bytes = std.bytes.Bytes.from_vec([0xff])
+    assert (try parse([odd], Grammar { place: "tool", valued: [] })).err() is .Some(error) && error.kind is .Usage
+}

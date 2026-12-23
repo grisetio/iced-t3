@@ -1,0 +1,265 @@
+namespace iced_cli
+
+const PROGRAM: str = "iced-t3"
+const RECONCILER_VARIABLE: str = "ICED_T3_RECONCILER"
+const CODEC_VARIABLE: str = "ICED_T3_CODEC"
+const SCOPES: [str; 7] = ["server", "client", "desktop", "keybindings", "themes", "chrome", "all"]
+pub const HELP: str = r##"usage: iced-t3 [global options] <command> [options]
+
+commands:
+  settings [FILTER] [--target server|client|desktop|keybindings|themes|chrome|all]
+           [--json]
+      List T3 settings, built-in defaults, and their Nix ownership.
+  freeze [--target server|desktop|client|keybindings|themes|all]
+         [--mode default|enforce] [--format nix|json] [--include-managed]
+         [--include-defaults] [--output-dir DIR]
+      Capture live T3 edits as scrubbed Nix declarations. --output-dir also
+      exports theme files and backgrounds.
+  diff [--json] [--check]
+      Show what the next activation would change (runs the reconciler).
+  adopt (--operation-id ID ... | --all) [--server-owner-db PATH] [--verbose]
+      Overwrite diverged default declarations with the Nix value.
+  apply [--server-owner-db PATH] [--verbose]
+      Write the declared settings to the profile.
+  exec [--server-owner-db PATH] [--verbose] -- COMMAND [ARG ...]
+      Apply, then run a command.
+  check [--theme FILE] [--client FILE] [--desktop FILE] [--codec FILE] [--json]
+      Validate a manifest, theme or settings file without a Nix build.
+  doctor [--json]
+      Report runtime, Desktop lock, recovery, theme and migration state.
+
+global options (before or after the command):
+  --state-dir DIR        T3 profile directory (ICED_T3_STATE_DIR)
+  --manifest FILE        compiled manifest (ICED_T3_MANIFEST)
+  --introspection FILE   runtime introspection (ICED_T3_INTROSPECTION; ignored
+                         when --manifest is given without --introspection)
+  --facts FILE           settings catalog (ICED_T3_FACTS)
+  --secret-rules FILE    secret rules (ICED_T3_SECRET_RULES)
+  --reconciler PATH      t3-reconcile executable (ICED_T3_RECONCILER)
+
+maintenance commands: reconcile, oracle, bump, bump-ci (each accepts --help)
+"##
+
+pub fn run(args: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} {
+    try { dispatch(args, now_ms)? } catch { errors.Error { kind, detail } => {
+        let error: errors.Error = errors.Error { kind, detail }
+        reconcile_cli.Outcome { code: errors.exit_code(kind), out: "", err: "$PROGRAM: ${message_of(error)}\n", command: [] }
+    } }
+}
+
+priv fn message_of(error: errors.Error) -> str {
+    match error.kind {
+        .General | .Usage | .Conflict => error.detail.clone(),
+        .Security => "unsafe profile path or non-regular file (${error.detail})",
+        _ => errors.message(error),
+    }
+}
+
+priv fn printed(out: str) -> reconcile_cli.Outcome { reconcile_cli.Outcome { code: errors.EXIT_OK, out: out.clone(), err: "", command: [] } }
+
+priv fn dispatch(args: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { errors.Error } {
+    let split: inputs.Split = inputs.split(args)?
+    if split.rest.is_empty() { return reconcile_cli.Outcome { code: errors.exit_code(.Usage), out: "", err: HELP, command: [] } }
+    let command: str = split.rest[0].to_str() ?? ""
+    if command == "-h" || command == "--help" || command == "help" { return printed(HELP) }
+    let config: inputs.Config = inputs.resolve(split.choices)
+    let rest: Vec<std.bytes.Bytes> = split.rest.view_of()[1..].to_vec()
+    match command {
+        "settings" => list_settings(config, rest)?,
+        "freeze" => capture(config, rest, now_ms)?,
+        "check" => validate(config, split, rest)?,
+        "doctor" => diagnose(config, rest, now_ms)?,
+        _ => {
+            if !reconcile_cli.is_command(command) { fail errors.usage("unknown command; see $PROGRAM --help") }
+            delegate(command, config, rest, now_ms)?
+        }
+    }
+}
+
+priv fn parse(command: str, rest: Vec<std.bytes.Bytes>, valued: Vec<str>, switches: Vec<str>, operands: u64) -> flags.Parsed fails { errors.Error } {
+    let place: str = "$PROGRAM $command"
+    flags.parse(rest, flags.Grammar { place: place.clone(), valued: valued.clone(), switches: switches.clone(), operands }) catch { errors.Error { detail, .. } => {
+        fail errors.usage("${std.text.strip_prefix(detail, "$place: error: ") ?? detail.clone()}; see $place --help")
+    } }
+}
+
+priv fn choose(parsed: flags.Parsed, command: str, name: str, allowed: [str], fallback: str) -> str fails { errors.Error } {
+    let found: str = parsed.value(name) ?? fallback.clone()
+    if !std.slice.any(allowed, { choice => choice == found }) {
+        fail errors.usage("argument $name: expected ${std.text.join(allowed.to_vec(), ", ")}; see $PROGRAM $command --help")
+    }
+    found
+}
+
+priv fn list_settings(config: inputs.Config, rest: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs { std.sys.Env, std.os.Libc } fails { errors.Error } {
+    let parsed: flags.Parsed = parse("settings", rest, ["--target"], ["--json"], 1)?
+    if parsed.help { return printed(HELP) }
+    let scope: str = choose(parsed, "settings", "--target", SCOPES, "server")?
+    let rules: secrets.Rules = oracle.load_rules(config.rules)?
+    let found: inputs.Inputs = inputs.load(config, rules)?
+    let catalog: Option<facts.Facts> = if scope == "server" { .None } else { load_catalog(config)? }
+    printed(settings.run(settings.Request {
+        found,
+        catalog,
+        rules,
+        state_dir: config.state_dir.clone(),
+        scope,
+        filter: if parsed.operands.is_empty() { "" } else { parsed.operands[0].clone() },
+        json: parsed.has("--json"),
+    })?)
+}
+
+priv fn load_catalog(config: inputs.Config) -> Option<facts.Facts> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(path) = config.facts else { return .None }
+    .Some(facts.load(path) catch { errors.Error { .. } => fail errors.general("cannot read a valid settings catalog from $path") })
+}
+
+priv fn capture(config: inputs.Config, rest: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    sys_posix.Proc,
+} fails { errors.Error } {
+    let parsed: flags.Parsed = parse("freeze", rest, ["--target", "--mode", "--format", "--output-dir"], ["--include-managed", "--include-defaults"], 0)?
+    if parsed.help { return printed(HELP) }
+    let scope: str = choose(parsed, "freeze", "--target", ["server", "desktop", "client", "keybindings", "themes", "all"], "all")?
+    let mode: str = choose(parsed, "freeze", "--mode", ["default", "enforce"], "default")?
+    let format: str = choose(parsed, "freeze", "--format", ["nix", "json"], "nix")?
+    let output_dir: Option<str> = parsed.value("--output-dir")
+    if output_dir is .Some(path) && path == "" { fail errors.usage("--output-dir requires a non-empty value") }
+    if output_dir is .Some(_) && scope != "themes" && scope != "all" { fail errors.usage("--output-dir exports theme files, so it needs --target themes or --target all") }
+    let .Some(state_dir) = config.state_dir.clone() else { fail errors.general("freeze needs --state-dir (or ICED_T3_STATE_DIR)") }
+    let rules: secrets.Rules = oracle.load_rules(config.rules)?
+    let found: inputs.Inputs = inputs.load(config, rules)?
+    let targets: Vec<str> = []
+    for known in freeze.TARGETS {
+        if scope == "all" || scope == known.0 { targets.push(known.1.clone()) }
+    }
+    if targets.contains("serverSettings") && found.defaults is .None {
+        fail errors.general("freezing server settings needs built-in defaults; pass --manifest or --introspection")
+    }
+    let request: freeze.Request = freeze.Request {
+        state_dir,
+        manifest: config.manifest.clone(),
+        found,
+        catalog: load_catalog(config)?,
+        rules,
+        targets,
+        mode,
+        include_managed: parsed.has("--include-managed"),
+        include_defaults: parsed.has("--include-defaults"),
+        output_dir,
+        now_ms,
+    }
+    let result: freeze.Result = freeze.collect(request)?
+    let out: str = if format == "json" { json.readable(freeze_report.encode(request, result)) } else { freeze_report.render(request, result)? }
+    reconcile_cli.Outcome { code: errors.EXIT_OK, out, err: "${freeze_report.summary(result)}\n", command: [] }
+}
+
+priv fn validate(config: inputs.Config, split: inputs.Split, rest: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { errors.Error } {
+    let kinds: [(str, str); 3] = [("--theme", "theme"), ("--client", "client"), ("--desktop", "desktop")]
+    let parsed: flags.Parsed = parse("check", rest, ["--theme", "--client", "--desktop", "--codec"], ["--json"], 0)?
+    if parsed.help { return printed(HELP) }
+    let files: Vec<check.File> = []
+    for choice in parsed.choices {
+        for kind in kinds {
+            if choice.name == kind.0 { files.push(check.File { kind: kind.1.clone(), path: choice.value.clone() }) }
+        }
+    }
+    let named: bool = std.slice.any(split.choices, { choice => choice.name == "--manifest" })
+    if config.manifest is .Some(path) && (named || files.is_empty()) { files.push(check.File { kind: "manifest", path: path.clone() }) }
+    if files.is_empty() { fail errors.usage("check needs --manifest, --theme, --client or --desktop; see $PROGRAM check --help") }
+    check.run(check.Request {
+        files,
+        codec: oracle.chosen(parsed.value("--codec"), CODEC_VARIABLE),
+        catalog: load_catalog(config)?,
+        rules: oracle.load_rules(config.rules)?,
+        json: parsed.has("--json"),
+    })
+}
+
+priv fn diagnose(config: inputs.Config, rest: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    sys_posix.Proc,
+} fails { errors.Error } {
+    let parsed: flags.Parsed = parse("doctor", rest, [], ["--json"], 0)?
+    if parsed.help { return printed(HELP) }
+    let catalog: Option<facts.Facts> = load_catalog(config)?
+    let rules: secrets.Rules = oracle.load_rules(config.rules)?
+    doctor.run(doctor.Request { config: config.clone(), catalog, rules, json: parsed.has("--json"), now_ms })
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let raw: Vec<u8> = []
+    raw.push_str(text)
+    std.bytes.Bytes.from_vec(move raw)
+}
+
+priv fn asks_help(rest: Vec<std.bytes.Bytes>) -> bool {
+    for word in rest {
+        let text: str = word.to_str() ?? ""
+        if text == "--" { return false }
+        if text == "-h" || text == "--help" { return true }
+    }
+    false
+}
+
+priv fn delegate(command: str, config: inputs.Config, rest: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { errors.Error } {
+    let argv: Vec<std.bytes.Bytes> = [bytes_of(command)]
+    if asks_help(rest) {
+        argv.push(bytes_of("--help"))
+        return reconcile_cli.run(argv, now_ms)
+    }
+    let .Some(state_dir) = config.state_dir else { fail missing_profile(command) }
+    let .Some(path) = config.manifest else { fail missing_profile(command) }
+    for word in ["--state-dir", state_dir.clone(), "--manifest", path.clone()] { argv.push(bytes_of(word)) }
+    for word in rest { argv.push(word.clone()) }
+    let .Some(reconciler) = config.reconciler else { return reconcile_cli.run(argv, now_ms) }
+    let .Some(program) = process.find_program(reconciler) else { fail errors.general("cannot run the configured reconciler") }
+    if is_self(program) { return reconcile_cli.run(argv, now_ms) }
+    sys_posix.unset_variable(RECONCILER_VARIABLE)?
+    let words: Vec<std.bytes.Bytes> = [bytes_of(program)]
+    words.append_move(argv)
+    reconcile_cli.Outcome { code: errors.EXIT_OK, out: "", err: "", command: words }
+}
+
+priv fn missing_profile(command: str) -> errors.Error { errors.general("$command needs --state-dir and --manifest (or ICED_T3_STATE_DIR and ICED_T3_MANIFEST)") }
+
+priv fn is_self(program: str) -> bool needs { std.sys.Fs } {
+    let own: str = std.sys.Fs.resolve("/proc/self/exe") catch { std.sys.IoError { .. } => return false }
+    let other: str = std.sys.Fs.resolve(program) catch { std.sys.IoError { .. } => return false }
+    own == other
+}

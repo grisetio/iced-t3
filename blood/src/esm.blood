@@ -1,0 +1,138 @@
+namespace esm
+
+const REGEX_WORDS: [str; 14] = [
+    "return",
+    "case",
+    "throw",
+    "else",
+    "do",
+    "in",
+    "instanceof",
+    "typeof",
+    "void",
+    "delete",
+    "new",
+    "await",
+    "yield",
+    "of",
+]
+const CONDITION_WORDS: [str; 4] = ["if", "while", "for", "with"]
+
+@derive(Copy, Eq)
+enum Mode {
+    Code
+    Brace
+    Template
+    Interpolation
+}
+
+@derive(Copy)
+pub struct Scan {
+    pub has_comment: bool
+    pub is_module: bool
+}
+
+pub fn scan(source: str) -> Scan {
+    let end: u64 = source.len()
+    let modes: Vec<Mode> = [.Code]
+    let conditions: Vec<bool> = []
+    let is_module: bool = false
+    let regex: bool = true
+    let word: str = ""
+    let at: u64 = 0
+    while at < end {
+        let mode: Mode = modes[modes.len() - 1]
+        let byte: u8 = source.byte(at)
+        let next: u8 = if at + 1 < end { source.byte(at + 1) } else { 0 }
+        if mode is .Template {
+            if byte == '$' && next == '{' {
+                modes.push(.Interpolation)
+                regex = true
+                at += 2
+                continue
+            }
+            if byte == '`' {
+                let _ = modes.pop() ?? .Code
+                regex = false
+            }
+            at += if byte == '\\' { 2 } else { 1 }
+            continue
+        }
+        if std.text.is_ascii_space(byte) {
+            at += 1
+            continue
+        }
+        if byte == '/' && (next == '/' || next == '*') { return Scan { has_comment: true, is_module } }
+        let before: str = word
+        word = ""
+        if byte == '/' && regex && regex_end(source, at) is .Some(after) {
+            at = after
+            regex = false
+            continue
+        }
+        if byte == '"' || byte == '\'' {
+            at = string_end(source, at)
+            regex = false
+            continue
+        }
+        if is_word(byte) {
+            let start: u64 = at
+            while at < end && is_word(source.byte(at)) { at += 1 }
+            if std.text.is_ascii_digit(byte) {
+                while at < end && (is_word(source.byte(at)) || source.byte(at) == '.') { at += 1 }
+                regex = false
+                continue
+            }
+            word = source[start..at].clone()
+            regex = std.slice.any(REGEX_WORDS, { known => known == word })
+            let follows: u8 = if at < end { source.byte(at) } else { 0 }
+            if mode is .Code && (word == "export" || (word == "import" && follows != '(' && follows != '.')) { is_module = true }
+            continue
+        }
+        if (byte == '+' || byte == '-') && next == byte {
+            regex = false
+            at += 2
+            continue
+        }
+        regex = true
+        match byte {
+            '`' => modes.push(.Template),
+            '{' => modes.push(.Brace),
+            '}' => if modes.len() > 1 { let _ = modes.pop() ?? .Code },
+            '(' => conditions.push(std.slice.any(CONDITION_WORDS, { known => known == before })),
+            ')' => regex = conditions.pop() ?? false,
+            ']' => regex = false,
+            _ => {}
+        }
+        at += 1
+    }
+    Scan { has_comment: false, is_module }
+}
+
+priv fn is_word(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' || byte == '$' || byte >= 0x80 }
+
+priv fn string_end(source: str, start: u64) -> u64 {
+    let at: u64 = start + 1
+    while at < source.len() && source.byte(at) != source.byte(start) { at += if source.byte(at) == '\\' { 2 } else { 1 } }
+    at + 1
+}
+
+priv fn regex_end(source: str, start: u64) -> Option<u64> {
+    let at: u64 = start + 1
+    let in_class: bool = false
+    while at < source.len() && source.byte(at) != '\n' {
+        match source.byte(at) {
+            '\\' => at += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' => if !in_class {
+                at += 1
+                while at < source.len() && std.text.is_ascii_alpha(source.byte(at)) { at += 1 }
+                return .Some(at)
+            },
+            _ => {}
+        }
+        at += 1
+    }
+    .None
+}

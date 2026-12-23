@@ -1,0 +1,13 @@
+namespace text_diff
+
+priv fn diff(before: str, after: str) -> str { unified(Side { label: "x", text: before.clone() }, Side { label: "y", text: after.clone() }) }
+
+test "a unified diff groups nearby changes and splits distant ones" {
+    let before: str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n"
+    assert diff(before, before) == ""
+    assert diff(before, before.replace("b\n", "B\n").replace("d\n", "")) == "--- x\n+++ y\n@@ -1,7 +1,6 @@\n a\n-b\n+B\n c\n-d\n e\n f\n g\n"
+    assert diff(before, before.replace("a\n", "A\n").replace("l\n", "L\n"))
+        == "--- x\n+++ y\n@@ -1,4 +1,4 @@\n-a\n+A\n b\n c\n d\n@@ -9,4 +9,4 @@\n i\n j\n k\n-l\n+L\n"
+    assert diff("", "a\nb\n") == "--- x\n+++ y\n@@ -0,0 +1,2 @@\n+a\n+b\n"
+    assert diff("a", "a\n") == "--- x\n+++ y\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n"
+}

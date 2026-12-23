@@ -1,0 +1,577 @@
+namespace oracle
+
+const PROGRAM: str = "t3-oracle"
+const SERVER: str = "serverSettings"
+const CLIENT: str = "clientSettings"
+const DESKTOP: str = "desktopSettings"
+const KEYBINDINGS: str = "keybindings"
+const SIDEBAR: str = "defaultSidebarRowLayout"
+const KNOWN_FORMATS: [(str, str); 5] = [
+    ("serverSettings", "json-object"),
+    ("desktopSettings", "json-object"),
+    ("clientSettings", "json-object"),
+    ("keybindings", "json-array"),
+    ("themes", "theme-files"),
+]
+const ATOMIC_ROOTS: [str; 3] = ["backgroundActivity", "providerModelPreferences", "worktreeCleanup"]
+const CLIENT_SWITCHES: [str; 16] = [
+    "confirmThreadDelete",
+    "confirmThreadArchive",
+    "confirmTerminalClose",
+    "confirmThreadUnpin",
+    "diffFilesCollapsed",
+    "diffIgnoreWhitespace",
+    "fontSmoothing",
+    "composerRichTextEnabled",
+    "pullRequestLinksOpenInApp",
+    "proactivePanelsEnabled",
+    "showSkillsInSlashMenu",
+    "boringSidebarEnabled",
+    "threadPopoutWindowsEnabled",
+    "usageLimitsShowUsed",
+    "inAppNotificationsEnabled",
+    "loadBalancingEnabled",
+]
+const DESKTOP_SWITCHES: [str; 3] = ["autoUpdate", "launchAtLogin", "hardwareAcceleration"]
+const CLIENT_NUMBERS: [str; 7] = [
+    "glassOpacity",
+    "appearanceContrast",
+    "panelAnimationDurationMs",
+    "fontSizeInterface",
+    "fontSizePrompt",
+    "fontSizeCode",
+    "fontSizeTerminal",
+]
+const CLIENT_CHOICES: [(str, [str; 3]); 4] = [
+    ("sendShortcut", ["enter", "mod-enter-multiline", "mod-enter"]),
+    ("followUpBehavior", ["queue", "steer", "steer"]),
+    ("diffLayout", ["stacked", "unified", "split"]),
+    ("timestampFormat", ["locale", "12-hour", "24-hour"]),
+]
+
+struct Options {
+    binary: str
+    manifest: str
+    schema: Option<str>
+    introspection: Option<str>
+    codec: Option<str>
+    catalog: Option<facts.Facts>
+    rules: secrets.Rules
+    check_theme_files: bool
+    allow_unknown: bool
+}
+
+@derive(Copy)
+pub struct Depth {
+    pub static_types: bool
+    pub must_exist: bool
+}
+
+@derive(Copy)
+pub struct Strictness {
+    pub client: bool
+    pub desktop: bool
+}
+
+pub struct Examined {
+    pub modern: bool
+    pub ops: Vec<operations.Op>
+    pub themes: Vec<assets.Theme>
+    pub groups: Vec<server_policy.Group>
+}
+
+struct Parts {
+    version: str
+    defaults: json.Value
+    themes: json.Value
+    operations: Vec<json.Value>
+    sync: str
+}
+
+struct Question {
+    check: codec.Check
+    ops: Vec<operations.Op>
+    label: str
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} {
+    try { dispatch(args)? } catch { errors.Error { kind, detail } => reconcile_cli.Outcome {
+        code: if kind is .Usage { errors.exit_code(.Usage) } else { errors.exit_code(.General) },
+        out: "",
+        err: if kind is .Usage { "$detail\n" } else { "$PROGRAM: $detail\n" },
+        command: [],
+    } }
+}
+
+pub fn chosen(given: Option<str>, name: str) -> Option<str> needs { std.sys.Env } {
+    if given is .Some(_) { return given.clone() }
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    if value == "" { .None } else { .Some(value) }
+}
+
+pub fn load_rules(path: Option<str>) -> secrets.Rules needs { std.sys.Env, std.os.Libc } fails { errors.Error } {
+    let .Some(file) = chosen(path, "ICED_T3_SECRET_RULES") else { return secrets.default_rules()? }
+    secrets.parse_rules(sys_posix.read_external(file, std.u64.MAX)?, file)?
+}
+
+pub fn load_facts(path: Option<str>) -> Option<facts.Facts> needs { std.sys.Env, std.os.Libc } fails { errors.Error } {
+    let .Some(file) = chosen(path, "ICED_T3_FACTS") else { return .None }
+    .Some(facts.load(file)?)
+}
+
+priv fn usage(command: str) -> str {
+    let common: str = "[--codec CODEC] [--facts FACTS] [--secret-rules SECRET_RULES]"
+    let inputs: str = "--manifest MANIFEST [--schema SCHEMA] [--introspection INTROSPECTION] [--check-theme-files] [--allow-unknown-client-keys]"
+    match command {
+        "introspect" => "usage: $PROGRAM introspect [-h] --t3-bin T3_BIN [--output OUTPUT] $common\n",
+        "validate" => "usage: $PROGRAM validate [-h] --t3-bin T3_BIN $inputs $common\n",
+        "compile" => "usage: $PROGRAM compile [-h] --t3-bin T3_BIN $inputs $common --output OUTPUT\n",
+        _ => "usage: $PROGRAM [-h] {introspect,validate,compile} ...\n",
+    }
+}
+
+priv fn succeeded(out: str) -> reconcile_cli.Outcome { reconcile_cli.Outcome { code: errors.EXIT_OK, out: out.clone(), err: "", command: [] } }
+
+priv fn dispatch(args: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { errors.Error } {
+    let command: str = if args.is_empty() { "" } else { args[0].to_str() ?? "" }
+    if command == "-h" || command == "--help" { return succeeded(usage("")) }
+    let valued: Vec<str> = ["--t3-bin", "--codec", "--facts", "--secret-rules"]
+    let switches: Vec<str> = []
+    if command != "introspect" {
+        for name in ["--manifest", "--schema", "--introspection"] { valued.push(name.clone()) }
+        switches = ["--check-theme-files", "--allow-unknown-client-keys"]
+    }
+    if command != "validate" { valued.push("--output") }
+    let grammar: flags.Grammar = flags.Grammar { place: "${usage(command)}$PROGRAM", valued, switches }
+    if command != "introspect" && command != "validate" && command != "compile" {
+        fail flags.refused(grammar, "argument command: expected introspect, validate or compile")
+    }
+    let parsed: flags.Parsed = flags.parse(args.view_of()[1..], grammar)?
+    if parsed.help { return succeeded(usage(command)) }
+    let binary: str = parsed.required(grammar, "--t3-bin")?
+    let rules: secrets.Rules = load_rules(parsed.value("--secret-rules"))?
+    if command == "introspect" {
+        let info: selected_runtime.Introspection = selected_runtime.introspect(binary, rules)?
+        return publish(selected_runtime.encode(info), parsed.value("--output"))?
+    }
+    let path: str = parsed.required(grammar, "--manifest")?
+    let output: Option<str> = if command == "compile" { .Some(parsed.required(grammar, "--output")?) } else { .None }
+    let compiled: json.Value = compile(Options {
+        binary,
+        manifest: path,
+        schema: parsed.value("--schema"),
+        introspection: parsed.value("--introspection"),
+        codec: chosen(parsed.value("--codec"), "ICED_T3_CODEC"),
+        catalog: load_facts(parsed.value("--facts"))?,
+        rules,
+        check_theme_files: parsed.has("--check-theme-files"),
+        allow_unknown: parsed.has("--allow-unknown-client-keys"),
+    })?
+    if output is .None { return succeeded("") }
+    publish(compiled, output)?
+}
+
+priv fn publish(document: json.Value, output: Option<str>) -> reconcile_cli.Outcome needs { std.sys.Fs } fails { errors.Error } {
+    let text: str = json.pretty(document)
+    let .Some(path) = output else { return succeeded(text) }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { std.sys.IoError { .. } => fail errors.general("cannot write $path") }
+    succeeded("")
+}
+
+priv fn compile(options: Options) -> json.Value needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { errors.Error } {
+    let raw: json.Value = json.parse(sys_posix.read_external(options.manifest, std.u64.MAX)?, options.manifest)?
+    let found: Examined = examine(raw, options.catalog, options.rules, Depth { static_types: options.codec is .None, must_exist: options.check_theme_files })?
+    let Examined { modern, ops, themes, groups } = found
+    let server: Vec<operations.Op> = [op.clone() for op in ops if op.target == SERVER]
+    let schema: Option<json.Value> = load_schema(options.schema)?
+    check_schema(schema, raw, true)?
+    let info: selected_runtime.Introspection = load_runtime(options)?
+    if json.get(raw, "runtimeVersion") is .Some(pinned) {
+        shape.require(json.equal(pinned, json.text(info.version)), "runtimeVersion mismatch: selected T3 runtime is ${info.version}")?
+    }
+    let problems: Vec<str> = server_policy.check(options.binary, groups)?
+    report_unknown_roots(server, info, mut problems)
+    let publishes: bool = options.check_theme_files && options.codec is .Some(_)
+    if publishes { problems.append_move(assets.publish(options.binary, themes)?) }
+    if options.codec is .Some(script) {
+        let current: bool = options.catalog is .Some(catalog) && catalog.runtime == info.version
+        problems.append_move(consult(script, Strictness { client: current && !options.allow_unknown, desktop: current }, ops, if publishes { themes.clone() } else { [] })?)
+    }
+    if !problems.is_empty() { fail errors.validation(std.text.join(problems, "\n")) }
+    let compiled: json.Value = assemble(raw, modern, Parts {
+        version: info.version.clone(),
+        defaults: info.defaults.clone(),
+        themes: .Object([json.field(theme.id, theme.spec.clone()) for theme in themes]),
+        operations: enrich_all(raw, ops, info.defaults, if modern { options.catalog } else { .None }),
+        sync: if modern { facts.sync_state(options.catalog, info.version, options.binary)? } else { "unknown" },
+    })?
+    verify(compiled, ops)?
+    check_schema(schema, compiled, false)?
+    compiled
+}
+
+pub fn examine(raw: json.Value, catalog: Option<facts.Facts>, rules: secrets.Rules, depth: Depth) -> Examined needs {
+    std.sys.Fs,
+    std.os.Libc,
+} fails { errors.Error } {
+    let modern: bool = check_header(raw)?
+    let ops: Vec<operations.Op> = operations.read_all(raw)?
+    check_secrets(raw, ops, rules)?
+    let declared_themes: json.Value = if json.get(raw, "themes") is .Some(found) { found.to_owned() } else { .Object([]) }
+    if json.get(raw, "defaults") is .Some(defaults) { selected_runtime.check_defaults(defaults, rules)? }
+    check_formats(raw)?
+    assets.check_ids(declared_themes, catalog)?
+    operations.reject_overlaps(ops)?
+    let draft: json.Value = assemble(raw, modern, Parts {
+        version: "unresolved",
+        defaults: .Object([]),
+        themes: with_draft_sizes(declared_themes),
+        operations: draft_operations(raw, ops),
+        sync: "unknown",
+    })?
+    verify(draft, ops)?
+    for op in ops { check_operation(op, depth.static_types)? }
+    let themes: Vec<assets.Theme> = assets.load(declared_themes, depth.must_exist, rules)?
+    assets.check_frontend(ops, operations.assemble(ops, DESKTOP))?
+    let server: Vec<operations.Op> = [op.clone() for op in ops if op.target == SERVER]
+    let groups: Vec<server_policy.Group> = server_policy.groups(server, server_policy.drivers(catalog))?
+    Examined { modern, ops, themes, groups }
+}
+
+priv fn check_header(raw: json.Value) -> bool fails { errors.Error } {
+    shape.require(raw is .Object(_), "manifest: expected an object")?
+    let version: i64 = if json.get(raw, "schemaVersion") is .Some(found) && found is .Int(number) { number } else { 0 }
+    shape.require(version == 1 || version == 2, "unsupported manifest schemaVersion (expected 1 or 2)")?
+    let optional: Vec<str> = ["runtimeVersion", "themes", "migrations", "defaults"]
+    if version == 2 {
+        optional.push("nullableAncestors")
+        optional.push("capabilities")
+    }
+    operations.fields(raw, "manifest", ["schemaVersion", "targets", "operations"], optional)?
+    version == 2
+}
+
+priv fn check_secrets(raw: json.Value, ops: Vec<operations.Op>, rules: secrets.Rules) fails { errors.Error } {
+    let listed: view Vec<json.Value> = shape.list(raw, "operations", "manifest")?
+    for i in 0..ops.len() {
+        if secrets.find_in_unit(rules, listed[i]) is .Some(found) {
+            fail errors.security("${ops[i].describe()}: plaintext secret forbidden at ${std.text.join(found, ".")}")
+        }
+    }
+    if secrets.find_in_manifest(rules, raw) is .Some(found) { fail errors.security("manifest: plaintext secret forbidden at ${std.text.join(found, ".")}") }
+}
+
+priv fn check_formats(raw: json.Value) fails { errors.Error } {
+    for entry in shape.object(raw, "targets", "manifest")?.view_of() {
+        for known in KNOWN_FORMATS {
+            if known.0 != entry.key { continue }
+            shape.require(shape.text(entry.value, "format", "targets.${entry.key}")? == known.1, "targets.${entry.key}: invalid format")?
+        }
+    }
+}
+
+priv fn verify(document: json.Value, ops: Vec<operations.Op>) fails { errors.Error } {
+    let _ = manifest.load(document, []) catch { errors.Error { kind, detail } => {
+        for i in 0..ops.len() {
+            if detail.starts_with("operations[$i]") { fail errors.Error { kind, detail: "$detail: ${ops[i].describe()}" } }
+        }
+        fail errors.Error { kind, detail }
+    } }
+}
+
+priv fn check_operation(op: operations.Op, static_types: bool) fails { errors.Error } {
+    let label: str = op.describe()
+    if op.target == SERVER { shape.require(!op.path[0].contains("."), "$label: split the setting into path segments")? }
+    if op.target == KEYBINDINGS { keybindings.check_rules(op.value, label)? }
+    if static_types && (op.target == CLIENT || op.target == DESKTOP) { check_ui_setting(op, label)? }
+}
+
+priv fn check_ui_setting(op: operations.Op, label: str) fails { errors.Error } {
+    let client: bool = op.target == CLIENT
+    let key: str = op.path[0].clone()
+    let value: json.Value = if op.path.len() == 1 { op.value.clone() } else { .Object([]) }
+    let switch: bool = if client {
+        std.slice.any(CLIENT_SWITCHES, { name => name == key })
+    } else {
+        std.slice.any(DESKTOP_SWITCHES, { name => name == key })
+    }
+    if switch { shape.require(value is .Bool(_), "$label: expected boolean")? }
+    if key == "confirmQuit" || (!client && key == "updateChannel") {
+        shape.require(value is .Str(text) && !unicode.is_blank(text), "$label: expected non-empty string")?
+    }
+    if !client { return }
+    if std.slice.any(CLIENT_NUMBERS, { name => name == key }) { shape.require(value is .Int(_) || value is .Float(_), "$label: expected number")? }
+    for choice in CLIENT_CHOICES {
+        if choice.0 != key { continue }
+        shape.require(value is .Str(text) && std.slice.any(choice.1, { allowed => allowed == text }), "$label: invalid $key")?
+    }
+}
+
+priv fn load_schema(path: Option<str>) -> Option<json.Value> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(file) = path else { return .None }
+    .Some(json.parse(sys_posix.read_external(file, std.u64.MAX)?, file)?)
+}
+
+priv fn check_schema(schema: Option<json.Value>, document: json.Value, raw: bool) fails { errors.Error } {
+    let .Some(rules) = schema else { return }
+    let stage: str = if raw { "raw" } else { "compiled" }
+    if !json_schema.accepts(rules, document, raw)? { fail errors.validation("$stage manifest does not satisfy the supplied schema") }
+}
+
+priv fn load_runtime(options: Options) -> selected_runtime.Introspection needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { errors.Error } {
+    let .Some(path) = options.introspection else { return selected_runtime.introspect(options.binary, options.rules)? }
+    let info: selected_runtime.Introspection = selected_runtime.decode(json.parse(sys_posix.read_external(path, std.u64.MAX)?, path)?, options.rules)?
+    let selected: str = selected_runtime.version_of(options.binary)?
+    shape.require(info.version == selected, "introspection cache version ${info.version} does not match selected T3 runtime $selected")?
+    info
+}
+
+priv fn report_unknown_roots(server: Vec<operations.Op>, info: selected_runtime.Introspection, mut problems: Vec<str>) {
+    let known: Map<str, bool> = Map.new()
+    if info.defaults is .Object(entries) {
+        for entry in entries { known.insert(entry.key.split(".")[0].clone(), true) }
+    }
+    for op in server {
+        if known.contains(op.path[0]) { continue }
+        let label: str = op.describe()
+        if std.slice.any(problems, { problem => problem.contains(label) }) { continue }
+        problems.push("$label: setting root '${op.path[0]}' is not present in t3 policy settings for runtime ${info.version}")
+    }
+}
+
+pub fn consult(script: str, strictness: Strictness, ops: Vec<operations.Op>, themes: Vec<assets.Theme>) -> Vec<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { errors.Error } {
+    let questions: Vec<Question> = []
+    for target in [CLIENT, DESKTOP] {
+        let owned: Vec<operations.Op> = [op.clone() for op in ops if op.target == target]
+        if owned.is_empty() { continue }
+        let document: json.Value = operations.assemble(ops, target)
+        if target == CLIENT && json.get(document, "settings") is .Some(inner) && inner is .Object(_) { document = inner.to_owned() }
+        let strict: bool = if target == CLIENT { strictness.client } else { strictness.desktop }
+        let kind: str = if target == CLIENT { "validate-client" } else { "validate-desktop" }
+        questions.push(Question { check: codec.Check { kind, payload: document, strict }, ops: owned, label: target.clone() })
+    }
+    for op in ops {
+        if op.target == KEYBINDINGS {
+            questions.push(Question { check: codec.Check { kind: "validate-keybindings", payload: op.value.clone() }, ops: [], label: op.describe() })
+        }
+    }
+    let sidebar: Vec<operations.Op> = [op.clone() for op in ops if op.target == SERVER && op.path[0] == SIDEBAR]
+    if !sidebar.is_empty() && json.get(operations.assemble(sidebar, SERVER), SIDEBAR) is .Some(layout) && !(layout is .Null) {
+        questions.push(Question {
+            check: codec.Check { kind: "validate-sidebar-layout", payload: layout.to_owned() },
+            ops: [],
+            label: operations.describe_all(sidebar),
+        })
+    }
+    for theme in themes {
+        if theme.css() is .Some(css) {
+            let payload: json.Value = .Object([json.field("css", css)])
+            questions.push(Question { check: codec.Check { kind: "validate-theme-css", payload }, ops: [], label: "themes.${theme.id}" })
+        }
+    }
+    if questions.is_empty() { return [] }
+    let .Some(runtime) = codec.find_runtime() else { fail errors.general("the settings codec needs node on PATH") }
+    let answers: Vec<Vec<str>> = codec.validate(runtime, script, [question.check.clone() for question in questions])?
+    let problems: Vec<str> = []
+    for i in 0..questions.len() {
+        for message in answers[i] { problems.push("${attribute(questions[i], message)}: $message") }
+    }
+    problems
+}
+
+priv fn attribute(question: Question, message: str) -> str {
+    let blamed: Vec<operations.Op> = []
+    for op in question.ops {
+        for key in op.path {
+            if message.starts_with("$key:") || message.starts_with("$key.") || message.starts_with("$key[") || message.ends_with(" key: $key") {
+                blamed.push(op.clone())
+                break
+            }
+        }
+    }
+    if blamed.is_empty() { question.label.clone() } else { operations.describe_all(blamed) }
+}
+
+priv fn assemble(raw: json.Value, modern: bool, move parts: Parts) -> json.Value fails { errors.Error } {
+    let Parts { version, defaults, themes, operations, sync } = parts
+    let nullable: json.Value = if modern { nullable_ancestors(raw, defaults)? } else { .Null }
+    let entries: Vec<json.Entry> = [
+        json.field("schemaVersion", .Int(if modern { 2 } else { 1 })),
+        json.field("runtimeVersion", json.text(version)),
+        json.field("targets", shape.member(raw, "targets", "manifest")?.to_owned()),
+        json.field("operations", .List(operations)),
+        json.field("themes", if modern { with_theme_modes(themes) } else { themes }),
+        json.field("migrations", if json.get(raw, "migrations") is .Some(found) { found.to_owned() } else { .List([]) }),
+        json.field("defaults", defaults),
+    ]
+    if modern {
+        entries.push(json.field("nullableAncestors", nullable))
+        entries.push(json.field("capabilities", .Object([json.field("serverClientSettingsSync", json.text(sync))])))
+    }
+    .Object(entries)
+}
+
+priv fn nullable_ancestors(raw: json.Value, defaults: json.Value) -> json.Value fails { errors.Error } {
+    let out: json.Value = if json.get(raw, "nullableAncestors") is .Some(found) { found.to_owned() } else { .Object([]) }
+    if !json.has(shape.member(raw, "targets", "manifest")?, SERVER) { return out }
+    let paths: Vec<Vec<str>> = shape.paths(out, SERVER, "nullableAncestors")?
+    let .List(derived) = v1_compat.nullable_paths(.Object([json.field("defaults", defaults.clone())]))? else { return out }
+    for item in derived {
+        let path: Vec<str> = shape.segments(item, "nullableAncestors", 1)?
+        if !paths.contains(path) { paths.push(path) }
+    }
+    json.put(move out, [SERVER], 0, .List([json.texts(path) for path in paths]))
+}
+
+priv fn with_theme_modes(themes: json.Value) -> json.Value {
+    let .Object(entries) = themes else { return themes.clone() }
+    let out: Vec<json.Entry> = []
+    for entry in entries {
+        let spec: json.Value = entry.value.clone()
+        if !json.has(spec, "mode") { spec = json.put(move spec, ["mode"], 0, json.text("enforce")) }
+        if !json.has(spec, "retire") {
+            let seeded: bool = json.get(spec, "mode") is .Some(mode) && json.equal(mode, json.text("seedOnce"))
+            spec = json.put(move spec, ["retire"], 0, json.text(if seeded { "none" } else { "removeFile" }))
+        }
+        out.push(json.field(entry.key, spec))
+    }
+    .Object(out)
+}
+
+priv fn with_draft_sizes(themes: json.Value) -> json.Value {
+    let .Object(entries) = themes else { return themes.clone() }
+    let out: Vec<json.Entry> = []
+    for entry in entries {
+        let spec: json.Value = entry.value.clone()
+        if json.get(spec, "background") is .Some(background) && background is .Object(_) && !json.has(background, "sizeBytes") {
+            spec = json.put(move spec, ["background", "sizeBytes"], 0, .Int(1))
+        }
+        out.push(json.field(entry.key, spec))
+    }
+    .Object(out)
+}
+
+priv fn draft_operations(raw: json.Value, ops: Vec<operations.Op>) -> Vec<json.Value> { enrich_all(raw, ops, .Object([]), .None) }
+
+priv fn enrich_all(raw: json.Value, ops: Vec<operations.Op>, defaults: json.Value, catalog: Option<facts.Facts>) -> Vec<json.Value> {
+    let out: Vec<json.Value> = []
+    if json.get(raw, "operations") is .Some(found) && found is .List(listed) {
+        for i in 0..ops.len() { out.push(enrich(listed[i], ops[i], defaults, catalog)) }
+    }
+    out
+}
+
+priv fn enrich(raw: json.Value, op: operations.Op, defaults: json.Value, catalog: Option<facts.Facts>) -> json.Value {
+    let settings: json.Value = if op.target == SERVER { defaults.clone() } else { .Null }
+    let result: json.Value = json.put(raw.clone(), ["expectedPersistedForms"], 0, .List(persisted_forms(settings, op.path, op.value, op.strategy == "atomic")))
+    let unset: Vec<json.Value> = unset_forms(catalog, op.target, op.path, forms_in(raw))
+    if !unset.is_empty() { result = json.put(move result, ["unsetForms"], 0, .List(unset)) }
+    if op.strategy != "leaves" { return result }
+    let units: Vec<json.Value> = []
+    for leaf in operations.leaves(op.path, op.value) {
+        let unit: Vec<json.Entry> = [
+            json.field("path", json.texts(leaf.path)),
+            json.field("value", leaf.value.clone()),
+            json.field("expectedPersistedForms", .List(persisted_forms(settings, leaf.path, leaf.value, false))),
+        ]
+        let defaults_of_leaf: Vec<json.Value> = unset_forms(catalog, op.target, leaf.path, declared_unset(raw, leaf.path))
+        if !defaults_of_leaf.is_empty() { unit.push(json.field("unsetForms", .List(defaults_of_leaf))) }
+        units.push(.Object(unit))
+    }
+    json.put(move result, ["leafUnits"], 0, .List(units))
+}
+
+priv fn forms_in(unit: json.Value) -> Vec<json.Value> { if json.get(unit, "unsetForms") is .Some(found) && found is .List(forms) { forms.clone() } else { [] } }
+
+priv fn declared_unset(raw: json.Value, path: Vec<str>) -> Vec<json.Value> {
+    if json.get(raw, "leafUnits") is .Some(found) && found is .List(units) {
+        for unit in units {
+            if json.get(unit, "path") is .Some(at) && json.equal(at, json.texts(path)) { return forms_in(unit) }
+        }
+    }
+    []
+}
+
+priv fn unset_forms(catalog: Option<facts.Facts>, target: str, path: Vec<str>, move declared: Vec<json.Value>) -> Vec<json.Value> {
+    if target != CLIENT || path.is_empty() { return declared }
+    let .Some(known) = catalog else { return declared }
+    let .Some(current) = known.default_of(CLIENT, path[0]) else { return declared }
+    for segment in path.view_of()[1..] {
+        let .Some(child) = json.get(current, segment) else { return declared }
+        current = child.to_owned()
+    }
+    if !std.slice.any(declared, { form => json.equal(form, current) }) { declared.push(current) }
+    declared
+}
+
+priv fn persisted_forms(defaults: json.Value, path: Vec<str>, value: json.Value, composite: bool) -> Vec<json.Value> {
+    let forms: Vec<json.Value> = [value.clone()]
+    if defaults is .Null { return forms }
+    if matches_default(defaults, path, value, composite) {
+        forms.push(manifest.absent_form())
+    } else if composite && sparse_composite(defaults, path, value) is .Some(sparse) {
+        if sparse is .Object(entries) && !entries.is_empty() && !json.equal(sparse, value) { forms.push(sparse) }
+    }
+    forms
+}
+
+priv fn matches_default(defaults: json.Value, path: Vec<str>, value: json.Value, composite: bool) -> bool {
+    if std.slice.any(path, { part => part.contains(".") }) { return false }
+    let key: str = std.text.join(path, ".")
+    if json.get(defaults, key) is .Some(entry) { return json.get(entry, "value") is .Some(known) && json.equal(known, value) }
+    let .Object(_) = value else { return false }
+    let .Object(entries) = defaults else { return false }
+    if !composite { return false }
+    let children: json.Value = .Object([])
+    let found: bool = false
+    for entry in entries {
+        let below: str = std.text.strip_prefix(entry.key, "$key.") catch { std.NotFound { .. } => continue }
+        let parts: Vec<str> = [part.clone() for part in below.split(".")]
+        let .Some(known) = json.get(entry.value, "value") else { return false }
+        for length in 1..parts.len() {
+            if json.has(defaults, "$key.${std.text.join(parts.view_of()[..length].to_vec(), ".")}") { return false }
+        }
+        children = json.put(move children, parts, 0, known.to_owned())
+        found = true
+    }
+    found && json.equal(children, value)
+}
+
+priv fn sparse_composite(defaults: json.Value, path: Vec<str>, value: json.Value) -> Option<json.Value> {
+    let .Object(entries) = value else { return .None }
+    if entries.is_empty() || std.slice.any(path, { part => part.contains(".") }) { return .None }
+    if path[path.len() - 1].ends_with("ModelSelection") || std.slice.any(ATOMIC_ROOTS, { root => root == path[0] }) { return .None }
+    let prefix: str = "${std.text.join(path, ".")}."
+    if !(defaults is .Object(known) && std.slice.any(known, { entry => entry.key.starts_with(prefix) })) { return .None }
+    let stripped: Vec<json.Entry> = []
+    for entry in entries {
+        let below: Vec<str> = path.clone()
+        below.push(entry.key.clone())
+        if matches_default(defaults, below, entry.value, true) { continue }
+        if sparse_composite(defaults, below, entry.value) is .Some(inner) {
+            if inner is .Object(kept) && !kept.is_empty() { stripped.push(json.field(entry.key, inner)) }
+            continue
+        }
+        stripped.push(json.field(entry.key, entry.value.clone()))
+    }
+    .Some(.Object(stripped))
+}

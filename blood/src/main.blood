@@ -1,14 +1,12 @@
 namespace iced_t3
 
-const PROGRAM: str = "iced-t3"
-const PLANNED: [str; 6] = ["oracle", "settings", "freeze", "check", "doctor", "bump"]
-const USAGE: str = "usage: iced-t3 [-h] {apply,diff,adopt,exec,reconcile,oracle,settings,freeze,check,doctor,bump} ...\n"
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
     provide { std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } { start(std.os.args_bytes()) }
 }
 
 priv fn start(args: Vec<std.bytes.Bytes>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Process,
     std.sys.Stdio,
     std.sys.Clock,
     std.sys.Fs,
@@ -34,6 +32,9 @@ priv fn start(args: Vec<std.bytes.Bytes>) -> u8 needs {
 }
 
 priv fn route(args: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
     std.sys.Fs,
     std.os.Libc,
     std.sys.Random,
@@ -41,20 +42,12 @@ priv fn route(args: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome 
     sys_posix.Proc,
     commit.Checkpoint,
 } {
-    if args.is_empty() { return usage_error() }
-    let word: str = args[0].to_str() catch { std.Malformed { .. } => return usage_error() }
-    if word == "reconcile" {
-        let rest: Vec<std.bytes.Bytes> = args.view_of()[1..].to_vec()
-        return reconcile_cli.run(rest, now_ms)
+    let word: str = if args.is_empty() { "" } else { args[0].to_str() ?? "" }
+    match word {
+        "reconcile" => reconcile_cli.run(args.view_of()[1..].to_vec(), now_ms),
+        "oracle" => oracle.run(args.view_of()[1..].to_vec()),
+        "bump" => bump.run(args.view_of()[1..].to_vec()),
+        "bump-ci" => bump_ci.run(args.view_of()[1..].to_vec()),
+        _ => iced_cli.run(args, now_ms),
     }
-    if reconcile_cli.is_command(word) { return reconcile_cli.run(args, now_ms) }
-    if word == "-h" || word == "--help" { return reconcile_cli.Outcome { code: errors.EXIT_OK, out: USAGE, err: "", command: [] } }
-    if std.slice.any(PLANNED, { name => name == word }) {
-        return reconcile_cli.Outcome { code: errors.exit_code(.General), out: "", err: "$PROGRAM: $word is not available in this build\n", command: [] }
-    }
-    usage_error()
-}
-
-priv fn usage_error() -> reconcile_cli.Outcome {
-    reconcile_cli.Outcome { code: errors.exit_code(.Usage), out: "", err: "$PROGRAM: invalid arguments; see $PROGRAM --help\n", command: [] }
 }

@@ -1,0 +1,12 @@
+namespace pattern
+
+test "patterns cover anchors, classes, groups and counted repeats" {
+    let relative: str = r"^(?:[^/\\\x00-\x1f.][^/\\\x00-\x1f]*|\.[^/\\\x00-\x1f.][^/\\\x00-\x1f]*|\.\.[^/\\\x00-\x1f]+)(?:/(?:[^/\\\x00-\x1f.][^/\\\x00-\x1f]*|\.[^/\\\x00-\x1f.][^/\\\x00-\x1f]*|\.\.[^/\\\x00-\x1f]+))*$"
+    for good in ["settings.json", ".hidden", "..x", "a/b/.c", "caf\u{e9}"] { assert finds(relative, good)? }
+    for bad in ["", "/abs", "../x", "a/../b", "a//b", "a\\b", "a/", "a\nb"] { assert !finds(relative, bad)? }
+    assert finds(r"^(sha256:)?[0-9a-f]{4}$", "sha256:00ff")? && finds(r"^(sha256:)?[0-9a-f]{4}$", "00ff")?
+    assert !finds(r"^(sha256:)?[0-9a-f]{4}$", "00fff")? && !finds(r"^(sha256:)?[0-9a-f]{4}$", "sha256:sha256:00ff")?
+    assert finds(r"^[a-z0-9][a-z0-9-]{0,3}$", "a-b")? && !finds(r"^[a-z0-9][a-z0-9-]{0,3}$", "abcde")?
+    assert finds(r"b|c+", "acc")? && !finds(r"^(?:b|c+)$", "ab")? && finds(r"a.c", "xabcx")? && !finds(r"a.c", "a\nc")?
+    assert finds(r"^(a*)*$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa")? && !finds(r"^(a*)*b$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+}

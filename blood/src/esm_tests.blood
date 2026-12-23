@@ -1,0 +1,19 @@
+namespace esm
+
+test "comments are found in code but not in strings, templates or patterns" {
+    for source in [
+        "export{a};",
+        "import a from'b';",
+        "export const a='http://x',b=\"/*\",c=`//$${'/*'+`//`}`;",
+        "const a=/[/*]\\/\\/[^/]*/g.test(b);export{a};",
+        "const a=b/c/d;export{a};",
+        "if(a)/\\/*x/.test(b);export{a};",
+        "a++/b;return/\\/\\//;export{a};",
+        "const a=1.5e3/2;export default a",
+    ] {
+        let seen: Scan = scan(source)
+        assert "$source ${seen.has_comment} ${seen.is_module}" == "$source false true"
+    }
+    for source in ["export{a};//x", "/*x*/export{a}", "const a=`$${b/*x*/}`;", "a/b//c", "'x'//y", "a=[1]//y"] { assert "$source ${scan(source).has_comment}" == "$source true" }
+    for source in ["", "var a=1;", "import('x')", "import.meta.url", "function f(){export_=1}", "'export'"] { assert "$source ${scan(source).is_module}" == "$source false" }
+}

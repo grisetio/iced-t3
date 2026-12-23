@@ -1,0 +1,131 @@
+namespace selected_runtime
+
+const VERSION: str = r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9_.+-]+)?$"
+const NO_DEFAULT: str = "(no default)"
+
+pub struct Introspection {
+    pub version: str
+    pub defaults: json.Value
+}
+
+pub fn run(binary: str, args: Vec<str>, input: Option<str>) -> process.Finished needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { errors.Error } {
+    let .Some(program) = process.find_program(binary) else { fail errors.general("cannot find an executable T3 runtime at $binary") }
+    let root: str = process.scratch_dir()?
+    defer process.discard_dir(root)
+    let env: Vec<str> = ["NO_COLOR=1", "PATH=/usr/bin:/bin"]
+    for (name, dir) in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data")] {
+        std.sys.Fs.create_dir_mode("$root/$dir", 0o700) catch { std.sys.IoError { .. } => fail errors.general("cannot create a scratch directory") }
+        env.push("$name=$root/$dir")
+    }
+    let discard: bool = input is .Some(_)
+    process.run(process.Job { program, args: args.clone(), env: .Some(env), input: input.clone(), discard })?
+}
+
+pub fn reason_of(stderr: str) -> str {
+    let kept: Vec<str> = []
+    for line in stderr.split("\n") {
+        let trimmed: str = unicode.strip(line)
+        if trimmed.starts_with("at ") && !kept.is_empty() { break }
+        kept.push(line.clone())
+    }
+    let reason: str = unicode.strip(std.text.join(kept, "\n"))
+    let tag: u64 = std.text.find(reason, "Error: ") catch { std.NotFound { .. } => return reason }
+    while tag > 0 && std.text.is_ascii_alnum(reason.byte(tag - 1)) { tag -= 1 }
+    reason[tag..].clone()
+}
+
+pub fn version_of(binary: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { errors.Error } {
+    let shown: str = unicode.strip(output(binary, ["--version"])?)
+    if shown.starts_with("t3 ") { shown = unicode.strip(shown[3..]) }
+    let bare: str = std.text.strip_prefix(shown, "v") ?? shown.clone()
+    if !pattern.finds(VERSION, bare)? { fail errors.general("unexpected t3 --version format") }
+    bare
+}
+
+pub fn introspect(binary: str, rules: secrets.Rules) -> Introspection needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { errors.Error } {
+    let version: str = version_of(binary)?
+    let defaults: Vec<json.Entry> = []
+    let names: Map<str, bool> = Map.new()
+    let number: u64 = 0
+    for line in output(binary, ["policy", "settings"])?.split("\n") {
+        number += 1
+        if unicode.is_blank(line) { continue }
+        let where_: str = "t3 policy settings line $number"
+        let parts: std.text.Pair = std.text.split_once(line, " = ") catch { std.NotFound { .. } => fail errors.general("$where_: malformed setting, expected ' = '") }
+        let name: str = parts.before.clone()
+        let path: Vec<str> = setting_path(name, where_)?
+        if names.contains(name) { fail errors.general("$where_: duplicate setting $name") }
+        names.insert(name.clone(), true)
+        let entry: Vec<json.Entry> = [json.field("hasDefault", .Bool(parts.after != NO_DEFAULT))]
+        if parts.after != NO_DEFAULT {
+            let value: json.Value = json.parse(std.bytes.of_str(parts.after), where_)?
+            reject_secret(rules, path, value, where_)?
+            entry.push(json.field("value", value))
+        }
+        defaults.push(json.field(name, .Object(entry)))
+    }
+    if defaults.is_empty() { fail errors.general("t3 policy settings returned no settings") }
+    Introspection { version, defaults: .Object(defaults) }
+}
+
+pub fn encode(info: Introspection) -> json.Value {
+    .Object([
+        json.field("schemaVersion", .Int(1)),
+        json.field("runtimeVersion", json.text(info.version)),
+        json.field("settingCount", .Int(count(info.defaults))),
+        json.field("defaults", info.defaults.clone()),
+    ])
+}
+
+pub fn decode(document: json.Value, rules: secrets.Rules) -> Introspection fails { errors.Error } {
+    operations.fields(document, "introspection", ["schemaVersion", "runtimeVersion", "settingCount", "defaults"], [])?
+    let current: bool = json.get(document, "schemaVersion") is .Some(schema) && schema is .Int(1)
+    shape.require(current, "invalid introspection version")?
+    let version: str = shape.name(document, "runtimeVersion", "introspection")?
+    let defaults: json.Value = shape.member(document, "defaults", "introspection")?.to_owned()
+    check_defaults(defaults, rules)?
+    let total: i64 = count(defaults)
+    let counted: bool = json.get(document, "settingCount") is .Some(found) && found is .Int(number) && number == total && total > 0
+    shape.require(counted, "invalid introspection settingCount")?
+    Introspection { version, defaults }
+}
+
+pub fn check_defaults(defaults: json.Value, rules: secrets.Rules) fails { errors.Error } {
+    let .Object(entries) = defaults else { fail errors.validation("defaults must be an object") }
+    for entry in entries {
+        let where_: str = "defaults.${entry.key}"
+        let path: Vec<str> = setting_path(entry.key, where_)?
+        operations.fields(entry.value, where_, ["hasDefault"], ["value"])?
+        let set: bool = shape.flag(entry.value, "hasDefault", where_, false)?
+        shape.require(set == json.has(entry.value, "value"), "$where_: inconsistent hasDefault")?
+        if json.get(entry.value, "value") is .Some(value) { reject_secret(rules, path, value, where_)? }
+    }
+}
+
+pub fn reject_secret(rules: secrets.Rules, path: Vec<str>, value: json.Value, where_: str) fails { errors.Error } {
+    if secrets.find_plaintext(rules, path, value) is .Some(found) { fail errors.security("$where_: plaintext secret forbidden at ${std.text.join(found, ".")}") }
+}
+
+priv fn count(defaults: json.Value) -> i64 { if defaults is .Object(entries) { entries.len().to_i64() } else { 0 } }
+
+priv fn output(binary: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { errors.Error } {
+    let finished: process.Finished = run(binary, args, .None)?
+    if !finished.ok { fail errors.general("t3 ${std.text.join(args, " ")} exited ${finished.status}") }
+    finished.out
+}
+
+priv fn setting_path(name: str, where_: str) -> Vec<str> fails { errors.Error } {
+    let path: Vec<str> = [part.clone() for part in name.split(".")]
+    shape.require(!std.slice.any(path, { part => unicode.is_blank(part) }), "$where_: empty setting path or segment")?
+    path
+}

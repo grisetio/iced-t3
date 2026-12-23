@@ -26,6 +26,7 @@ struct Style {
     item: str
     key: str
     indent: u64
+    readable: bool = false
 }
 
 struct Broken {
@@ -64,6 +65,19 @@ pub fn pretty(value: Value) -> str {
     let out: str = ""
     push_value(mut out, value, Style { item: ",", key: ": ", indent: 2 }, 0)
     out.push("\n")
+    out
+}
+
+pub fn readable(value: Value) -> str {
+    let out: str = ""
+    push_value(mut out, value, Style { item: ",", key: ": ", indent: 2, readable: true }, 0)
+    out.push("\n")
+    out
+}
+
+pub fn readable_line(value: Value) -> str {
+    let out: str = ""
+    push_value(mut out, value, Style { item: ",", key: ":", indent: 0, readable: true }, 0)
     out
 }
 
@@ -128,6 +142,11 @@ pub fn texts(values: Vec<str>) -> Value {
     let items: Vec<Value> = []
     for v in values { items.push(text(v)) }
     .List(items)
+}
+
+pub fn shown(root: Value, key: str) -> str {
+    let .Some(value) = get(root, key) else { return "None" }
+    if value is .Str(found) { unicode.quoted(found) } else { canonical(value) }
 }
 
 pub fn field(key: str, move value: Value) -> Entry { Entry { key: key.clone(), value } }
@@ -429,7 +448,7 @@ priv fn integral(x: f64) -> Value {
 
 priv fn has_escape(s: str) -> bool { s.contains("\u{10fffe}") }
 
-priv fn code_points(s: str) -> Vec<u32> {
+pub fn code_points(s: str) -> Vec<u32> {
     let out: Vec<u32> = []
     let escaped: bool = false
     for c in s.chars() {
@@ -485,6 +504,18 @@ priv fn push_escaped(mut out: str, c: u32) {
     }
 }
 
+priv fn push_styled(mut out: str, s: str, style: Style) {
+    if !style.readable {
+        push_string(mut out, s)
+        return
+    }
+    out.push("\"")
+    for c in code_points(s) {
+        if c >= 0x7f && !(c >= SURROGATE_FIRST && c < SURROGATE_PRIVATE) { out.push_scalar(c) } else { push_escaped(mut out, c) }
+    }
+    out.push("\"")
+}
+
 priv fn push_break(mut out: str, style: Style, level: u64) {
     if style.indent == 0 { return }
     out.push("\n")
@@ -498,7 +529,7 @@ priv fn push_value(mut out: str, value: Value, style: Style, level: u64) {
         .Int(x) => out.push_i64(x),
         .BigInt(x) => out.push(x),
         .Float(x) => push_float(mut out, x),
-        .Str(x) => push_string(mut out, x),
+        .Str(x) => push_styled(mut out, x, style),
         .List(items) => {
             if items.is_empty() {
                 out.push("[]")
@@ -524,7 +555,7 @@ priv fn push_value(mut out: str, value: Value, style: Style, level: u64) {
                 if !first { out.push(style.item) }
                 first = false
                 push_break(mut out, style, level + 1)
-                push_string(mut out, entries[i].key)
+                push_styled(mut out, entries[i].key, style)
                 out.push(style.key)
                 push_value(mut out, entries[i].value, style, level + 1)
             }

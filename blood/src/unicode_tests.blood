@@ -27,3 +27,5 @@ test "stripping uses Python whitespace" {
     assert collapse_spaces("  a \t\n b\u{a0}c ") == "a b c"
     assert lower("ÀB\u{130}") == "àbi\u{307}"
 }
+
+test "quoted text stays on one line" { assert quoted("a'b\\c\nd\u{7f}é") == "'a\\x27b\\x5cc\\x0ad\\x7fé'" }

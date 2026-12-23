@@ -1,0 +1,371 @@
+namespace server_policy
+
+const PROVIDERS: str = "providerInstances"
+const GENERATORS: str = "textGenerators"
+const PREFERENCES: str = "providerModelPreferences"
+const CLEANUP: str = "storageCleanup"
+const COMPANION: str = "worktreeCleanup"
+const SELECTION_SUFFIX: str = "ModelSelection"
+const PROVIDER_ONLY_SELECTION: str = "reviewGuideModelSelection"
+const TEXT_FIELDS: [str; 6] = ["binaryPath", "homePath", "shadowHomePath", "commandPath", "authMethodId", "launchArgs"]
+const MIN_WINDOW: i64 = 100_000
+const MAX_WINDOW: i64 = 1_000_000
+
+pub struct Drivers {
+    pub always_disabled: Vec<str>
+    pub disabled_by_default: Vec<str>
+}
+
+pub struct Group {
+    pub path: Vec<str>
+    pub value: json.Value
+    pub ops: Vec<operations.Op>
+}
+
+struct Owner {
+    name: str
+    ops: Vec<operations.Op>
+}
+
+pub fn drivers(catalog: Option<facts.Facts>) -> Drivers {
+    if catalog is .Some(known) {
+        return Drivers {
+            always_disabled: known.names("providers", "alwaysDisabledDrivers"),
+            disabled_by_default: known.names("providers", "defaultDisabledDrivers"),
+        }
+    }
+    Drivers { always_disabled: ["grok"], disabled_by_default: ["cursor", "fx", "kiro", "muse", "pi", "opencode", "antigravity"] }
+}
+
+pub fn Group.attribution(group: Group) -> str { "${operations.describe_all(group.ops)} (policy ${std.text.join(group.path, ".")})" }
+
+pub fn groups(ops: Vec<operations.Op>, disabled: Drivers) -> Vec<Group> fails { errors.Error } {
+    let settings: json.Value = .Object([])
+    let out: Vec<Group> = []
+    let owners: Vec<Owner> = []
+    let whole: Option<operations.Op> = .None
+    let entries: Vec<operations.Op> = []
+    for op in ops {
+        settings = json.put(move settings, op.path, 0, op.value.clone())
+        if op.path[0] == PROVIDERS {
+            if op.path.len() == 1 {
+                let .Object(instances) = op.value else { fail errors.validation("${op.describe()}: $PROVIDERS must be an object") }
+                if op.strategy != "leaves" { whole = .Some(op.clone()) }
+                for instance in instances { owners.push(Owner { name: instance.key.clone(), ops: [op.clone()] }) }
+            } else {
+                own(mut owners, op)
+            }
+        } else if op.path[0] == PREFERENCES {
+            check_preferences(op)?
+            if op.path.len() == 1 { out.push(single(op)) } else { entries.push(op.clone()) }
+        } else if op.strategy == "leaves" {
+            for leaf in operations.leaves(op.path, op.value) { out.push(Group { path: leaf.path.clone(), value: leaf.value.clone(), ops: [op.clone()] }) }
+        } else {
+            out.push(single(op))
+        }
+    }
+    let providers: json.Value = section(settings, PROVIDERS)
+    let generators: json.Value = section(settings, GENERATORS)
+    for owner in owners {
+        let instance: json.Value = section(providers, owner.name)
+        check_instance(owner.name, instance, operations.describe_all(owner.ops))?
+        if whole is .None { out.push(Group { path: [PROVIDERS, owner.name.clone()], value: instance, ops: owner.ops.clone() }) }
+    }
+    if whole is .Some(op) { out.push(single(op)) }
+    if !entries.is_empty() { out.push(Group { path: [PREFERENCES], value: section(settings, PREFERENCES), ops: entries }) }
+    for op in ops {
+        if op.path[0] == GENERATORS { shape.require(generators is .Object(_), "${op.describe()}: $GENERATORS must be an object")? }
+        check_selections(op, providers, generators, disabled)?
+    }
+    out
+}
+
+pub fn check(binary: str, groups: Vec<Group>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { errors.Error } {
+    if groups.is_empty() { return [] }
+    let declared: json.Value = .Object([])
+    for group in groups {
+        if group.path[0] == COMPANION { declared = json.put(move declared, group.path, 0, group.value.clone()) }
+    }
+    let companion: json.Value = section(declared, COMPANION)
+    let .Some(bulk) = refusal(binary, groups, companion)? else { return [] }
+    let problems: Vec<str> = []
+    for group in groups {
+        if refusal(binary, [group.clone()], companion)? is .Some(reason) { problems.push("${group.attribution()}: $reason") }
+    }
+    if problems.is_empty() {
+        problems.push("cross-group policy error: $bulk")
+        for group in groups { problems.push(group.attribution()) }
+    }
+    problems
+}
+
+pub fn document(groups: Vec<Group>, companion: json.Value) -> json.Value {
+    let folded: Vec<str> = []
+    let cleans: bool = false
+    for group in groups {
+        if std.slice.any(group.path.view_of()[1..], { segment => segment.contains(".") }) { folded.push(group.path[0].clone()) }
+        if group.path[0] == CLEANUP && (group.path.len() == 1 || group.path[1].starts_with("worktree")) { cleans = true }
+    }
+    if cleans { folded.push(COMPANION.clone()) }
+    let values: json.Value = .Object([])
+    for group in groups {
+        let path: Vec<str> = if folded.contains(group.path[0]) { group.path.clone() } else { [std.text.join(group.path, ".")] }
+        values = json.put(move values, path, 0, group.value.clone())
+    }
+    if cleans && !json.has(values, COMPANION) { values = json.put(move values, [COMPANION], 0, companion.clone()) }
+    let settings: Vec<json.Entry> = []
+    if values is .Object(entries) {
+        for entry in entries { settings.push(json.field(entry.key, .Object([json.field("locked", .Bool(true)), json.field("value", entry.value.clone())]))) }
+    }
+    .Object([json.field("schemaVersion", .Int(1)), json.field("organization", json.text("iced-t3")), json.field("settings", .Object(settings))])
+}
+
+priv fn refusal(binary: str, groups: Vec<Group>, companion: json.Value) -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { errors.Error } {
+    let finished: process.Finished = selected_runtime.run(binary, ["policy", "check", "/dev/stdin"], .Some(json.canonical(document(groups, companion))))?
+    if finished.ok { return .None }
+    let reason: str = selected_runtime.reason_of(finished.err)
+    .Some(if reason == "" { "t3 policy check exited ${finished.status}" } else { reason })
+}
+
+priv fn section(document: json.Value, key: str) -> json.Value { if json.get(document, key) is .Some(found) { found.to_owned() } else { .Null } }
+
+priv fn single(op: operations.Op) -> Group { Group { path: op.path.clone(), value: op.value.clone(), ops: [op.clone()] } }
+
+priv fn own(mut owners: Vec<Owner>, op: operations.Op) {
+    for i in 0..owners.len() {
+        if owners[i].name == op.path[1] {
+            owners[i].ops.push(op.clone())
+            return
+        }
+    }
+    owners.push(Owner { name: op.path[1].clone(), ops: [op.clone()] })
+}
+
+priv fn is_name(value: json.Value, key: str) -> bool { json.get(value, key) is .Some(found) && found is .Str(text) && !unicode.is_blank(text) }
+
+priv fn is_flag(value: json.Value, key: str) -> bool { !(json.get(value, key) is .Some(found)) || found is .Bool(_) }
+
+priv fn is_text(value: json.Value, key: str) -> bool { !(json.get(value, key) is .Some(found)) || found is .Str(_) }
+
+priv fn is_text_list(value: json.Value) -> bool { value is .List(items) && std.slice.all(items, { item => item is .Str(_) }) }
+
+priv fn check_instance(name: str, instance: json.Value, label: str) fails { errors.Error } {
+    let where_: str = "$label: $PROVIDERS.$name"
+    shape.require(!unicode.is_blank(name) && instance is .Object(_), "$where_: expected a named instance object")?
+    shape.require(is_name(instance, "driver"), "$where_: explicit non-empty driver required")?
+    shape.require(is_flag(instance, "enabled"), "$where_.enabled: expected boolean")?
+    shape.require(is_text(instance, "displayName"), "$where_.displayName: expected string")?
+    if json.get(instance, "environment") is .Some(environment) {
+        let .List(variables) = environment else { fail errors.validation("$where_.environment: expected array") }
+        for i in 0..variables.len() {
+            let at: str = "$where_.environment[$i]"
+            operations.fields(variables[i], at, ["name", "value"], ["sensitive"])?
+            shape.require(
+                is_name(variables[i], "name") && is_text(variables[i], "value") && is_flag(variables[i], "sensitive"),
+                "$at: invalid environment entry",
+            )?
+        }
+    }
+    if json.get(instance, "config") is .Some(config) { check_config(config, "$where_.config")? }
+}
+
+priv fn check_config(config: json.Value, where_: str) fails { errors.Error } {
+    let .Object(entries) = config else { fail errors.validation("$where_: expected an object") }
+    for entry in entries {
+        let at: str = "$where_.${entry.key}"
+        if std.slice.any(TEXT_FIELDS, { name => name == entry.key }) {
+            shape.require(entry.value is .Str(text) && !text.contains("\0"), "$at: expected a string without NUL")?
+            continue
+        }
+        match entry.key {
+            "commandArgs" => shape.require(is_text_list(entry.value), "$at: expected a list of strings")?,
+            "serverUrl" | "apiEndpoint" => shape.require(entry.value is .Str(url) && is_http_url(url), "$at: expected an empty string or valid HTTP(S) URL")?,
+            "customModels" => check_models(entry.value, at)?,
+            "enabled" => shape.require(entry.value is .Bool(_), "$at: expected boolean")?,
+            "autoCompactWindow" => shape.require(
+                is_compact_window(entry.value),
+                "$at: expected an empty string, an integer in $MIN_WINDOW..$MAX_WINDOW (as a digit string without leading zeros or number), or null",
+            )?,
+            _ => {}
+        }
+    }
+}
+
+priv fn is_compact_window(value: json.Value) -> bool {
+    match value {
+        .Null => true,
+        .Int(number) => number >= MIN_WINDOW && number <= MAX_WINDOW,
+        .Str(text) => {
+            if text == "" { return true }
+            if text.starts_with("0") || !std.slice.all(std.bytes.of_str(text), { c => std.text.is_ascii_digit(c) }) { return false }
+            let number: i64 = std.num.parse_i64(text) catch {
+                std.Malformed { .. } => return false,
+                std.Overflow { .. } => return false,
+            }
+            number >= MIN_WINDOW && number <= MAX_WINDOW
+        }
+        _ => false,
+    }
+}
+
+priv fn is_http_url(url: str) -> bool {
+    if url == "" { return true }
+    for c in json.code_points(url) {
+        if unicode.is_space(c) { return false }
+    }
+    let parts: std.text.Pair = std.text.split_once(url, "://") catch { std.NotFound { .. } => return false }
+    let scheme: str = unicode.lower(parts.before)
+    if scheme != "http" && scheme != "https" { return false }
+    let end: u64 = parts.after.len()
+    for i in 0..parts.after.len() {
+        let c: u8 = parts.after.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            end = i
+            break
+        }
+    }
+    let authority: str = parts.after[..end].clone()
+    if authority.contains("@") { return false }
+    let host: str = authority.clone()
+    let port: str = ""
+    if authority.starts_with("[") {
+        let bracketed: std.text.Pair = std.text.split_once(authority, "]") catch { std.NotFound { .. } => return false }
+        host = bracketed.before[1..].clone()
+        if bracketed.after != "" {
+            if !bracketed.after.starts_with(":") { return false }
+            port = bracketed.after[1..].clone()
+        }
+    } else if (try std.text.split_once(authority, ":")).ok() is .Some(pair) {
+        host = pair.before.clone()
+        port = pair.after.clone()
+    }
+    if host == "" || (host.contains("[") || host.contains("]")) { return false }
+    if port == "" { return true }
+    if !std.slice.all(std.bytes.of_str(port), { c => std.text.is_ascii_digit(c) }) { return false }
+    let number: u64 = std.num.parse_u64(port) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    number <= 65535
+}
+
+priv fn check_models(models: json.Value, where_: str) fails { errors.Error } {
+    let .List(items) = models else { fail errors.validation("$where_: expected a list of models") }
+    let seen: Vec<str> = []
+    for item in items {
+        let slug: json.Value = item.clone()
+        if item is .Object(_) {
+            shape.require(is_text(item, "name"), "$where_: invalid model name")?
+            shape.require(!(json.get(item, "capabilities") is .Some(found)) || found is .Object(_), "$where_: invalid capabilities")?
+            slug = section(item, "slug")
+        }
+        let .Str(name) = slug else { fail errors.validation("$where_: expected a non-empty model slug") }
+        shape.require(!unicode.is_blank(name), "$where_: expected a non-empty model slug")?
+        shape.require(!seen.contains(name), "$where_: duplicate model slug")?
+        seen.push(name.clone())
+    }
+}
+
+priv fn check_preference(name: str, value: json.Value, where_: str) fails { errors.Error } {
+    operations.fields(value, where_, ["hiddenModels", "modelOrder"], [])?
+    shape.require(
+        !unicode.is_blank(name) && is_text_list(section(value, "hiddenModels")) && is_text_list(section(value, "modelOrder")),
+        "$where_: invalid model preferences",
+    )?
+}
+
+priv fn check_preferences(op: operations.Op) fails { errors.Error } {
+    let where_: str = op.describe()
+    if op.path.len() == 2 {
+        shape.require(op.strategy == "recordEntry", "$where_: manage $PREFERENCES.<id> with recordEntry")?
+        check_preference(op.path[1], op.value, where_)?
+        return
+    }
+    shape.require(op.path.len() == 1, "$where_: manage $PREFERENCES as a whole or per instance")?
+    if op.value is .Null { return }
+    let .Object(entries) = op.value else { fail errors.validation("$where_: expected a preferences object or null") }
+    for entry in entries { check_preference(entry.key, entry.value, where_)? }
+}
+
+priv fn is_disabled(instance: json.Value) -> bool {
+    if json.get(instance, "enabled") is .Some(own) && own is .Bool(on) && !on { return true }
+    json.get(instance, "config") is .Some(config) && json.get(config, "enabled") is .Some(nested) && nested is .Bool(on) && !on
+}
+
+priv fn is_enabled(instance: json.Value, disabled: Drivers) -> bool {
+    let .Object(_) = instance else { return false }
+    let driver: str = if json.get(instance, "driver") is .Some(found) && found is .Str(name) { name.clone() } else { "" }
+    if disabled.always_disabled.contains(driver) || is_disabled(instance) { return false }
+    if json.get(instance, "enabled") is .Some(own) && own is .Bool(on) { return on }
+    if json.get(instance, "config") is .Some(config) && json.get(config, "enabled") is .Some(nested) && nested is .Bool(on) { return on }
+    !disabled.disabled_by_default.contains(driver)
+}
+
+priv fn selections(path: Vec<str>, value: json.Value) -> Vec<operations.Leaf> {
+    if path[path.len() - 1].ends_with(SELECTION_SUFFIX) { return [operations.Leaf { path: path.clone(), value: value.clone() }] }
+    let out: Vec<operations.Leaf> = []
+    match value {
+        .Object(entries) => {
+            for entry in entries {
+                let below: Vec<str> = path.clone()
+                below.push(entry.key.clone())
+                out.append_move(selections(below, entry.value))
+            }
+        }
+        .List(items) => {
+            for i in 0..items.len() {
+                let below: Vec<str> = path.clone()
+                below.push("$i")
+                out.append_move(selections(below, items[i]))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn check_selections(op: operations.Op, providers: json.Value, generators: json.Value, disabled: Drivers) fails { errors.Error } {
+    let label: str = op.describe()
+    let nested: bool = std.slice.any(op.path.view_of()[..op.path.len() - 1], { segment => segment.ends_with(SELECTION_SUFFIX) })
+    shape.require(!nested, "$label: manage ModelSelection as a whole with atomic strategy")?
+    for selection in selections(op.path, op.value) {
+        let where_: str = "$label: ${std.text.join(selection.path, ".")}"
+        shape.require(op.strategy == "atomic", "$where_: ModelSelection requires atomic strategy")?
+        if selection.value is .Null { continue }
+        operations.fields(selection.value, where_, ["instanceId", "model"], ["options"])?
+        shape.require(is_name(selection.value, "instanceId") && is_name(selection.value, "model"), "$where_: expected non-empty instanceId and model")?
+        let name: str = shape.text(selection.value, "instanceId", where_)?
+        check_options(selection.value, where_)?
+        let generates: bool = selection.path[selection.path.len() - 1] != PROVIDER_ONLY_SELECTION
+        let provided: bool = json.has(providers, name)
+        shape.require(provided || (generates && json.has(generators, name)) || op.external, "$where_: undeclared instanceId $name")?
+        if provided {
+            let instance: json.Value = section(providers, name)
+            let driver: str = if json.get(instance, "driver") is .Some(found) && found is .Str(text) { text.clone() } else { "" }
+            shape.require(
+                is_enabled(instance, disabled),
+                "$where_: disabled instanceId $name (driver '$driver' requires explicit enabled=true if not enabled by default)",
+            )?
+        }
+        shape.require(!(generates && is_disabled(section(generators, name))), "$where_: disabled instanceId $name")?
+    }
+}
+
+priv fn check_options(selection: json.Value, where_: str) fails { errors.Error } {
+    let .Some(found) = json.get(selection, "options") else { return }
+    let .List(options) = found else { fail errors.validation("$where_: options must be an array") }
+    let seen: Vec<str> = []
+    for option in options {
+        operations.fields(option, where_, ["id", "value"], [])?
+        let scalar: bool = json.get(option, "value") is .Some(value) && !(value is .Null) && !(value is .List(_)) && !(value is .Object(_))
+        shape.require(is_name(option, "id") && scalar, "$where_: invalid model option id or value")?
+        let id: str = shape.text(option, "id", where_)?
+        shape.require(!seen.contains(id), "$where_: duplicate option id")?
+        seen.push(id)
+    }
+}

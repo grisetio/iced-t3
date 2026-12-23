@@ -1,0 +1,40 @@
+namespace theme_files
+
+const SUFFIX: str = ".json"
+
+pub struct File {
+    pub id: str
+    pub data: Vec<u8>
+    pub document: Option<json.Value>
+    pub images: Vec<str>
+}
+
+pub fn list(root: std.os.DirFd, dir: str, extensions: Vec<str>) -> Vec<File> needs { std.os.Libc } fails { errors.Error } {
+    let names: Vec<str> = sys_posix.list_names(root, dir)?
+    let out: Vec<File> = []
+    for name in names {
+        if !name.ends_with(SUFFIX) { continue }
+        let id: str = name[..name.len() - SUFFIX.len()].clone()
+        let path: str = "$dir/$name"
+        let .Some(data) = sys_posix.read_file(root, path)? else { continue }
+        let document: Option<json.Value> = (try json.parse(data, path)).ok()
+        if !(document is .Some(parsed) && parsed is .Object(_)) || (try manifest.check_theme_id(id, path)).err() is .Some(_) { document = .None }
+        let images: Vec<str> = [extension.clone() for extension in extensions if names.contains("$id.$extension")]
+        out.push(File { id, data, document, images })
+    }
+    out
+}
+
+pub fn is_clean(file: File, rules: secrets.Rules) -> bool { file.document is .Some(document) && secrets.find_plaintext(rules, ["themes", file.id.clone()], document) is .None }
+
+pub fn summary(file: File, rules: secrets.Rules) -> json.Value {
+    let entries: Vec<json.Entry> = [json.field("backgrounds", json.texts(file.images))]
+    if file.document is .Some(document) && is_clean(file, rules) {
+        for key in ["name", "appearance"] {
+            if json.get(document, key) is .Some(value) { entries.push(json.field(key, value.to_owned())) }
+        }
+    } else {
+        entries.push(json.field("valid", .Bool(false)))
+    }
+    .Object(entries)
+}

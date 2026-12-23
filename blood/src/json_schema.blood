@@ -1,0 +1,173 @@
+namespace json_schema
+
+const KEYWORDS: [str; 32] = [
+    "$$schema",
+    "$$defs",
+    "$$id",
+    "$$ref",
+    "title",
+    "description",
+    "type",
+    "const",
+    "enum",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "properties",
+    "required",
+    "propertyNames",
+    "patternProperties",
+    "additionalProperties",
+    "minProperties",
+    "maxProperties",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "minimum",
+    "maximum",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+]
+const DEFINITION_PREFIX: str = "#/$$defs/"
+
+pub fn accepts(schema: json.Value, value: json.Value, raw: bool) -> bool fails { errors.Error } {
+    let .Some(definitions) = json.get(schema, "$$defs") else { fail malformed() }
+    let .Some(entry) = json.get(definitions, "rawManifest") else { fail errors.general("expected a manifest schema with $$defs.rawManifest") }
+    if raw { matches(definitions, entry, value)? } else { matches(definitions, schema, value)? }
+}
+
+priv fn malformed() -> errors.Error { errors.general("malformed manifest schema") }
+
+priv fn matches(definitions: json.Value, rule: json.Value, value: json.Value) -> bool fails { errors.Error } {
+    if rule is .Bool(verdict) { return verdict }
+    let .Object(entries) = rule else { fail malformed() }
+    for entry in entries {
+        if !std.slice.any(KEYWORDS, { word => word == entry.key }) { fail errors.general("unsupported manifest schema rule") }
+    }
+    if json.get(rule, "$$ref") is .Some(reference) {
+        let .Str(name) = reference else { fail malformed() }
+        let .Some(target) = json.get(definitions, std.text.strip_prefix(name, DEFINITION_PREFIX) ?? "") else { fail errors.general("unknown schema reference") }
+        if !matches(definitions, target, value)? { return false }
+    }
+    if json.get(rule, "type") is .Some(kind) && !has_type(kind, value)? { return false }
+    if json.get(rule, "const") is .Some(wanted) && !json.equal(wanted, value) { return false }
+    if json.has(rule, "enum") && !std.slice.any(children(rule, "enum")?, { choice => json.equal(choice, value) }) { return false }
+    if count_matches(definitions, rule, "allOf", value)? != children(rule, "allOf")?.len() { return false }
+    if json.has(rule, "anyOf") && count_matches(definitions, rule, "anyOf", value)? == 0 { return false }
+    if json.has(rule, "oneOf") && count_matches(definitions, rule, "oneOf", value)? != 1 { return false }
+    if json.get(rule, "not") is .Some(refused) && matches(definitions, refused, value)? { return false }
+    if json.get(rule, "if") is .Some(condition) {
+        let branch: str = if matches(definitions, condition, value)? { "then" } else { "else" }
+        if !follows(definitions, rule, branch, value)? { return false }
+    }
+    match value {
+        .Object(_) => object_matches(definitions, rule, value)?,
+        .List(items) => {
+            if !within(rule, "minItems", "maxItems", items.len())? { return false }
+            if json.get(rule, "uniqueItems") is .Some(unique) && unique is .Bool(on) && on && !are_unique(items) { return false }
+            for item in items {
+                if !follows(definitions, rule, "items", item)? { return false }
+            }
+            true
+        }
+        .Str(text) => {
+            if !within(rule, "minLength", "maxLength", json.code_points(text).len())? { return false }
+            let .Some(expression) = json.get(rule, "pattern") else { return true }
+            let .Str(source) = expression else { fail malformed() }
+            pattern.finds(source, text)?
+        }
+        .Int(number) => {
+            let least: Option<i64> = limit(rule, "minimum")?
+            let most: Option<i64> = limit(rule, "maximum")?
+            !(least is .Some(low) && number < low) && !(most is .Some(high) && number > high)
+        }
+        _ => true,
+    }
+}
+
+priv fn object_matches(definitions: json.Value, rule: json.Value, value: json.Value) -> bool fails { errors.Error } {
+    let .Object(entries) = value else { return false }
+    if !within(rule, "minProperties", "maxProperties", entries.len())? { return false }
+    for key in children(rule, "required")?.view_of() {
+        let .Str(name) = key else { fail malformed() }
+        if !json.has(value, name) { return false }
+    }
+    for entry in entries {
+        if !follows(definitions, rule, "propertyNames", json.text(entry.key))? { return false }
+        let covered: bool = false
+        if json.get(rule, "patternProperties") is .Some(patterns) {
+            let .Object(listed) = patterns else { fail malformed() }
+            for expression in listed {
+                if !pattern.finds(expression.key, entry.key)? { continue }
+                covered = true
+                if !matches(definitions, expression.value, entry.value)? { return false }
+            }
+        }
+        if json.get(rule, "properties") is .Some(properties) && json.get(properties, entry.key) is .Some(known) {
+            covered = true
+            if !matches(definitions, known, entry.value)? { return false }
+        }
+        if !covered && !follows(definitions, rule, "additionalProperties", entry.value)? { return false }
+    }
+    true
+}
+
+priv fn follows(definitions: json.Value, rule: json.Value, key: str, value: json.Value) -> bool fails { errors.Error } {
+    let .Some(child) = json.get(rule, key) else { return true }
+    matches(definitions, child, value)?
+}
+
+priv fn children(rule: json.Value, key: str) -> Vec<json.Value> fails { errors.Error } {
+    let .Some(found) = json.get(rule, key) else { return [] }
+    let .List(items) = found else { fail malformed() }
+    items.clone()
+}
+
+priv fn count_matches(definitions: json.Value, rule: json.Value, key: str, value: json.Value) -> u64 fails { errors.Error } {
+    let total: u64 = 0
+    for child in children(rule, key)?.view_of() {
+        if matches(definitions, child, value)? { total += 1 }
+    }
+    total
+}
+
+priv fn has_type(kind: json.Value, value: json.Value) -> bool fails { errors.Error } {
+    let .Str(name) = kind else { fail malformed() }
+    match name {
+        "object" => value is .Object(_),
+        "array" => value is .List(_),
+        "string" => value is .Str(_),
+        "boolean" => value is .Bool(_),
+        "null" => value is .Null,
+        "integer" => value is .Int(_) || value is .BigInt(_),
+        "number" => value is .Int(_) || value is .BigInt(_) || value is .Float(_),
+        _ => fail malformed(),
+    }
+}
+
+priv fn limit(rule: json.Value, key: str) -> Option<i64> fails { errors.Error } {
+    let .Some(found) = json.get(rule, key) else { return .None }
+    let .Int(bound) = found else { fail malformed() }
+    .Some(bound)
+}
+
+priv fn within(rule: json.Value, least: str, most: str, size: u64) -> bool fails { errors.Error } {
+    let low: i64 = limit(rule, least)? ?? 0
+    let high: i64 = limit(rule, most)? ?? size.to_i64()
+    size.to_i64() >= low && size.to_i64() <= high
+}
+
+priv fn are_unique(items: Vec<json.Value>) -> bool {
+    let seen: Vec<str> = [json.canonical(item) for item in items]
+    seen.sort()
+    for i in 1..seen.len() {
+        if seen[i - 1] == seen[i] { return false }
+    }
+    true
+}

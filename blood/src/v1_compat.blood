@@ -111,7 +111,7 @@ priv fn with_default(move value: json.Value, key: str, fallback: str) -> json.Va
     json.put(move value, [key.clone()], 0, json.text(fallback))
 }
 
-priv fn nullable_paths(document: json.Value) -> json.Value fails { errors.Error } {
+pub fn nullable_paths(document: json.Value) -> json.Value fails { errors.Error } {
     let paths: Vec<json.Value> = []
     for entry in shape.object(document, "defaults", "manifest")?.view_of() {
         if !shape.flag(entry.value, "hasDefault", "defaults", false)? { continue }

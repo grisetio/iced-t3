@@ -1,0 +1,80 @@
+namespace flags
+
+pub struct Grammar {
+    pub place: str
+    pub valued: Vec<str>
+    pub switches: Vec<str> = []
+    pub operands: u64 = 0
+}
+
+pub struct Choice {
+    pub name: str
+    pub value: str
+}
+
+pub struct Parsed {
+    pub choices: Vec<Choice>
+    pub operands: Vec<str>
+    pub help: bool
+}
+
+pub fn parse(args: [std.bytes.Bytes], grammar: Grammar) -> Parsed fails { errors.Error } {
+    let parsed: Parsed = Parsed { choices: [], operands: [], help: false }
+    let at: u64 = 0
+    let closed: bool = false
+    while at < args.len() {
+        let word: str = args[at].to_str() catch { std.Malformed { .. } => fail refused(grammar, "arguments must be valid UTF-8") }
+        at += 1
+        if !closed && (word == "-h" || word == "--help") {
+            parsed.help = true
+            return parsed
+        }
+        if !closed && word == "--" {
+            closed = true
+            continue
+        }
+        if closed || !word.starts_with("-") || word == "-" {
+            if parsed.operands.len() == grammar.operands { fail refused(grammar, "unrecognized arguments: $word") }
+            parsed.operands.push(word)
+            continue
+        }
+        if grammar.switches.contains(word) {
+            parsed.choices.push(Choice { name: word, value: "" })
+            continue
+        }
+        let name: str = word.clone()
+        let value: Option<str> = .None
+        if (try std.text.split_once(word, "=")).ok() is .Some(pair) {
+            name = pair.before.clone()
+            value = .Some(pair.after.clone())
+        }
+        if !grammar.valued.contains(name) { fail refused(grammar, "unrecognized arguments: $name") }
+        if value is .None && at < args.len() {
+            let next: str = args[at].to_str() catch { std.Malformed { .. } => fail refused(grammar, "arguments must be valid UTF-8") }
+            if !next.starts_with("-") || next == "-" {
+                value = .Some(next)
+                at += 1
+            }
+        }
+        let .Some(found) = value else { fail refused(grammar, "argument $name: expected one argument") }
+        parsed.choices.push(Choice { name, value: found })
+    }
+    parsed
+}
+
+pub fn Parsed.has(parsed: Parsed, name: str) -> bool { std.slice.any(parsed.choices, { choice => choice.name == name }) }
+
+pub fn Parsed.value(parsed: Parsed, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for choice in parsed.choices {
+        if choice.name == name { found = .Some(choice.value.clone()) }
+    }
+    found
+}
+
+pub fn Parsed.required(parsed: Parsed, grammar: Grammar, name: str) -> str fails { errors.Error } {
+    let .Some(found) = parsed.value(name) else { fail refused(grammar, "the following arguments are required: $name") }
+    found
+}
+
+pub fn refused(grammar: Grammar, reason: str) -> errors.Error { errors.usage("${grammar.place}: error: $reason") }

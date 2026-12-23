@@ -27,6 +27,7 @@ pub extern service Proc {
     fn execvp(file: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execvp";
     fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
     fn gethostname(mut name: [u8]) -> i32 fails { std.os.Errno } = "gethostname";
+    fn unsetenv(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unsetenv";
 }
 
 @derive(Copy)
@@ -304,6 +305,15 @@ pub fn inspect_lock(path: str) -> LockState needs { std.os.Libc, Proc } {
         Proc.kill(pid.to_i32(), 0)?
         .Active
     } catch { std.os.Errno { code } => if code == std.os.ESRCH { .Stale } else { .Active } }
+}
+
+pub fn unset_variable(name: str) needs { Proc } fails { errors.Error } {
+    provide { std.mem.Arena } {
+        try { let _ = Proc.unsetenv(std.ffi.CStr.from_bytes(std.bytes.of_str(name))?)? } catch {
+            std.Malformed { .. } => fail errors.general("cannot unset $name"),
+            std.os.Errno { .. } => fail errors.general("cannot unset $name"),
+        }
+    }
 }
 
 pub fn exec_program(command: Vec<std.bytes.Bytes>) needs { Proc } fails { errors.Error } {

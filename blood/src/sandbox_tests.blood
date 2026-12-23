@@ -1,0 +1,237 @@
+namespace sandbox
+
+pub const RUNTIME: str = "9.8.7"
+const T3: str = r##"#!/bin/sh
+[ "$NO_COLOR" = 1 ] && [ -d "$HOME" ] && [ -d "$XDG_CONFIG_HOME" ] && [ -d "$XDG_DATA_HOME" ] && [ -z "$PRIVATE" ] || exit 9
+body=
+case "$1 $2" in
+  "--version ") echo "t3 v9.8.7" ;;
+  "policy settings")
+    echo 'autoArchive = false'
+    echo 'locale = (no default)'
+    echo 'favorites = []'
+    echo 'nap = null'
+    echo 'defaultTheme = (no default)'
+    echo 'defaultModelSelection = (no default)'
+    echo 'providerInstances = {}'
+    echo 'providerModelPreferences = {}'
+    echo 'backgroundActivity.enabled = true'
+    echo 'backgroundActivity.limit = null'
+    echo 'panel.size = 3'
+    echo 'panel.side = "left"'
+    echo 'storageCleanup.worktreeAgeDays = 30'
+    echo 'worktreeCleanup.enabled = false'
+    ;;
+  "policy check")
+    while IFS= read -r line; do body="$body$line"; done
+    body="$body$line"
+    case "$body" in
+      *refused*)
+        echo 'ManagedPolicyFileError: "refused" is not allowed' >&2
+        echo '    at check (policy.js:1:1)' >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  "theme set")
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in *broken*)
+        echo 'ThemeFileInvalidError: this theme is broken' >&2
+        exit 1
+        ;;
+      esac
+    done < "$3"
+    ;;
+  *) exit 64 ;;
+esac
+"##
+const NODE: str = r##"#!/bin/sh
+[ "$2" = batch ] || exit 64
+IFS= read -r asked
+printf '%s' "$asked" > "$1.asked"
+IFS= read -r reply < "$1"
+printf '%s\n' "$reply"
+case "$reply" in '{"ok":false'*) exit 1 ;; esac
+"##
+pub const FACTS: str = r##"{
+  "schemaVersion": 1, "runtimeVersion": "9.8.7", "sourceTag": "v9.8.7",
+  "capabilities": {"pr58867Markers": ["clientSettingsUpdated", "SparseClientSettings"], "serverClientSettingsSync": false},
+  "clientSettings": {
+    "confirmThreadDelete": {"default": true, "type": "boolean", "reach": "desktop-only"},
+    "diffLayout": {"default": "stacked", "type": "enum", "enum": ["stacked", "split"], "reach": "desktop-only"},
+    "favorites": {"default": [], "type": "array", "reach": "desktop-only", "shadowedBy": "serverSettings.favorites"},
+    "fontSizeCode": {"default": 12, "type": "integer", "min": 8, "max": 32, "reach": "desktop-only"},
+    "glass": {"default": {"tint": "none", "blur": 4}, "type": "object", "reach": "desktop-only"},
+    "oldToggle": {"default": false, "type": "boolean", "reach": "desktop-only", "deprecated": true}
+  },
+  "desktopSettings": {
+    "autoUpdate": {"default": true, "type": "boolean"},
+    "customFrontend": {"default": null, "type": "object|null"},
+    "mainWindowBounds": {"default": null, "type": "object|null", "bookkeeping": true}
+  },
+  "keybindings": {
+    "commands": ["sidebar.toggle", "thread.new"], "dynamicCommandPattern": "script.<id>.run",
+    "scriptIdPattern": "^[a-z0-9][a-z0-9-]*$", "maxScriptIdLength": 24
+  },
+  "providers": {"alwaysDisabledDrivers": ["grok"], "defaultDisabledDrivers": ["cursor"]},
+  "sidebarRowLayout": {"itemIds": ["title", "time"], "maxSpacers": 4, "defaultLayout": {"lines": [["title"]]}},
+  "themes": {
+    "builtInIds": ["nord"], "reservedIds": ["light", "nord"], "colorRoles": ["accent", "canvas"],
+    "backgroundExtensions": ["webp", "png", "jpg", "jpeg"], "cssHooks": [{"selector": ".sidebar", "styles": "the sidebar"}],
+    "maxThemes": 32, "maxFileBytes": 616384, "maxTotalBytes": 2097152, "maxCssLength": 40, "maxBackgroundBytes": 16777216
+  }
+}"##
+const TARGETS: str = r##"{
+  "serverSettings": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600", "consumer": "server", "persistence": "sparse"},
+  "desktopSettings": {"relativePath": "desktop-settings.json", "format": "json-object", "permissions": "0600", "consumer": "desktop", "persistence": "sparse", "deferLocks": ["@BASE@/SingletonLock"]},
+  "clientSettings": {"relativePath": "client-settings.json", "format": "json-object", "permissions": "0600", "consumer": "desktop", "persistence": "dense", "deferLocks": ["@BASE@/SingletonLock"]},
+  "keybindings": {"relativePath": "keybindings.json", "format": "json-array", "permissions": "0644"},
+  "themes": {"relativePath": "themes", "format": "theme-files", "permissions": "0644", "dirPermissions": "0755", "themeBackgroundPrecedence": ["webp", "png", "jpg", "jpeg"]}
+}"##
+
+pub fn words(line: str) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    if line == "" { return out }
+    for word in line.split(" ") {
+        let raw: Vec<u8> = []
+        raw.push_str(word)
+        out.push(std.bytes.Bytes.from_vec(move raw))
+    }
+    out
+}
+
+pub fn put(path: str, text: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.os.mkdir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+pub fn put_bytes(path: str, data: Vec<u8>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.os.mkdir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write(path, data)?
+}
+
+pub fn script(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all(std.path.parent(path) ?? ".")?
+    let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o755)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755)?
+    std.os.write_all(fd, std.bytes.of_str(text))?
+}
+
+pub fn text_of(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "absent",
+        std.Malformed { .. } => "binary",
+    }
+}
+
+pub fn mention(text: str, wanted: str) -> str { if text.contains(wanted) { wanted.clone() } else { text.clone() } }
+
+pub fn parsed(text: str) -> json.Value { json.parse(std.bytes.of_str(text), "test") catch { errors.Error { .. } => .Null } }
+
+pub fn at(root: json.Value, path: str) -> str {
+    let node: json.Value = root.clone()
+    for key in path.split("/") {
+        let next: Option<json.Value> = .None
+        if node is .List(items) {
+            let index: u64 = std.num.parse_u64(key) catch {
+                std.Malformed { .. } => return "absent",
+                std.Overflow { .. } => return "absent",
+            }
+            if index < items.len() { next = .Some(items[index].clone()) }
+        } else if json.get(node, key) is .Some(found) {
+            next = .Some(found.to_owned())
+        }
+        let .Some(found) = next else { return "absent" }
+        node = found
+    }
+    json.canonical(node)
+}
+
+pub fn install(base: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    script("$base/bin/t3", T3)?
+    script("$base/bin/node", NODE)?
+    std.os.mkdir_all("$base/tmp")?
+    put("$base/facts.json", FACTS)?
+    put("$base/codec.mjs", r#"{"ok":true,"results":[]}"#)?
+}
+
+pub fn answer(base: str, answers: Vec<Vec<str>>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let results: Vec<json.Value> = []
+    for messages in answers { results.push(.Object([json.field("ok", .Bool(messages.is_empty())), json.field("errors", json.texts(messages))])) }
+    let ok: bool = std.slice.all(answers, { messages => messages.is_empty() })
+    put("$base/codec.mjs", "{\"ok\":$ok,\"results\":${json.canonical(.List(results))}}\n")?
+}
+
+pub fn asked(base: str) -> json.Value needs { std.sys.Fs } { parsed(text_of("$base/codec.mjs.asked")) }
+
+pub fn environment(base: str, extra: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", "$base/bin"), ("TMPDIR", "$base/tmp"), ("PRIVATE", "yes")])?
+    for pair in extra { map = std.sys.EnvMap.set(move map, pair.0, pair.1)? }
+    map
+}
+
+pub fn raw(base: str, version: i64, operations: Vec<str>, themes: str) -> str {
+    let old: str = TARGETS.replace("@BASE@", base)
+    let targets: json.Value = parsed(old)
+    if version == 1 {
+        for name in ["serverSettings", "desktopSettings", "clientSettings", "keybindings", "themes"] {
+            for key in ["consumer", "persistence", "deferLocks", "themeBackgroundPrecedence"] {
+                targets = json.drop_key(move targets, [name.clone(), key.clone()], 0)
+            }
+        }
+    }
+    "{\"schemaVersion\":$version,\"targets\":${json.canonical(targets)},\"operations\":[${std.text.join(operations, ",")}],\"themes\":{$themes},\"migrations\":[]}"
+}
+
+pub fn op(target: str, path: str, mode: str, strategy: str, value: str) -> str {
+    let retire: str = match strategy {
+        "setMembers" | "keybindingRules" => "removeOwnedMembers",
+        "recordEntry" => "removeEntryIfOwned",
+        _ => "removeKey",
+    }
+    let segments: Vec<str> = if path == "" { [] } else { [part.clone() for part in path.split("/")] }
+    let place: str = if strategy == "leaves" || strategy == "setMembers" { strategy } else { mode }
+    let source: str = "programs.t3.${if target == "serverSettings" { "settings" } else { target }}.$place${if segments.is_empty() { "" } else { "." }}${std.text.join(segments, ".")}"
+    r#"{"id":"@T@.@P@","target":"@T@","path":@PATH@,"mode":"@M@","strategy":"@S@","value":@V@,"retire":"@R@","source":"@SOURCE@"}"#
+        .replace("@T@", target)
+        .replace("@P@", std.text.join(segments, "."))
+        .replace("@PATH@", json.canonical(json.texts(segments)))
+        .replace("@M@", mode)
+        .replace("@S@", strategy)
+        .replace("@R@", if mode == "seedOnce" { "none" } else { retire })
+        .replace("@SOURCE@", source)
+        .replace("@V@", value)
+}
+
+pub fn hash(text: str) -> str { sys_posix.sha256_hex(std.bytes.of_str(text)) }
+
+pub fn theme(base: str, id: str, body: str, extra: str) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    put("$base/source/$id.json", body)?
+    "\"$id\":{\"sourcePath\":\"$base/source/$id.json\",\"contentHash\":\"sha256:${hash(body)}\"$extra}"
+}
+
+pub fn image(base: str, name: str, data: Vec<u8>) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    put_bytes("$base/source/$name", data)?
+    let digest: str = sys_posix.sha256_hex(data)
+    let extension: str = std.path.extension(name) ?? ""
+    ",\"background\":{\"sourcePath\":\"$base/source/$name\",\"contentHash\":\"sha256:$digest\",\"extension\":\"${extension.replace(".", "")}\"}"
+}
+
+pub fn png(tail: str) -> Vec<u8> {
+    let data: Vec<u8> = [0x89, 'P', 'N', 'G', 13, 10, 0x1a, 10]
+    data.push_str(tail)
+    data
+}
+
+pub const SEA: str = r##"{"name":"Sea","appearance":"dark","canvas":"#012","accent":"#345"}"##
+
+pub fn compile(base: str, operations: Vec<str>, themes: str) -> str needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+} fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    put("$base/raw.json", raw(base, 2, operations, themes))?
+    let line: str = "compile --t3-bin $base/bin/t3 --manifest $base/raw.json --output $base/manifest.json --facts $base/facts.json --check-theme-files"
+    provide { std.sys.Env.Fixed(environment(base, [])?) } { oracle.run(words(line)).err }
+}

@@ -1,0 +1,54 @@
+namespace nix_format
+
+priv fn rendered(text: str) -> str fails { errors.Error } { value(json.parse(std.bytes.of_str(text), "sample")?, 0, false)? }
+
+test "strings and names keep their meaning in Nix" {
+    assert string("a\"b\\c\n$${x}$$y")? == r##""a\"b\\c\n\${x}$y""##
+    assert string("é ✓")? == "\"é ✓\""
+    for sample in [("in", "\"in\""), ("github.com", "\"github.com\""), ("foo-bar'", "foo-bar'"), ("1abc", "\"1abc\""), ("", "\"\"")] {
+        assert name(sample.0)? == sample.1
+    }
+    assert path(["programs", "a.b", "or"])? == r##"programs."a.b"."or""##
+}
+
+test "numbers and containers render as faithful literals" {
+    for sample in [
+        ("[-1, -2.5]", "[\n  (-1)\n  (-2.5)\n]"),
+        ("1e-07", "1.0e-07"),
+        ("1.0", "1.0"),
+        ("-9223372036854775808", "(-9223372036854775807 - 1)"),
+        ("[]", "[ ]"),
+        ("{}", "{ }"),
+        (r##"{"b": null, "a": [true]}"##, "{\n  a = [\n    true\n  ];\n  b = null;\n}"),
+    ] { assert rendered(sample.0)? == sample.1 }
+}
+
+test "values without a Nix literal are refused without echoing them" {
+    for sample in [r##""a\u0000SENTINEL""##, r##""\ud800SENTINEL""##, "5e-324", "9223372036854775808"] {
+        let failure: Option<errors.Error> = (try rendered(sample)).err()
+        assert failure is .Some(error) && error.detail.contains("--format json") && !error.detail.contains("SENTINEL")
+    }
+}
+
+test "file locations become path expressions" {
+    for sample in [
+        ("out/a.json", "./out/a.json"),
+        ("./out//a.json", "./out/a.json"),
+        ("../x/a.json", "./../x/a.json"),
+        ("/abs/a.json", "/abs/a.json"),
+        ("my dir/a.json", "./. + \"/my dir/a.json\""),
+        ("/my dir/a.json", "/. + \"/my dir/a.json\""),
+    ] { assert location(sample.0)? == sample.1 }
+}
+
+test "comments cannot end early and empty documents stay valid" {
+    assert comment("a\nb \"c\" é") == r##"# a\nb "c" \u00e9"##
+    assert comment("") == "#"
+    assert document(["one"], [.Listing { path: ["x"], groups: [] }])? == "# one\n{ }\n"
+    let body: Vec<Entry> = [
+        .Assign { path: ["a", "b"], value: .Int(1), comments: ["why"] },
+        .Listing { path: ["c"], groups: [Group { comments: ["first"], items: [.Int(-1)] }] },
+        .Note(["tail"]),
+    ]
+    assert document([], body)? == "{\n  # why\n  a.b = 1;\n  c = [\n    # first\n    (-1)\n  ];\n  # tail\n}\n"
+}

@@ -33,6 +33,20 @@ pub fn strip(s: str) -> str {
     kept.to_owned()
 }
 
+pub fn quoted(s: str) -> str {
+    let out: str = "'"
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || c == '\'' || c == '\\' {
+            out.push("\\x")
+            out.push_hex_u64(c.to_u64(), 2)
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push("'")
+    out
+}
+
 pub fn collapse_spaces(s: str) -> str {
     let out: str = ""
     let pending: bool = false
