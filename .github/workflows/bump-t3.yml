@@ -26,6 +26,9 @@ jobs:
     outputs:
       changed: ${{ steps.bump.outputs.changed }}
       new_tag: ${{ steps.bump.outputs.new_tag }}
+      hold: ${{ steps.hold.outputs.hold }}
+      hold_reason: ${{ steps.hold.outputs.hold_reason }}
+      branch: ${{ steps.hold.outputs.branch }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -33,53 +36,214 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Bump upstream release pin
-        id: bump
+      - name: Probe upstream release metadata
+        id: probe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          tag_args=()
+          set -euo pipefail
+          repo="$(jq -r '.repo' releases/upstream.json)"
+          current_tag="$(jq -r '.tag' releases/upstream.json)"
+          current_published="$(jq -r '.publishedAt // ""' releases/upstream.json)"
+
+          tag_pattern='^[vV]?[0-9A-Za-z][0-9A-Za-z.+_-]*$'
           if [ -n "$INPUT_TAG" ]; then
-            tag_pattern='^[vV]?[0-9A-Za-z][0-9A-Za-z.+_-]*$'
             if ! [[ "$INPUT_TAG" =~ $tag_pattern ]]; then
               echo "refusing unsafe tag input: it must match ${tag_pattern}" >&2
               exit 1
             fi
-            tag_args=(--tag "$INPUT_TAG")
+            api_url="https://api.github.com/repos/${repo}/releases/tags/${INPUT_TAG}"
+          else
+            api_url="https://api.github.com/repos/${repo}/releases/latest"
           fi
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "$tmpdir"' EXIT
-          python3 scripts/t3_bump.py "${tag_args[@]}" --output "$tmpdir/candidate.json"
-          if cmp -s "$tmpdir/candidate.json" releases/upstream.json; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+
+          curl_api() {
+            local url="$1"
+            {
+              printf 'header = "Accept: application/vnd.github+json"\n'
+              printf 'header = "User-Agent: iced-t3-bump"\n'
+              printf 'header = "X-GitHub-Api-Version: 2022-11-28"\n'
+              if [ -n "${GITHUB_TOKEN:-}" ]; then
+                printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN"
+              fi
+            } | curl -q --proto =https --fail --silent --show-error --max-redirs 0 --config - "$url"
+          }
+
+          release_json="$(curl_api "$api_url")"
+          candidate_tag="$(printf '%s' "$release_json" | jq -r '.tag_name // ""')"
+          candidate_published="$(printf '%s' "$release_json" | jq -r '.published_at // ""')"
+          if ! [[ "$candidate_tag" =~ $tag_pattern ]]; then
+            echo "refusing unsafe upstream release tag: ${candidate_tag}" >&2
+            exit 1
+          fi
+
+          if [ "$candidate_tag" = "$current_tag" ] && [ "$candidate_published" = "$current_published" ]; then
+            echo "needs_bump=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
           if [ "$EVENT_NAME" = "schedule" ]; then
             main_sha="$(git rev-parse HEAD)"
-            verdict="$(python3 -I scripts/t3_bump_ci.py dedupe \
-              --repository "$GITHUB_REPOSITORY" \
-              --main-sha "$main_sha" \
-              --candidate "$tmpdir/candidate.json")"
-            if [ "$verdict" = "duplicate" ]; then
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
+            owner="${GITHUB_REPOSITORY%%/*}"
+            for branch in chore/bump-t3 chore/bump-t3-held; do
+              pulls="$(curl_api "https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${owner}:${branch}&base=main" || echo '[]')"
+              matched="$(printf '%s' "$pulls" | jq -r --arg branch "$branch" '
+                .[]
+                | select(.head.ref == $branch and .base.ref == "main")
+                | select(
+                    ($branch == "chore/bump-t3-held" and (.auto_merge == null))
+                    or ($branch == "chore/bump-t3" and ((.auto_merge.merge_method // "" | ascii_downcase) == "squash"))
+                  )
+                | .head.sha
+              ')"
+              for head_sha in $matched; do
+                parents="$(curl_api "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/${head_sha}" | jq -r '[.parents[].sha] | join(",")' || true)"
+                if [ "$parents" != "$main_sha" ]; then
+                  continue
+                fi
+                pin_tag="$(curl_api "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/releases/upstream.json?ref=${head_sha}" | jq -r '.content // ""' | tr -d '\n' | base64 -d | jq -r '.tag // ""' || true)"
+                if [ "$pin_tag" = "$candidate_tag" ]; then
+                  echo "needs_bump=false" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              done
+            done
           fi
-          python3 scripts/t3_bump.py --verify-downloads "${tag_args[@]}" --output releases/upstream.json
+
+          {
+            echo "needs_bump=true"
+            echo "candidate_tag=${candidate_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix
+        if: steps.probe.outputs.needs_bump == 'true'
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+
+      - name: Bump upstream release pin and verify downloads
+        id: bump
+        if: steps.probe.outputs.needs_bump == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          if [ -n "$INPUT_TAG" ]; then
+            tag_args=(--tag "$INPUT_TAG")
+          fi
+          nix run .#t3-bump -- \
+            --verify-downloads \
+            --github-token-env GITHUB_TOKEN \
+            "${tag_args[@]}" \
+            --output releases/upstream.json
           if git diff --quiet -- releases/upstream.json; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 -I scripts/t3_bump_ci.py write-output \
-            --pin releases/upstream.json \
-            --github-output "$GITHUB_OUTPUT"
+          new_tag="$(jq -r '.tag // ""' releases/upstream.json)"
+          tag_pattern='^[vV]?[0-9A-Za-z][0-9A-Za-z.+_-]*$'
+          if ! [[ "$new_tag" =~ $tag_pattern ]]; then
+            echo "refusing unsafe release tag in pin: ${new_tag}" >&2
+            exit 1
+          fi
+          {
+            echo "changed=true"
+            echo "new_tag=${new_tag}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Install Nix
+      - name: Regenerate catalog facts and codec pack
         if: steps.bump.outputs.changed == 'true'
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        env:
+          NEW_TAG: ${{ steps.bump.outputs.new_tag }}
+        run: |
+          set -euo pipefail
+          cp releases/upstream.facts.json "$RUNNER_TEMP/base-facts.json"
+          repo="$(jq -r '.repo' releases/upstream.json)"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          src_dir="$tmpdir/t3code"
+          git clone --depth 1 --branch "$NEW_TAG" "https://github.com/${repo}.git" "$src_dir"
+          pinned_commit="$(git -C "$src_dir" rev-parse HEAD)"
+          git -C "$src_dir" checkout --detach "$pinned_commit"
+
+          deps_dir="$tmpdir/deps"
+          mkdir -p "$deps_dir"
+          cp tools/catalog-extractor/package.json "$deps_dir/package.json"
+          nix shell --inputs-from . nixpkgs#nodejs_26 --command \
+            npm --prefix "$deps_dir" install --no-audit --no-fund --omit=dev
+
+          nix develop --command node tools/catalog-extractor/extract.mjs \
+            --source-dir "$src_dir" \
+            --deps-dir "$deps_dir" \
+            --upstream-json releases/upstream.json \
+            --facts-out releases/upstream.facts.json \
+            --codec-out releases/upstream.codec.mjs
+
+          nix develop --command node tools/catalog-extractor/extract.mjs \
+            --source-dir "$src_dir" \
+            --deps-dir "$deps_dir" \
+            --upstream-json releases/upstream.json \
+            --facts-out "$tmpdir/check-facts.json" \
+            --codec-out "$tmpdir/check-codec.mjs"
+
+          cmp -s releases/upstream.facts.json "$tmpdir/check-facts.json"
+          cmp -s releases/upstream.codec.mjs "$tmpdir/check-codec.mjs"
+          python3 checks/no-comments/check_no_comments.py --root .
+
+      - name: Check capability transitions and auto-merge hold
+        id: hold
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          runtime_out="$(nix build --no-link --print-out-paths .#t3-runtime)"
+          binary_sync="false"
+          if grep -aq -- "clientSettingsUpdated" "$runtime_out/libexec/t3/t3" 2>/dev/null \
+            || grep -arq -- "clientSettingsUpdated" "$runtime_out/libexec/t3" 2>/dev/null; then
+            binary_sync="true"
+          fi
+
+          base_sync="$(jq -r '.capabilities.serverClientSettingsSync' "$RUNNER_TEMP/base-facts.json")"
+          cand_sync="$(jq -r '.capabilities.serverClientSettingsSync' releases/upstream.facts.json)"
+          client_count="$(jq -r '.clientSettings | length' releases/upstream.facts.json)"
+          desktop_count="$(jq -r '.desktopSettings | length' releases/upstream.facts.json)"
+          reserved_count="$(jq -r '.themes.reservedIds | length' releases/upstream.facts.json)"
+          commands_count="$(jq -r '.keybindings.commands | length' releases/upstream.facts.json)"
+          source_commit="$(jq -r '.sourceCommit // ""' releases/upstream.facts.json)"
+
+          hold="false"
+          reasons=()
+          if [ "$base_sync" != "$cand_sync" ]; then
+            hold="true"
+            reasons+=("capabilities.serverClientSettingsSync changed from ${base_sync} to ${cand_sync}")
+          fi
+          if [ "$cand_sync" != "$binary_sync" ]; then
+            hold="true"
+            reasons+=("source serverClientSettingsSync=${cand_sync} disagrees with binary marker=${binary_sync}")
+          fi
+          if [ "$client_count" -lt 10 ] || [ "$desktop_count" -lt 5 ] || [ "$reserved_count" -lt 5 ] || [ "$commands_count" -lt 10 ]; then
+            hold="true"
+            reasons+=("catalog extraction degraded (client=${client_count}, desktop=${desktop_count}, reserved=${reserved_count}, commands=${commands_count})")
+          fi
+          if ! [[ "$source_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            hold="true"
+            reasons+=("invalid sourceCommit in upstream.facts.json")
+          fi
+
+          branch="chore/bump-t3"
+          hold_reason=""
+          if [ "$hold" = "true" ]; then
+            branch="chore/bump-t3-held"
+            hold_reason="$(IFS='; '; echo "${reasons[*]}")"
+          fi
+          {
+            echo "hold=${hold}"
+            echo "hold_reason=${hold_reason}"
+            echo "branch=${branch}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Regenerate compiled example manifests
         if: steps.bump.outputs.changed == 'true'
@@ -92,9 +256,12 @@ jobs:
       - name: Stage generated files
         if: steps.bump.outputs.changed == 'true'
         run: |
+          set -euo pipefail
           rm -rf bump-artifacts
           for path in \
             releases/upstream.json \
+            releases/upstream.facts.json \
+            releases/upstream.codec.mjs \
             manifest/examples/minimal-compiled.json \
             manifest/examples/full-compiled.json; do
             install -D -m 0644 "$path" "bump-artifacts/$path"
@@ -129,14 +296,100 @@ jobs:
           name: bump-files
           path: .bump-artifact
 
-      - name: Validate and apply artifact files
+      - name: Validate and apply artifact files without executing candidate code
         env:
           NEW_TAG: ${{ needs.bump.outputs.new_tag }}
         run: |
-          python3 -I scripts/t3_bump_ci.py apply-artifact \
-            --artifact .bump-artifact \
-            --dest . \
-            --tag="$NEW_TAG"
+          python3 -I - <<'PY'
+          import json, os, re, shutil, stat
+          from pathlib import Path
+
+          TAG_RE = re.compile(r"[vV]?[0-9A-Za-z][0-9A-Za-z.+_-]*")
+          JSON_FILES = frozenset({
+              "releases/upstream.json",
+              "releases/upstream.facts.json",
+              "manifest/examples/minimal-compiled.json",
+              "manifest/examples/full-compiled.json",
+          })
+          TEXT_FILES = frozenset({"releases/upstream.codec.mjs"})
+          ALLOWLIST = JSON_FILES | TEXT_FILES
+
+          tag = os.environ["NEW_TAG"]
+          if TAG_RE.fullmatch(tag) is None:
+              raise SystemExit(f"refusing unsafe release tag: {tag!r}")
+
+          root = Path(".bump-artifact")
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit("artifact root is not a real directory")
+
+          found = set()
+          for dirpath, dirnames, filenames in os.walk(root):
+              for name in dirnames + filenames:
+                  full = Path(dirpath) / name
+                  mode = os.lstat(full).st_mode
+                  rel = full.relative_to(root).as_posix()
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"artifact contains symlink: {rel}")
+                  if name in dirnames:
+                      if not stat.S_ISDIR(mode):
+                          raise SystemExit(f"artifact contains non-directory: {rel}")
+                      continue
+                  if not stat.S_ISREG(mode):
+                      raise SystemExit(f"artifact contains non-regular file: {rel}")
+                  found.add(rel)
+
+          if found != ALLOWLIST:
+              raise SystemExit(
+                  f"artifact files do not match allowlist: unexpected={sorted(found - ALLOWLIST)} missing={sorted(ALLOWLIST - found)}"
+              )
+
+          def read_nofollow(path: Path) -> bytes:
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+              with os.fdopen(fd, "rb") as handle:
+                  if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                      raise SystemExit(f"not a regular file: {path}")
+                  return handle.read()
+
+          payloads = {}
+          parsed = {}
+          for rel in sorted(ALLOWLIST):
+              data = read_nofollow(root / rel)
+              text = data.decode("utf-8")
+              if rel in JSON_FILES:
+                  doc = json.loads(text)
+                  if not isinstance(doc, dict):
+                      raise SystemExit(f"{rel} must be a JSON object")
+                  parsed[rel] = doc
+              else:
+                  if not text.strip():
+                      raise SystemExit(f"{rel} must be non-empty")
+              payloads[rel] = data
+
+          pin = parsed["releases/upstream.json"]
+          facts = parsed["releases/upstream.facts.json"]
+          if pin.get("tag") != tag:
+              raise SystemExit("releases/upstream.json tag does not match bump output")
+          if facts.get("sourceTag") != tag or facts.get("runtimeVersion") != pin.get("version"):
+              raise SystemExit("releases/upstream.facts.json metadata does not match releases/upstream.json")
+
+          dest_root = Path(".")
+          for rel in sorted(ALLOWLIST):
+              current = dest_root
+              for part in Path(rel).parts[:-1]:
+                  current = current / part
+                  if current.is_symlink() or not current.is_dir():
+                      raise SystemExit(f"refusing non-directory or symlink: {current}")
+              target = dest_root / rel
+              if target.is_symlink():
+                  raise SystemExit(f"refusing to overwrite symlink: {rel}")
+              fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+              with os.fdopen(fd, "wb") as handle:
+                  if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                      raise SystemExit(f"refusing to overwrite non-regular file: {rel}")
+                  handle.write(payloads[rel])
+
+          shutil.rmtree(root)
+          PY
 
       - name: Mint GitHub App installation token
         id: app-token
@@ -153,24 +406,28 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
           base: main
-          branch: chore/bump-t3
+          branch: ${{ needs.bump.outputs.branch }}
           delete-branch: true
           sign-commits: true
           add-paths: |
             releases/upstream.json
+            releases/upstream.facts.json
+            releases/upstream.codec.mjs
             manifest/examples/minimal-compiled.json
             manifest/examples/full-compiled.json
           commit-message: "chore: bump T3 Code to ${{ needs.bump.outputs.new_tag }}"
           title: "chore: bump T3 Code to ${{ needs.bump.outputs.new_tag }}"
           body: |
-            Automated update of `releases/upstream.json` and the compiled example manifests to T3 Code `${{ needs.bump.outputs.new_tag }}`.
+            Automated update of `releases/upstream.json`, `releases/upstream.facts.json`, `releases/upstream.codec.mjs`, and the compiled example manifests to T3 Code `${{ needs.bump.outputs.new_tag }}`.
 
-            - `t3-bump --verify-downloads` downloaded every platform tarball and verified its SHA-256 against the GitHub API digest when available.
+            - `t3-bump --verify-downloads` downloaded every platform tarball and verified its SHA-256 digest.
+            - `tools/catalog-extractor/extract.mjs` regenerated `releases/upstream.facts.json` and `releases/upstream.codec.mjs` from the pinned release commit and verified byte-reproducibility.
+            - Auto-merge hold status: `${{ needs.bump.outputs.hold }}` (`${{ needs.bump.outputs.hold_reason }}`).
             - `nix flake check` passed on `x86_64-linux` before this pull request was opened.
             - Full CI (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`) runs on this pull request.
 
       - name: Enable auto-merge
-        if: steps.cpr.outputs.pull-request-number != ''
+        if: steps.cpr.outputs.pull-request-number != '' && needs.bump.outputs.hold != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
@@ -179,4 +436,16 @@ jobs:
           method="$(gh pr view "$PR_NUMBER" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""')"
           if [ "$method" != "SQUASH" ]; then
             gh pr merge --auto --squash "$PR_NUMBER"
+          fi
+
+      - name: Ensure auto-merge is disabled when held
+        if: steps.cpr.outputs.pull-request-number != '' && needs.bump.outputs.hold == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: |
+          method="$(gh pr view "$PR_NUMBER" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""')"
+          if [ -n "$method" ]; then
+            gh pr merge --disable-auto "$PR_NUMBER"
           fi

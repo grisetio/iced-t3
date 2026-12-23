@@ -173,6 +173,8 @@ let
         };
         defaultTheme = "nord-frost";
 
+        desktop.enable = true;
+
         settings = {
           default.automaticGitFetchInterval = 30000;
           enforce.branchNamePrefix = "t3";
@@ -183,7 +185,7 @@ let
           };
           setMembers.disabledSkills.value = [ "example-skill" ];
         };
-        desktopSettings.default.confirmQuit = "hold";
+        desktopSettings.default.updateChannel = "latest";
         clientSettings.default.timestampFormat = "24-hour";
         keybindings.default = [
           {
@@ -249,7 +251,7 @@ let
     }
   ];
 
-  setAt = cfg: (h.findOp cfg.programs.t3.rawManifest [ "defaultThemeSetAt" ]).value;
+  themeDepHash = cfg: (h.findOp cfg.programs.t3.rawManifest [ "defaultTheme" ]).dependencyHash;
 
   fullChecks =
     label: cfg:
@@ -278,7 +280,16 @@ let
         ]).value;
       nordHash = "sha256:${builtins.hashFile "sha256" nordFrost}";
       auroraHash = "sha256:${builtins.hashString "sha256" (builtins.toJSON auroraTheme + "\n")}";
-      themeSetAt = setAt cfg;
+      defaultThemeOp = op [ "defaultTheme" ];
+      expectedNordDep = "sha256:${
+        builtins.hashString "sha256" (
+          builtins.toJSON {
+            background = null;
+            id = "nord-frost";
+            json = nordHash;
+          }
+        )
+      }";
       helperNames = map (p: p.name or "") cfg.home.packages;
       envEntry = name: value: {
         inherit name value;
@@ -494,17 +505,33 @@ let
       "attrset theme hashes its rendered JSON" =
         raw.themes.aurora.contentHash == auroraHash
         && lib.hasPrefix builtins.storeDir raw.themes.aurora.sourcePath;
-      "defaultTheme and defaultThemeSetAt" =
-        (op [ "defaultTheme" ]).value == "nord-frost"
-        && lib.hasPrefix "nix:" themeSetAt
-        && builtins.stringLength themeSetAt <= 64
-        &&
-          themeSetAt
-          == "nix:${builtins.substring 0 16 (builtins.hashString "sha256" "nord-frost:${nordHash}")}";
+      "defaultTheme emits stampPath, coupledGroup, dependencyHash, and absorbLegacyUnitPaths" =
+        defaultThemeOp.value == "nord-frost"
+        && defaultThemeOp.stampPath == [ "defaultThemeSetAt" ]
+        && defaultThemeOp.coupledGroup == "appearance-theme"
+        && defaultThemeOp.dependencyHash == expectedNordDep
+        && defaultThemeOp.absorbLegacyUnitPaths == [ [ "defaultThemeSetAt" ] ]
+        && !(h.hasOp raw [ "defaultThemeSetAt" ]);
 
-      "desktop and client settings target their files" =
-        (op [ "confirmQuit" ]).target == "desktopSettings"
-        && (op [ "confirmQuit" ]).id == "desktop.confirmQuit"
+      "desktop and client settings target their files with v2 deferral metadata" =
+        raw.schemaVersion == 2
+        && raw.capabilities.serverClientSettingsSync == "unsupported"
+        && raw.targets.desktopSettings.consumer == "desktop"
+        && raw.targets.desktopSettings.deferLocks == [ t3.desktop.lockPath ]
+        && raw.targets.clientSettings.consumer == "desktop"
+        && raw.targets.clientSettings.deferLocks == [ t3.desktop.lockPath ]
+        && raw.targets.clientSettings.persistence == "dense"
+        && raw.targets.clientSettings.legacyWrapperKey == "settings"
+        &&
+          raw.targets.themes.themeBackgroundPrecedence == [
+            "webp"
+            "png"
+            "jpg"
+            "jpeg"
+          ]
+        && (op [ "updateChannel" ]).target == "desktopSettings"
+        && (op [ "updateChannel" ]).id == "desktop.updateChannel"
+        && (op [ "updateChannel" ]).value == "latest"
         && (op [ "timestampFormat" ]).target == "clientSettings"
         && (op [ "timestampFormat" ]).value == "24-hour";
       "keybindings keep the optional when clause" =
@@ -522,7 +549,7 @@ let
               when = "!terminalFocus";
             }
           ];
-      "migrations are emitted in order" =
+      "migrations are emitted in order with automatic dense-default migration" =
         raw.migrations == [
           {
             id = "import-legacy-nix-defaults";
@@ -540,6 +567,13 @@ let
             target = "serverSettings";
             kind = "removeKey";
             params.path = [ "codexAccountUsageEnabled" ];
+          }
+          {
+            id = "reconcile-dense-defaults";
+            version = 1;
+            target = "clientSettings";
+            kind = "reconcileDenseDefaults";
+            params.target = "clientSettings";
           }
         ];
       "leaves, setMembers and seedOnce settings" =
@@ -649,9 +683,9 @@ let
       };
 
   themeChecks = {
-    "themes: changing theme content changes defaultThemeSetAt" =
-      setAt themeVariant != setAt fullNative
-      && lib.hasPrefix "nix:" (setAt themeVariant)
+    "themes: changing theme content changes defaultTheme dependencyHash" =
+      themeDepHash themeVariant != themeDepHash fullNative
+      && lib.hasPrefix "sha256:" (themeDepHash themeVariant)
       &&
         themeVariant.programs.t3.rawManifest.themes.nord-frost.contentHash
         != fullNative.programs.t3.rawManifest.themes.nord-frost.contentHash;
@@ -767,6 +801,14 @@ let
       policy = {
         enable = true;
         inherit settings;
+      };
+    }).programs.t3.policyFile;
+  policySupportOf =
+    supportUrl:
+    (t3With {
+      policy = {
+        enable = true;
+        inherit supportUrl;
       };
     }).programs.t3.policyFile;
 
@@ -894,6 +936,103 @@ let
         ];
       };
     };
+    "nested projectSettingsOverrides mcpServers secret" = {
+      rejected = rawOf {
+        settings.default."projectSettingsOverrides.myproj.mcpServers.gh" = {
+          enabled = true;
+          transport = {
+            type = "stdio";
+            command = "npx";
+            args = [ ];
+            env = [
+              {
+                name = "GITHUB_TOKEN";
+                value = "ghp_nested_secret";
+                sensitive = false;
+              }
+            ];
+          };
+        };
+      };
+      control = rawOf {
+        settings.default."projectSettingsOverrides.myproj.mcpServers.gh" = {
+          enabled = true;
+          transport = {
+            type = "stdio";
+            command = "npx";
+            args = [ ];
+            env = [
+              {
+                name = "GITHUB_TOKEN";
+                value = "";
+                sensitive = false;
+              }
+            ];
+          };
+        };
+      };
+    };
+    "mcp args --api-key flag" = {
+      rejected = rawOf {
+        mcpServers.api = {
+          command = "npx";
+          args = [
+            "--api-key"
+            "sk-secret-arg"
+          ];
+        };
+      };
+      control = rawOf {
+        mcpServers.api = {
+          command = "npx";
+          args = [
+            "--model"
+            "gpt-6-luna"
+          ];
+        };
+      };
+    };
+    "mcp percent-encoded query token" = {
+      rejected = rawOf {
+        mcpServers.api.url = "https://mcp.example.com/sse?%74oken=secret123";
+      };
+      control = rawOf {
+        mcpServers.api.url = "https://mcp.example.com/sse?version=1";
+      };
+    };
+    "server extraArgs secret flag" = {
+      rejected = specOf {
+        server.extraArgs = [
+          "--auth-token"
+          "tok_secret_arg"
+        ];
+      };
+      control = specOf {
+        server.extraArgs = [ "--verbose" ];
+      };
+    };
+    "policy supportUrl credentials" = {
+      rejected = policySupportOf "https://user:secret@example.com/support";
+      control = policySupportOf "https://example.com/support";
+    };
+    "policy supportUrl percent-encoded token" = {
+      rejected = policySupportOf "https://example.com/support?%74oken=secret123";
+      control = policySupportOf "https://example.com/support?lang=en";
+    };
+    "theme css embedded credentials" = {
+      rejected = rawOf {
+        themes.bad = {
+          settings = auroraTheme;
+          css = ".x { background: url(https://user:secret@example.com/bg.png); }";
+        };
+      };
+      control = rawOf {
+        themes.good = {
+          settings = auroraTheme;
+          css = "[data-slot=\"sidebar\"] { opacity: 0.9; }";
+        };
+      };
+    };
   };
   secretChecks = lib.concatMapAttrs (name: c: {
     "secret rejected at eval: ${name}" = h.throws c.rejected;
@@ -1017,6 +1156,324 @@ let
         && !(themeAttrsOverride.programs.t3.themes.aurora.settings ? mode);
     };
 
+  pngBg = ../fixtures/theme-bg.png;
+  webpBg = ../fixtures/theme-bg.webp;
+  gifBg = ../fixtures/theme-bg.gif;
+  cssFileFixture = ../fixtures/theme-extra.css;
+
+  v2Checks =
+    let
+      serverOnlyClient = t3With {
+        reconcilerPackage = stub;
+        server.enable = true;
+        clientSettings.default.timestampFormat = "24-hour";
+      };
+      serverOnlyDesktop = t3With {
+        reconcilerPackage = stub;
+        server.enable = true;
+        desktopSettings.default.updateChannel = "latest";
+      };
+      serverOnlyAllowed = t3With {
+        reconcilerPackage = stub;
+        server.enable = true;
+        allowServerOnlyClientSettings = true;
+        clientSettings.default.timestampFormat = "24-hour";
+      };
+      serverOnlySyncOptIn = t3With {
+        reconcilerPackage = stub;
+        server.enable = true;
+        runtime.requiredFeatures = [ "serverClientSettingsSync" ];
+        clientSettings.default.timestampFormat = "24-hour";
+      };
+
+      linuxDesktopPercent = h.mkHome linuxPkgs [
+        {
+          home.sessionVariables.XDG_CONFIG_HOME = "/home/alice/.config 100%";
+          programs.t3 = {
+            enable = true;
+            reconcilerPackage = stub;
+            desktop.enable = true;
+          };
+        }
+      ];
+
+      customFrontendOk = t3With {
+        reconcilerPackage = stub;
+        desktop = {
+          enable = true;
+          customFrontend.directory = "/opt/t3-frontend";
+        };
+      };
+      customFrontendEnforce = t3With {
+        reconcilerPackage = stub;
+        desktop.enable = true;
+        desktopSettings.enforce.customFrontend = {
+          directory = "/opt/t3-frontend";
+        };
+      };
+      customFrontendSeedOnce = t3With {
+        reconcilerPackage = stub;
+        desktop.enable = true;
+        desktopSettings.seedOnce.customFrontend = {
+          directory = "/opt/t3-frontend";
+        };
+      };
+
+      themeAssets = t3With {
+        themes = {
+          inline-css = {
+            settings = auroraTheme;
+            css = "[data-slot=\"sidebar\"] { opacity: 0.9; }\n";
+          };
+          file-css-bg = {
+            source = nordFrost;
+            cssFile = cssFileFixture;
+            background = pngBg;
+          };
+        };
+        defaultTheme = "file-css-bg";
+      };
+      themeAssetsWebp = t3With {
+        themes.file-css-bg = {
+          source = nordFrost;
+          cssFile = cssFileFixture;
+          background = webpBg;
+        };
+        defaultTheme = "file-css-bg";
+      };
+      themeBothCss = t3With {
+        themes.bad = {
+          settings = auroraTheme;
+          css = ".a { opacity: 1; }";
+          cssFile = cssFileFixture;
+        };
+      };
+      themeConflictCss = t3With {
+        themes.bad = {
+          settings = auroraTheme // {
+            css = ".a { opacity: 1; }";
+          };
+          css = ".b { opacity: 0.5; }";
+        };
+      };
+      themeBadBg = t3With {
+        themes.bad = {
+          settings = auroraTheme;
+          background = gifBg;
+        };
+      };
+
+      serverSeeds = t3With {
+        themes.nord-frost = nordFrost;
+        defaultTheme = "nord-frost";
+        defaultAppearance = "dark";
+        defaultSidebarRowLayout = {
+          top = [
+            "projectIcon"
+            "projectName"
+            "spacer"
+            "time"
+          ];
+          middle = [ "title" ];
+          bottom = [ "agents" ];
+          hidden = [ ];
+        };
+      };
+      stockSidebarSeed = t3With {
+        defaultSidebarRowLayout = { };
+      };
+      stampOverlap = t3With {
+        themes.nord-frost = nordFrost;
+        defaultTheme = "nord-frost";
+        settings.default.defaultThemeSetAt = "2026-01-01T00:00:00.000Z";
+      };
+
+      denseDefaultOff = t3With {
+        reconcilerPackage = stub;
+        desktop.enable = true;
+        clientSettings = {
+          migrateDenseDefaults = false;
+          default.timestampFormat = "24-hour";
+        };
+      };
+      denseEnforceOnly = t3With {
+        reconcilerPackage = stub;
+        desktop.enable = true;
+        clientSettings.enforce.timestampFormat = "24-hour";
+      };
+
+      ownerDbCfg = t3With {
+        reconcilerPackage = stub;
+        desktop.enable = true;
+        clientSettings.default.timestampFormat = "24-hour";
+        server = {
+          enable = true;
+          serverOwnerDb = "/var/lib/t3/owner.db";
+        };
+      };
+
+      stockRuntime = self.packages.${pkgs.stdenv.hostPlatform.system}.t3-runtime;
+      fakeClientDir = pkgs.runCommand "iced-t3-fake-client" { } ''
+        mkdir -p "$out"
+        printf '<!doctype html><html></html>\n' > "$out/index.html"
+      '';
+      customClientRuntime = self.lib.withCustomClient {
+        inherit pkgs;
+        runtime = stockRuntime;
+        clientDir = fakeClientDir;
+      };
+      customClientHome = t3With {
+        runtime.package = customClientRuntime;
+      };
+
+      fileCssBgSpec = themeAssets.programs.t3.rawManifest.themes.file-css-bg;
+      inlineCssExpected =
+        builtins.toJSON (
+          auroraTheme
+          // {
+            css = "[data-slot=\"sidebar\"] { opacity: 0.9; }\n";
+          }
+        )
+        + "\n";
+      seedsRaw = serverSeeds.programs.t3.rawManifest;
+      appearanceOp = h.findOp seedsRaw [ "defaultAppearance" ];
+      themeSeedOp = h.findOp seedsRaw [ "defaultTheme" ];
+      sidebarOp = h.findOp seedsRaw [ "defaultSidebarRowLayout" ];
+    in
+    {
+      "v2: no-op guard rejects server-only clientSettings without desktop.enable" =
+        h.assertionFails serverOnlyClient [
+          "clientSettings and desktopSettings are not consumed by a standalone server"
+        ]
+        && h.throws serverOnlyClient.programs.t3.rawManifest;
+      "v2: no-op guard rejects server-only desktopSettings without desktop.enable" =
+        h.assertionFails serverOnlyDesktop [
+          "clientSettings and desktopSettings are not consumed by a standalone server"
+        ]
+        && h.throws serverOnlyDesktop.programs.t3.rawManifest;
+      "v2: allowServerOnlyClientSettings overrides standalone server no-op guard" =
+        h.failingMessages serverOnlyAllowed == [ ] && h.evaluates serverOnlyAllowed.programs.t3.rawManifest;
+      "v2: serverClientSettingsSync requiredFeature allows server-only clientSettings" =
+        h.failingMessages serverOnlySyncOptIn == [ ]
+        && h.evaluates serverOnlySyncOptIn.programs.t3.rawManifest;
+
+      "v2: linux desktop.enable wires systemd path and oneshot service" =
+        fullLinux.systemd.user.paths ? iced-t3-desktop
+        &&
+          fullLinux.systemd.user.paths.iced-t3-desktop.Path.PathChanged
+          == fullLinux.programs.t3.desktop.lockPath
+        && fullLinux.systemd.user.paths.iced-t3-desktop.Install.WantedBy == [ "default.target" ]
+        && fullLinux.systemd.user.services ? iced-t3-desktop
+        && fullLinux.systemd.user.services.iced-t3-desktop.Service.Type == "oneshot"
+        && fullLinux.systemd.user.services.iced-t3-desktop.Service.UMask == "0077"
+        && !(fullLinux.launchd.agents ? iced-t3-desktop)
+        &&
+          linuxDesktopPercent.systemd.user.paths.iced-t3-desktop.Path.PathChanged
+          == "/home/alice/.config 100%%/t3code-v2/SingletonLock";
+      "v2: darwin desktop.enable wires launchd WatchPaths agent" =
+        fullDarwin.launchd.agents ? iced-t3-desktop
+        && fullDarwin.launchd.agents.iced-t3-desktop.enable
+        &&
+          fullDarwin.launchd.agents.iced-t3-desktop.config.WatchPaths == [
+            fullDarwin.programs.t3.desktop.lockPath
+            (dirOf fullDarwin.programs.t3.desktop.lockPath)
+          ]
+        && fullDarwin.launchd.agents.iced-t3-desktop.config.RunAtLoad == true
+        && fullDarwin.launchd.agents.iced-t3-desktop.config.ThrottleInterval == 5
+        && fullDarwin.launchd.agents.iced-t3-desktop.config.Umask == 63
+        && !(fullDarwin.systemd.user.paths ? iced-t3-desktop);
+
+      "v2: desktop.customFrontend.directory emits default-only desktopSettings op" =
+        h.failingMessages customFrontendOk == [ ]
+        &&
+          (h.findOp customFrontendOk.programs.t3.rawManifest [ "customFrontend" ]) == {
+            id = "desktop.customFrontend";
+            target = "desktopSettings";
+            path = [ "customFrontend" ];
+            mode = "default";
+            strategy = "atomic";
+            value.directory = "/opt/t3-frontend";
+            retire = "removeKey";
+            source = "programs.t3.desktop.customFrontend.directory";
+          };
+      "v2: desktopSettings.enforce.customFrontend is rejected" =
+        h.assertionFails customFrontendEnforce [
+          "programs.t3.desktopSettings.customFrontend must use default mode"
+        ]
+        && h.throws customFrontendEnforce.programs.t3.rawManifest;
+      "v2: desktopSettings.seedOnce.customFrontend is rejected" =
+        h.assertionFails customFrontendSeedOnce [
+          "programs.t3.desktopSettings.customFrontend must use default mode"
+        ]
+        && h.throws customFrontendSeedOnce.programs.t3.rawManifest;
+
+      "v2: theme inline css, cssFile, and binary PNG background evaluate without readFile on PNG" =
+        h.failingMessages themeAssets == [ ]
+        &&
+          themeAssets.programs.t3.rawManifest.themes.inline-css.contentHash
+          == "sha256:${builtins.hashString "sha256" inlineCssExpected}"
+        &&
+          fileCssBgSpec.background == {
+            extension = "png";
+            sourcePath = "${pngBg}";
+            contentHash = "sha256:${builtins.hashFile "sha256" pngBg}";
+          }
+        && !(fileCssBgSpec.background ? sizeBytes)
+        && themeAssetsWebp.programs.t3.rawManifest.themes.file-css-bg.background.extension == "webp"
+        && themeDepHash themeAssetsWebp != themeDepHash themeAssets;
+      "v2: theme rejects css and cssFile together" = h.assertionFails themeBothCss [
+        "set only one of css and cssFile"
+      ];
+      "v2: theme rejects css in both settings JSON and css option" = h.assertionFails themeConflictCss [
+        "do not declare CSS both in the theme JSON and separately"
+      ];
+      "v2: theme rejects unsupported background extension" = h.assertionFails themeBadBg [
+        "unsupported background image extension"
+      ];
+
+      "v2: defaultTheme, defaultAppearance, and defaultSidebarRowLayout emit stamps and coupling" =
+        h.failingMessages serverSeeds == [ ]
+        && themeSeedOp.stampPath == [ "defaultThemeSetAt" ]
+        && themeSeedOp.coupledGroup == "appearance-theme"
+        && themeSeedOp.absorbLegacyUnitPaths == [ [ "defaultThemeSetAt" ] ]
+        && appearanceOp.value == "dark"
+        && appearanceOp.stampPath == [ "defaultAppearanceSetAt" ]
+        && appearanceOp.coupledGroup == "appearance-theme"
+        && !(appearanceOp ? absorbLegacyUnitPaths)
+        && sidebarOp.stampPath == [ "defaultSidebarRowLayoutSetAt" ]
+        && !(sidebarOp ? coupledGroup)
+        && h.failingMessages stockSidebarSeed == [ ]
+        && (h.findOp stockSidebarSeed.programs.t3.rawManifest [ "defaultSidebarRowLayout" ]).value == { };
+      "v2: overlapping stampPath is rejected" =
+        h.assertionFails stampOverlap [
+          "the timestamp path of server.defaultTheme overlaps another operation, timestamp or migration"
+        ]
+        && h.throws stampOverlap.programs.t3.rawManifest;
+
+      "v2: clientSettings.migrateDenseDefaults toggles reconcile-dense-defaults migration" =
+        h.failingMessages denseDefaultOff == [ ]
+        && denseDefaultOff.programs.t3.rawManifest.migrations == [ ]
+        && h.failingMessages denseEnforceOnly == [ ]
+        && denseEnforceOnly.programs.t3.rawManifest.migrations == [ ];
+
+      "v2: server.serverOwnerDb is passed to both exec and Home Manager activation" =
+        h.failingMessages ownerDbCfg == [ ]
+        && ownerDbCfg.programs.t3.serverSpec.serverOwnerDb == "/var/lib/t3/owner.db"
+        && h.hasAll (lib.concatStringsSep " " ownerDbCfg.programs.t3.serverSpec.command) [
+          "--server-owner-db /var/lib/t3/owner.db"
+        ]
+        && h.hasAll ownerDbCfg.home.activation.iced-t3-reconcile.data [
+          "--server-owner-db"
+          "/var/lib/t3/owner.db"
+        ];
+
+      "v2: lib.withCustomClient evaluates and marks capabilities unknown for custom runtime" =
+        customClientRuntime.meta.mainProgram == "t3"
+        && customClientRuntime.passthru.unwrapped == stockRuntime
+        && builtins.isString customClientRuntime.drvPath
+        && customClientHome.programs.t3.rawManifest.capabilities.serverClientSettingsSync == "unknown";
+    };
+
   cliSettings = {
     settings.default.automaticGitFetchInterval = 30000;
     settings.enforce.branchNamePrefix = "t3";
@@ -1063,6 +1520,7 @@ in
     // secretChecks
     // assertionChecks
     // moduleMergeChecks
+    // v2Checks
     // cliChecks;
 
   plan = {

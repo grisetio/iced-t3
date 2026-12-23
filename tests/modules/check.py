@@ -88,9 +88,13 @@ check(
     and minimal["defaults"]["providerModelPreferences"] == {"hasDefault": True, "value": None},
 )
 fetch = ops[("automaticGitFetchInterval",)]
+fetch_default = introspection["defaults"].get("automaticGitFetchInterval", {})
+expect_fetch_absent = fetch_default.get("hasDefault") is True and fetch_default.get("value") == 30000
 check(
-    "minimal: automaticGitFetchInterval accepts the absent form",
-    fetch["mode"] == "default" and ABSENT in fetch["expectedPersistedForms"] and 30000 in fetch["expectedPersistedForms"],
+    "minimal: automaticGitFetchInterval persisted forms match runtime default",
+    fetch["mode"] == "default"
+    and 30000 in fetch["expectedPersistedForms"]
+    and ((ABSENT in fetch["expectedPersistedForms"]) == expect_fetch_absent),
     json.dumps(fetch),
 )
 check("minimal: branchNamePrefix is enforced", ops[("branchNamePrefix",)]["mode"] == "enforce")
@@ -112,13 +116,12 @@ expected_paths = {
     ("mcpServers", "short-http"),
     ("mcpServers", "transport-short"),
     ("defaultTheme",),
-    ("defaultThemeSetAt",),
     ("automaticGitFetchInterval",),
     ("branchNamePrefix",),
     ("sidebarAutoSettleAfterDays",),
     ("storageCleanup",),
     ("disabledSkills",),
-    ("confirmQuit",),
+    ("updateChannel",),
     ("timestampFormat",),
     (),
     ("defaultModelSelection",),
@@ -144,9 +147,15 @@ check(
 )
 storage = ops[("storageCleanup",)]
 leaf_forms = {u["path"][-1]: u["expectedPersistedForms"] for u in storage["leafUnits"]}
+logs_default = introspection["defaults"].get("storageCleanup.logsAfterDays", {})
+wm_default = introspection["defaults"].get("storageCleanup.worktreeOnMerge", {})
+expected_leaf_forms = {
+    "logsAfterDays": [14, ABSENT] if logs_default.get("hasDefault") and logs_default.get("value") == 14 else [14],
+    "worktreeOnMerge": [False, ABSENT] if wm_default.get("hasDefault") and wm_default.get("value") is False else [False],
+}
 check(
     "full: storageCleanup leaves accept absence only at T3's default",
-    leaf_forms == {"logsAfterDays": [14], "worktreeOnMerge": [False, ABSENT]},
+    leaf_forms == expected_leaf_forms,
     json.dumps(leaf_forms),
 )
 check(
@@ -159,20 +168,28 @@ for name, spec in full["themes"].items():
         spec["contentHash"] == "sha256:" + sha256_file(spec["sourcePath"]),
     )
 nord_hash = full["themes"]["nord-frost"]["contentHash"]
-set_at = ops[("defaultThemeSetAt",)]["value"]
+default_theme = ops[("defaultTheme",)]
+expected_dep = "sha256:" + hashlib.sha256(
+    json.dumps({"background": None, "id": "nord-frost", "json": nord_hash}, separators=(",", ":"), sort_keys=True).encode()
+).hexdigest()
 check(
-    "full: defaultThemeSetAt is derived from the default theme's content",
-    set_at == "nix:" + hashlib.sha256(f"nord-frost:{nord_hash}".encode()).hexdigest()[:16] and len(set_at) <= 64,
-    set_at,
+    "full: defaultTheme carries v2 stampPath, coupledGroup, and dependencyHash",
+    default_theme.get("stampPath") == ["defaultThemeSetAt"]
+    and default_theme.get("coupledGroup") == "appearance-theme"
+    and default_theme.get("absorbLegacyUnitPaths") == [["defaultThemeSetAt"]]
+    and default_theme.get("dependencyHash") == expected_dep,
+    json.dumps(default_theme),
 )
-check("full: migrations survive compilation", [m["kind"] for m in full["migrations"]] == ["importLegacySeedLedger", "removeKey"])
-
-sys.path.insert(0, plan["src"])
-from reconciler.reconcile import apply_manifest
+check(
+    "full: migrations survive compilation",
+    [m["kind"] for m in full["migrations"]]
+    == ["importLegacySeedLedger", "removeKey", "reconcileDenseDefaults"],
+)
 
 preference_ops = [op for op in full["operations"] if op["path"][:1] == ["providerModelPreferences"]]
 preference_manifest = {
-    **{k: full[k] for k in ("schemaVersion", "runtimeVersion", "defaults")},
+    **{k: full[k] for k in ("schemaVersion", "runtimeVersion", "defaults") if k in full},
+    **({k: full[k] for k in ("nullableAncestors", "capabilities") if k in full}),
     "targets": {"serverSettings": full["targets"]["serverSettings"]},
     "operations": preference_ops,
     "themes": {},
@@ -192,11 +209,13 @@ def reconcile_preferences(initial, manifest):
             settings.chmod(0o600)
         manifest_path = Path(scratch, "manifest.json")
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        apply_manifest(state, manifest_path)
+        rc1, out1 = run([plan["reconcilerBin"], "apply", "--state-dir", str(state), "--manifest", str(manifest_path)])
+        assert rc1 == 0, out1
         first = json.loads(settings.read_text(encoding="utf-8"))
         retired = {**manifest, "operations": [op for op in manifest["operations"] if op["path"][1] != "codex"]}
         manifest_path.write_text(json.dumps(retired), encoding="utf-8")
-        apply_manifest(state, manifest_path)
+        rc2, out2 = run([plan["reconcilerBin"], "apply", "--state-dir", str(state), "--manifest", str(manifest_path)])
+        assert rc2 == 0, out2
         return first, json.loads(settings.read_text(encoding="utf-8"))
 
 

@@ -59,6 +59,7 @@ let
         t3Bin = runtimeLib.resolveT3Binary runtime;
         runtimeOut = runtime;
         oracleBin = "${self.packages.${system}.t3-oracle}/bin/t3-oracle";
+        reconcilerBin = "${self.packages.${system}.t3-reconcile}/bin/t3-reconcile";
         scanner = runtimeLib.featureScanner pkgs;
         inherit (builtins) storeDir;
       }
