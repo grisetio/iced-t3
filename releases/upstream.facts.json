@@ -1,0 +1,1228 @@
+{
+  "capabilities": {
+    "pr58867Markers": [
+      "clientSettingsUpdated",
+      "SparseClientSettings"
+    ],
+    "serverClientSettingsSync": false
+  },
+  "clientSettings": {
+    "appearanceContrast": {
+      "default": 100,
+      "max": 200,
+      "min": 50,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "boringSidebarEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "boringSidebarMultilineRows": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "broadcastMode": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "browserAutoShowFloatingPreview": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "browserCustomSearchUrl": {
+      "default": "",
+      "max": 2048,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "browserDefaultAppearance": {
+      "default": "system",
+      "enum": [
+        "system",
+        "light",
+        "dark"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "browserDefaultProfileId": {
+      "default": "default",
+      "max": 64,
+      "min": 1,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "browserDefaultViewport": {
+      "default": {
+        "_tag": "fill"
+      },
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "browserDefaultZoomFactor": {
+      "default": 1,
+      "enum": [
+        0.25,
+        0.33,
+        0.5,
+        0.67,
+        0.75,
+        0.8,
+        0.9,
+        1,
+        1.1,
+        1.25,
+        1.5,
+        1.75,
+        2,
+        2.5,
+        3,
+        4,
+        5
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "browserLinkTarget": {
+      "default": "system",
+      "enum": [
+        "system",
+        "app"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "browserProfiles": {
+      "default": [],
+      "reach": "desktop-only",
+      "type": "array"
+    },
+    "browserRecordingFrameRate": {
+      "default": 30,
+      "enum": [
+        30,
+        60
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "browserRecordingShowKeyPresses": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "browserRecordingShowMousePresses": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "browserSearchEngine": {
+      "default": "duckduckgo",
+      "enum": [
+        "duckduckgo",
+        "google",
+        "bing",
+        "brave",
+        "kagi",
+        "ecosia",
+        "custom"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "chatWidth": {
+      "default": "comfortable",
+      "enum": [
+        "comfortable",
+        "wide",
+        "full"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "composerRichTextEnabled": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "confirmQuit": {
+      "default": "hold",
+      "enum": [
+        "direct",
+        "hold",
+        "double-click"
+      ],
+      "reach": "desktop-only",
+      "type": "enum|boolean"
+    },
+    "confirmTerminalClose": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "confirmThreadArchive": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "confirmThreadDelete": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "confirmThreadUnpin": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "diffColorScheme": {
+      "default": "red-green",
+      "enum": [
+        "red-green",
+        "blue-orange"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "diffFilesCollapsed": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "diffIgnoreWhitespace": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "diffLayout": {
+      "default": "stacked",
+      "enum": [
+        "stacked",
+        "split"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "effortDisplay": {
+      "default": "label",
+      "enum": [
+        "label",
+        "bars"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "environmentIdentificationMode": {
+      "default": "artwork",
+      "enum": [
+        "artwork",
+        "nightly-artwork",
+        "dev-artwork",
+        "pill",
+        "none"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "favorites": {
+      "default": [],
+      "reach": "desktop-only",
+      "shadowedBy": "serverSettings.favorites",
+      "type": "array"
+    },
+    "followUpBehavior": {
+      "default": "steer",
+      "enum": [
+        "queue",
+        "steer"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "fontFamilyCode": {
+      "default": "",
+      "max": 200,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "fontFamilyComposer": {
+      "default": "",
+      "max": 200,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "fontFamilySans": {
+      "default": "",
+      "max": 200,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "fontFamilyTerminal": {
+      "default": "",
+      "max": 200,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "fontSizeCode": {
+      "default": 13,
+      "max": 18,
+      "min": 10,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "fontSizeInterface": {
+      "default": 16,
+      "max": 20,
+      "min": 12,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "fontSizePrompt": {
+      "default": 14,
+      "max": 20,
+      "min": 12,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "fontSizeTerminal": {
+      "default": 12,
+      "max": 20,
+      "min": 8,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "fontSmoothing": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "githubStarPromptDismissed": {
+      "default": false,
+      "reach": "desktop-only",
+      "shadowedBy": "serverSettings.githubStarPromptDismissed",
+      "type": "boolean"
+    },
+    "glassOpacity": {
+      "default": 80,
+      "max": 100,
+      "min": 40,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "htmlPreviewWidth": {
+      "default": "chat",
+      "enum": [
+        "chat",
+        "wide",
+        "full"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "inAppNotificationsEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "labsWarningAccepted": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "language": {
+      "default": "en",
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "loadBalancingEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "loadBalancingWeights": {
+      "default": {},
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "mathRenderingEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "notificationMode": {
+      "default": "off",
+      "enum": [
+        "off",
+        "notifications",
+        "sound",
+        "notifications-and-sound"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "onboardingCompletedAt": {
+      "default": null,
+      "reach": "desktop-only",
+      "type": "string|null"
+    },
+    "openThreadsAtLastUserMessage": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "panelAnimationDurationMs": {
+      "default": 0,
+      "max": 400,
+      "min": 0,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "persistComposerContextStrip": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "proactivePanelsEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "providerModelPreferences": {
+      "default": {},
+      "reach": "desktop-only",
+      "shadowedBy": "serverSettings.providerModelPreferences",
+      "type": "object"
+    },
+    "pullRequestLinksOpenInApp": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "pullRequestMergeMethodOverrides": {
+      "default": {},
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "readAloud": {
+      "default": {
+        "backgroundPlayback": true,
+        "environmentId": null,
+        "language": "auto",
+        "model": "",
+        "provider": "off",
+        "skipCodeBlocks": true,
+        "speed": 1,
+        "voice": ""
+      },
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "screenReaderAnnouncements": {
+      "default": "status",
+      "enum": [
+        "status",
+        "messages",
+        "everything"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "screenReaderWindowTitle": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "sendShortcut": {
+      "default": "enter",
+      "enum": [
+        "enter",
+        "mod-enter-multiline",
+        "mod-enter"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "sharedPanelWidth": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "showSkillsInSlashMenu": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "sideThreadOpenTarget": {
+      "default": "panel",
+      "enum": [
+        "panel",
+        "main"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "sidebarProjectGroupingMode": {
+      "default": "repository",
+      "enum": [
+        "repository",
+        "repository_path",
+        "separate"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "sidebarProjectGroupingOverrides": {
+      "default": {},
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "sidebarProjectSortOrder": {
+      "default": "updated_at",
+      "enum": [
+        "updated_at",
+        "created_at",
+        "manual"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "sidebarRowLayout": {
+      "default": {},
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "sidebarRowLayoutSetAt": {
+      "default": "",
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "sidebarThreadGroupTint": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "sidebarThreadSortOrder": {
+      "default": "updated_at",
+      "enum": [
+        "updated_at",
+        "created_at"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "sidebarWorkingShelfEnabled": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "snapShotAnimations": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "snapShotEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "snapShotFlash": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "snapShotIncludeAccessibility": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "snapShotPlaySound": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "snapShotShortcut": {
+      "default": {
+        "kind": "both-shift-keys"
+      },
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "snapShotSound": {
+      "default": "soft-pop",
+      "enum": [
+        "soft-pop",
+        "camera-shutter"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "speechCorrectionWord": {
+      "default": "",
+      "max": 50,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "speechCustomWords": {
+      "default": [],
+      "reach": "desktop-only",
+      "type": "array"
+    },
+    "speechLanguage": {
+      "default": "auto",
+      "max": 16,
+      "min": 2,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "speechPostProcessingPrompt": {
+      "default": {
+        "customInstructions": "",
+        "mode": "default"
+      },
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "speechRemoveFillerWords": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "speechSilenceFiltering": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "speechStreaming": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "speechTranslateToEnglish": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "threadDetailsItems": {
+      "default": {},
+      "reach": "desktop-only",
+      "type": "object"
+    },
+    "threadDetailsOrder": {
+      "default": [],
+      "reach": "desktop-only",
+      "type": "array"
+    },
+    "threadDetailsUsageEnabled": {
+      "default": false,
+      "deprecated": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "threadPopoutWindowsEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "timestampFormat": {
+      "default": "locale",
+      "enum": [
+        "locale",
+        "12-hour",
+        "24-hour"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "toolCallVisibility": {
+      "default": "showAll",
+      "enum": [
+        "showAll",
+        "hideSuccessful",
+        "hideAll",
+        "zen"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "usageLimitsShowUsed": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "voiceMicrophone": {
+      "default": "",
+      "deprecated": true,
+      "reach": "desktop-only",
+      "type": "string"
+    },
+    "voiceMicrophones": {
+      "default": [],
+      "reach": "desktop-only",
+      "type": "array"
+    },
+    "voiceShortcutMode": {
+      "default": "auto",
+      "enum": [
+        "auto",
+        "hold",
+        "toggle"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "wordWrap": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    }
+  },
+  "desktopSettings": {
+    "customFrontend": {
+      "default": null,
+      "reach": "desktop-only",
+      "type": "object|null"
+    },
+    "linuxPasswordStore": {
+      "default": "auto",
+      "enum": [
+        "auto",
+        "gnome-libsecret",
+        "kwallet",
+        "kwallet5",
+        "kwallet6"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "localEnvironmentEnabled": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "mainWindowBounds": {
+      "bookkeeping": true,
+      "default": null,
+      "minHeight": 360,
+      "minWidth": 400,
+      "reach": "desktop-only",
+      "type": "object|null"
+    },
+    "mainWindowMaximized": {
+      "bookkeeping": true,
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "serverExposureMode": {
+      "default": "local-only",
+      "enum": [
+        "local-only",
+        "network-accessible"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "tailscaleServeEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "tailscaleServePort": {
+      "default": 443,
+      "max": 65535,
+      "min": 1,
+      "reach": "desktop-only",
+      "type": "integer"
+    },
+    "updateChannel": {
+      "default": "latest",
+      "enum": [
+        "latest",
+        "nightly"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
+    "updateChannelConfiguredByUser": {
+      "bookkeeping": true,
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "wslBackendEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "wslDistro": {
+      "default": null,
+      "reach": "desktop-only",
+      "type": "string|null"
+    },
+    "wslOnly": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    }
+  },
+  "keybindings": {
+    "commands": [
+      "appearance.cycle",
+      "chat.citeSelection",
+      "chat.find",
+      "chat.new",
+      "chat.newLocal",
+      "chat.newWithoutProject",
+      "commandPalette.toggle",
+      "composer.branch",
+      "composer.cycleHost",
+      "composer.decreaseEffort",
+      "composer.dictation",
+      "composer.effort",
+      "composer.host",
+      "composer.increaseEffort",
+      "composer.mode",
+      "composer.previousWorktree",
+      "composer.sendAlternate",
+      "composer.sendAndNewThread",
+      "composer.sendAndNextThread",
+      "composer.sendBackground",
+      "composer.stash",
+      "composer.workspace",
+      "diff.toggle",
+      "editor.openFavorite",
+      "filePicker.toggle",
+      "modelPicker.jump.1",
+      "modelPicker.jump.2",
+      "modelPicker.jump.3",
+      "modelPicker.jump.4",
+      "modelPicker.jump.5",
+      "modelPicker.jump.6",
+      "modelPicker.jump.7",
+      "modelPicker.jump.8",
+      "modelPicker.jump.9",
+      "modelPicker.nextProvider",
+      "modelPicker.previousProvider",
+      "modelPicker.toggle",
+      "navigation.back",
+      "navigation.forward",
+      "preview.find",
+      "preview.focusUrl",
+      "preview.refresh",
+      "preview.resetZoom",
+      "preview.toggle",
+      "preview.zoomIn",
+      "preview.zoomOut",
+      "projectSearch.toggle",
+      "pullRequest.copyNumber",
+      "rightPanel.close",
+      "rightPanel.new",
+      "rightPanel.toggle",
+      "rightPanel.toggleMaximized",
+      "sidebar.toggle",
+      "terminal.close",
+      "terminal.new",
+      "terminal.next",
+      "terminal.previous",
+      "terminal.split",
+      "terminal.splitVertical",
+      "terminal.toggle",
+      "theme.select",
+      "themeEditor.toggle",
+      "thread.copyReference",
+      "thread.editQueuedMessage",
+      "thread.jump.1",
+      "thread.jump.2",
+      "thread.jump.3",
+      "thread.jump.4",
+      "thread.jump.5",
+      "thread.jump.6",
+      "thread.jump.7",
+      "thread.jump.8",
+      "thread.jump.9",
+      "thread.next",
+      "thread.nextTurn",
+      "thread.pin",
+      "thread.popout",
+      "thread.previous",
+      "thread.previousTurn",
+      "thread.recent.next",
+      "thread.recent.previous",
+      "thread.regenerateTitle",
+      "thread.settle",
+      "thread.steerQueuedMessage",
+      "thread.stop",
+      "thread.toggleRead",
+      "thread.undo",
+      "threadPanel.toggle",
+      "usage.cost",
+      "usage.limits",
+      "usage.open",
+      "usage.period.day",
+      "usage.period.month",
+      "usage.period.quarter",
+      "usage.period.week",
+      "usage.tokens",
+      "view.reopenClosed",
+      "workspace.focusNext",
+      "workspace.focusPrevious"
+    ],
+    "dynamicCommandPattern": "script.<id>.run",
+    "grammar": {
+      "keyAliases": {
+        "esc": "escape",
+        "space": " "
+      },
+      "modifierAliases": {
+        "cmd": "meta",
+        "control": "ctrl",
+        "option": "alt"
+      },
+      "modifiers": [
+        "alt",
+        "ctrl",
+        "meta",
+        "mod",
+        "shift"
+      ],
+      "separator": "+",
+      "singleChordOnly": true,
+      "whenOperators": [
+        "!",
+        "&&",
+        "||",
+        "(",
+        ")"
+      ]
+    },
+    "maxCount": 256,
+    "maxKeyLength": 64,
+    "maxScriptIdLength": 24,
+    "maxWhenDepth": 64,
+    "maxWhenLength": 256,
+    "scriptIdPattern": "^[a-z0-9][a-z0-9-]*$"
+  },
+  "providers": {
+    "alwaysDisabledDrivers": [
+      "grok"
+    ],
+    "defaultDisabledDrivers": [
+      "antigravity",
+      "cursor",
+      "fx",
+      "kiro",
+      "muse",
+      "opencode",
+      "pi"
+    ],
+    "defaultEnabledInstances": [
+      "claudeAgent",
+      "codex"
+    ]
+  },
+  "runtimeVersion": "0.1.17",
+  "schemaVersion": 1,
+  "sidebarRowLayout": {
+    "cannotHide": [
+      "spacer",
+      "title"
+    ],
+    "defaultLayout": {
+      "bottom": [
+        "environment:wide",
+        "spacer",
+        "terminals",
+        "subagents",
+        "pullRequest",
+        "issues",
+        "agents"
+      ],
+      "hidden": [
+        "branch:wide"
+      ],
+      "middle": [
+        "title"
+      ],
+      "top": [
+        "projectIcon",
+        "projectName",
+        "spacer",
+        "time"
+      ]
+    },
+    "emptyMeansDefault": true,
+    "itemForms": {
+      "branch": [
+        "wide",
+        "compact"
+      ],
+      "environment": [
+        "wide",
+        "compact"
+      ],
+      "title": [
+        "truncate",
+        "wrap"
+      ]
+    },
+    "itemIds": [
+      "title",
+      "projectIcon",
+      "projectName",
+      "environment",
+      "branch",
+      "terminals",
+      "pullRequest",
+      "issues",
+      "agents",
+      "subagents",
+      "time",
+      "spacer"
+    ],
+    "keepAllowedValues": [
+      [],
+      [
+        "middle",
+        "bottom"
+      ]
+    ],
+    "lines": [
+      "top",
+      "middle",
+      "bottom",
+      "hidden"
+    ],
+    "maxSpacers": 6,
+    "repeatableItems": [
+      "spacer"
+    ],
+    "specialKeys": [
+      "keep"
+    ]
+  },
+  "sourceCommit": "7d83e0cad934e53da313b1e4e410695d9706669d",
+  "sourceRepo": "pingdotgg/t3code",
+  "sourceTag": "v0.1.17",
+  "themes": {
+    "backgroundExtensions": [
+      "webp",
+      "png",
+      "jpg",
+      "jpeg"
+    ],
+    "builtInIds": [
+      "ember",
+      "grove",
+      "iris",
+      "ocean",
+      "t3-chat"
+    ],
+    "colorRoles": [
+      "accent",
+      "accentForeground",
+      "accentSurface",
+      "accentSurfaceForeground",
+      "border",
+      "canvas",
+      "chrome",
+      "codeBackground",
+      "codeForeground",
+      "error",
+      "errorForeground",
+      "errorSurface",
+      "focus",
+      "iconMuted",
+      "input",
+      "messageAction",
+      "messageActionForeground",
+      "messageActionHover",
+      "messageForeground",
+      "messageSurface",
+      "muted",
+      "mutedForeground",
+      "placeholder",
+      "searchMatchActiveBackground",
+      "searchMatchActiveForeground",
+      "searchMatchBackground",
+      "searchMatchForeground",
+      "secondary",
+      "secondaryForeground",
+      "secondaryLabel",
+      "sidebar",
+      "sidebarBorder",
+      "sidebarControlSurface",
+      "sidebarForeground",
+      "sidebarMutedForeground",
+      "sidebarRowActive",
+      "sidebarRowHover",
+      "sidebarRowSelected",
+      "surface",
+      "surfaceOverlay",
+      "surfaceRaised",
+      "terminalBackground",
+      "terminalCursor",
+      "terminalForeground",
+      "terminalScrollbar",
+      "terminalScrollbarHover",
+      "terminalSelection",
+      "text",
+      "textMuted",
+      "toolbar",
+      "toolbarBorder",
+      "toolbarControl",
+      "toolbarControlForeground",
+      "toolbarControlHover",
+      "toolbarForeground",
+      "update",
+      "updateForeground",
+      "updateSurface",
+      "warning",
+      "warningForeground",
+      "warningSurface"
+    ],
+    "cssHooks": [
+      {
+        "selector": "[data-slot=\"sidebar\"]",
+        "styles": "app sidebar"
+      },
+      {
+        "selector": "[data-slot=\"sidebar-inner\"]",
+        "styles": "sidebar surface"
+      },
+      {
+        "selector": "[data-thread-item]",
+        "styles": "sidebar thread row"
+      },
+      {
+        "selector": "[data-slot=\"project-monogram\"]",
+        "styles": "project icon with letters; its svg holds the tile"
+      },
+      {
+        "selector": "[data-chat-header]",
+        "styles": "chat header"
+      },
+      {
+        "selector": "[data-workspace-area=\"conversation\"]",
+        "styles": "chat area, behind the messages"
+      },
+      {
+        "selector": ".messages-timeline-scroll",
+        "styles": "chat scroller"
+      },
+      {
+        "selector": "[data-timeline-row-kind]",
+        "styles": "chat row, such as =\"message\" or =\"work\""
+      },
+      {
+        "selector": "[data-message-role=\"user\"]",
+        "styles": "user message row"
+      },
+      {
+        "selector": "[data-user-message-bubble]",
+        "styles": "user message bubble"
+      },
+      {
+        "selector": "[data-message-role=\"assistant\"]",
+        "styles": "assistant message row"
+      },
+      {
+        "selector": ".chat-markdown",
+        "styles": "assistant text"
+      },
+      {
+        "selector": ".chat-markdown-codeblock",
+        "styles": "code block"
+      },
+      {
+        "selector": "[data-chat-composer-form]",
+        "styles": "composer"
+      },
+      {
+        "selector": "[data-slot=\"composer-host\"]",
+        "styles": "composer card"
+      },
+      {
+        "selector": ".composer-tiptap",
+        "styles": "composer text"
+      },
+      {
+        "selector": "[data-thread-details-card]",
+        "styles": "thread details card"
+      },
+      {
+        "selector": "[data-thread-terminal-drawer]",
+        "styles": "terminal drawer"
+      },
+      {
+        "selector": "[data-settings-page-scroll]",
+        "styles": "settings page"
+      },
+      {
+        "selector": "[data-slot=\"button\"]",
+        "styles": "button"
+      },
+      {
+        "selector": "[data-slot=\"input\"]",
+        "styles": "text input"
+      },
+      {
+        "selector": "[data-slot=\"switch\"]",
+        "styles": "switch"
+      },
+      {
+        "selector": "[data-slot=\"select-trigger\"]",
+        "styles": "select"
+      },
+      {
+        "selector": "[data-slot=\"dialog-popup\"]",
+        "styles": "dialog"
+      },
+      {
+        "selector": "[data-slot=\"popover-popup\"]",
+        "styles": "popover"
+      },
+      {
+        "selector": "[data-slot=\"menu-popup\"]",
+        "styles": "menu"
+      },
+      {
+        "selector": "[data-slot=\"tooltip-popup\"]",
+        "styles": "tooltip"
+      },
+      {
+        "selector": "[data-slot=\"scroll-area-scrollbar\"]",
+        "styles": "overlay scrollbar"
+      },
+      {
+        "selector": "[data-slot=\"scroll-area-thumb\"]",
+        "styles": "overlay scrollbar thumb"
+      }
+    ],
+    "maxBackgroundBytes": 16777216,
+    "maxCssLength": 100000,
+    "maxFileBytes": 616384,
+    "maxThemes": 32,
+    "maxTotalBytes": 2097152,
+    "reservedIds": [
+      "dark",
+      "ember",
+      "grove",
+      "iris",
+      "light",
+      "ocean",
+      "system",
+      "t3-chat",
+      "t3-chat-dark",
+      "t3-code",
+      "t3-ember",
+      "t3-grove",
+      "t3-iris",
+      "t3-ocean"
+    ]
+  }
+}
