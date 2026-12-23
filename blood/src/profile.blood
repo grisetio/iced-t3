@@ -1,0 +1,158 @@
+namespace profile
+
+pub struct Document {
+    pub target: str
+    pub path: str
+    pub mode: u32
+    pub dir_mode: u32
+    pub modified: bool
+    pub parents: Vec<Vec<str>>
+    nullable: Vec<Vec<str>>
+    before: Option<str>
+    present: bool
+    root: json.Value
+}
+
+pub fn open(
+    target: manifest.Target,
+    data: Option<Vec<u8>>,
+    parents: Vec<Vec<str>>,
+    wrapper_key: Option<str>,
+    nullable: Vec<Vec<str>>,
+) -> Document fails { errors.Error } {
+    let record: bool = target.format is .Record
+    let doc: Document = Document {
+        target: target.id.clone(),
+        path: target.path.clone(),
+        mode: target.mode,
+        dir_mode: target.dir_mode ?? 0o755,
+        modified: false,
+        parents: [],
+        nullable: nullable.clone(),
+        before: .None,
+        present: record,
+        root: if record { .Object([]) } else { .List([]) },
+    }
+    let .Some(bytes) = data else { return doc }
+    let root: json.Value = json.parse(bytes, target.path)?
+    let expected: bool = if record { root is .Object(_) } else { root is .List(_) }
+    if !expected { fail errors.conflict("${target.path}: unexpected JSON root type") }
+    doc.before = .Some(sys_posix.sha256_hex(bytes))
+    doc.parents = parents.clone()
+    if record && wrapper_key is .Some(key) && json.has(root, key) {
+        root = unwrap(root, key, target.id)?
+        doc.modified = true
+    }
+    doc.present = true
+    doc.root = root
+    doc
+}
+
+pub fn Document.lookup(doc: Document, path: Vec<str>) -> Option<view json.Value> from { doc } fails { errors.Error } {
+    if doc.present { descend(doc.root, path, 0, doc.nullable)? } else { .None }
+}
+
+pub fn Document.fetch(doc: Document, path: Vec<str>) -> Option<json.Value> fails { errors.Error } {
+    if doc.lookup(path)? is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+pub fn Document.has_object(doc: Document, path: Vec<str>) -> bool fails { errors.Error } {
+    if doc.lookup(path)? is .Some(found) { found is .Object(_) } else { false }
+}
+
+pub fn Document.rule_count(doc: Document) -> u64 { if doc.root is .List(rules) { rules.len() } else { 0 } }
+
+pub fn Document.is_nullable(doc: Document, path: Vec<str>) -> bool { doc.nullable.contains(path) }
+
+pub fn Document.put(mut doc: Document, path: Vec<str>, move value: json.Value, track_parents: bool) fails { errors.Error } {
+    doc.modified = true
+    if path.is_empty() {
+        if !(value is .List(_)) { fail errors.conflict("a json-array target requires an array") }
+        doc.present = true
+        doc.root = value
+        return
+    }
+    let prefix: Vec<str> = []
+    for i in 0..path.len() - 1 {
+        prefix.push(path[i].clone())
+        let missing: bool = if doc.lookup(prefix)? is .Some(found) {
+            if found is .Null && doc.is_nullable(prefix) {
+                true
+            } else {
+                if !(found is .Object(_)) { fail non_object_ancestor() }
+                false
+            }
+        } else { true }
+        if missing && track_parents && !doc.parents.contains(prefix) { doc.parents.push(prefix.clone()) }
+    }
+    let root: json.Value = std.mem.replace(mut doc.root, .Null)
+    doc.root = json.put(move root, path, 0, move value)
+}
+
+pub fn Document.delete(mut doc: Document, path: Vec<str>, prune: bool) fails { errors.Error } {
+    if doc.lookup(path)? is .Some(_) { doc.drop(path) }
+    if !prune { return }
+    let parent: Vec<str> = path.clone()
+    while parent.len() > 1 {
+        parent.truncate(parent.len() - 1)
+        if !doc.parents.contains(parent) { continue }
+        if doc.lookup(parent)? is .Some(found) {
+            if !(found is .Object(entries) && entries.is_empty()) { return }
+            doc.drop(parent)
+        }
+        doc.parents.retain { known => known != parent }
+    }
+}
+
+pub fn Document.replacement(doc: Document) -> commit.Replacement {
+    let data: Vec<u8> = []
+    data.push_str(json.pretty(doc.root))
+    commit.Replacement {
+        role: .Target,
+        path: doc.path.clone(),
+        data,
+        mode: doc.mode,
+        dir_mode: doc.dir_mode,
+        before: doc.before.clone(),
+    }
+}
+
+priv fn Document.drop(mut doc: Document, path: Vec<str>) {
+    let root: json.Value = std.mem.replace(mut doc.root, .Null)
+    doc.root = json.drop_key(move root, path, 0)
+    doc.modified = true
+}
+
+priv fn non_object_ancestor() -> errors.Error { errors.conflict("a managed path has a non-object ancestor") }
+
+priv fn descend(node: json.Value, path: Vec<str>, at: u64, nullable: Vec<Vec<str>>) -> Option<view json.Value> from { node } fails { errors.Error } {
+    if at == path.len() { return .Some(node) }
+    if node is .Null && at > 0 && covers(nullable, path, at) { return .None }
+    let .Object(_) = node else { fail non_object_ancestor() }
+    let .Some(child) = json.get(node, path[at]) else { return .None }
+    descend(child, path, at + 1, nullable)?
+}
+
+priv fn covers(nullable: Vec<Vec<str>>, path: Vec<str>, length: u64) -> bool {
+    for known in nullable {
+        if known.len() == length && shape.is_prefix(known, path) { return true }
+    }
+    false
+}
+
+priv fn unwrap(root: json.Value, key: str, target: str) -> json.Value fails { errors.Error } {
+    let .Some(inner) = json.get(root, key) else { return root.clone() }
+    let .Object(wrapped) = inner else { fail errors.conflict("$target: malformed legacy settings wrapper") }
+    let .Object(entries) = root else { fail errors.conflict("$target: malformed legacy settings wrapper") }
+    let merged: Vec<json.Entry> = []
+    for entry in entries {
+        if entry.key == key { continue }
+        if json.get(inner, entry.key) is .Some(other) {
+            if !json.equal(entry.value, other) { fail errors.conflict("$target: ambiguous wrapped/flat collision") }
+            continue
+        }
+        merged.push(entry.clone())
+    }
+    for entry in wrapped { merged.push(entry.clone()) }
+    .Object(merged)
+}

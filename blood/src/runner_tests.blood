@@ -1,0 +1,304 @@
+namespace runner
+
+const NOON: i64 = 1_766_491_200_000
+const TARGETS: str = r#"{
+  "server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600", "consumer": "server", "persistence": "sparse"},
+  "client": {"relativePath": "client.json", "format": "json-object", "permissions": "0600", "consumer": "desktop", "persistence": "dense", "deferLocks": ["@BASE@/Lock"]},
+  "keys": {"relativePath": "keys.json", "format": "json-array", "permissions": "0600"},
+  "themes": {"relativePath": "themes", "format": "theme-files", "permissions": "0644", "themeBackgroundPrecedence": ["webp", "png", "jpg", "jpeg"]}
+}"#
+const DENSE_MIGRATION: str = r#"{"id": "reconcile-dense-defaults", "version": 1, "kind": "reconcileDenseDefaults", "target": "client", "params": {"target": "client"}}"#
+
+pub layer commit.Checkpoint.At(name: str): commit.Checkpoint {
+    fn reach(at: str) fails { commit.Crash } {
+        if at == name { fail commit.Crash { at: at.clone() } }
+    }
+}
+
+struct Parts {
+    operations: str = ""
+    themes: str = ""
+    migrations: str = ""
+    nullable: str = ""
+    targets: str = TARGETS
+}
+
+priv fn manifest_v2(base: str, parts: Parts) -> str {
+    let text: str = r#"{"schemaVersion": 2, "runtimeVersion": "9.0", "defaults": {}, "capabilities": {"serverClientSettingsSync": "unknown"}, "#
+    text.push(r#""targets": "#)
+    text.push(parts.targets)
+    text.push(r#", "operations": ["#)
+    text.push(parts.operations)
+    text.push(r#"], "themes": {"#)
+    text.push(parts.themes)
+    text.push(r#"}, "migrations": ["#)
+    text.push(parts.migrations)
+    text.push(r#"], "nullableAncestors": {"#)
+    text.push(parts.nullable)
+    text.push("}}")
+    text.replace("@BASE@", base)
+}
+
+priv fn atomic(target: str, key: str, value: str, extra: str) -> str {
+    let text: str = r#"{"id": "@TARGET@.@KEY@", "target": "@TARGET@", "path": ["@KEY@"], "mode": "default", "strategy": "atomic", "value": @VALUE@, "expectedPersistedForms": [@VALUE@], "retire": "removeKey"@EXTRA@}"#
+    text.replace("@TARGET@", target).replace("@KEY@", key).replace("@VALUE@", value).replace("@EXTRA@", extra)
+}
+
+priv fn put(path: str, text: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.os.mkdir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "absent",
+        std.Malformed { .. } => "binary",
+    }
+}
+
+priv fn compact(text: str) -> str { json.canonical(json.parse(text, "test") catch { errors.Error { .. } => .Null }) }
+
+priv fn doc(path: str) -> str needs { std.sys.Fs } { compact(text_of(path)) }
+
+priv fn request(base: str) -> Request {
+    Request {
+        state_dir: "$base/state",
+        manifest: "$base/manifest.json",
+        database: .None,
+        operations: [],
+        all: false,
+        now_ms: NOON,
+        timeout_ms: 50,
+    }
+}
+
+priv fn apply_as(request: Request) -> str needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} {
+    try { summarize(apply(request)?) } catch {
+        errors.Error { kind, .. } => "exit ${errors.exit_code(kind)}",
+        commit.Crash { at } => "crash $at",
+    }
+}
+
+priv fn preview_as(request: Request) -> str needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } {
+    try { summarize(preview(request)?) } catch { errors.Error { kind, .. } => "exit ${errors.exit_code(kind)}" }
+}
+
+priv fn summarize(report: Report) -> str {
+    let words: Vec<str> = []
+    for event in report.events {
+        let place: str = if event.path.is_empty() { event.id } else { std.text.join(event.path, ".") }
+        words.push("$place:${event.action.name()}")
+    }
+    if report.recovered { words.push("recovered") }
+    if report.pending_recovery { words.push("pending-recovery") }
+    if report.pending_exit { words.push("pending-exit") }
+    if !report.changed { words.push("clean") }
+    std.text.join(words, " ")
+}
+
+priv fn run_with(base: str, parts: Parts, now_ms: i64) -> str needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.os.Errno, std.sys.IoError } {
+    put("$base/manifest.json", manifest_v2(base, parts))?
+    apply_as(Request { now_ms, ..request(base) })
+}
+
+priv fn ledger_field(base: str, key: str) -> str needs { std.sys.Fs } {
+    let document: json.Value = json.parse(text_of("$base/state/${ledger.FILE}"), "ledger") catch { errors.Error { .. } => return "absent" }
+    if json.get(document, key) is .Some(value) { json.canonical(value) } else { "missing" }
+}
+
+test "a null ancestor listed by the manifest is replaced and others conflict" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-null")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let op: str = r#"{"id": "o", "target": "server", "path": ["models", "a"], "mode": "default", "strategy": "recordEntry", "value": {"x": 1}, "expectedPersistedForms": [{"x": 1}], "retire": "removeEntryIfOwned"}"#
+        put("$base/state/settings.json", r#"{"models": null}"#)?
+        assert run_with(base, Parts { operations: op.clone() }, NOON)? == "exit 5"
+        assert doc("$base/state/settings.json") == r#"{"models":null}"#
+        assert run_with(base, Parts { operations: op.clone(), nullable: r#""server": [["models"]]"# }, NOON)? == "models.a:applied"
+        assert doc("$base/state/settings.json") == r#"{"models":{"a":{"x":1}}}"#
+        assert run_with(base, Parts { operations: op.clone(), nullable: r#""server": [["models"]]"# }, NOON)? == "models.a:unchanged clean"
+        assert run_with(base, Parts {}, NOON)? == "models.a:retired"
+        assert doc("$base/state/settings.json") == r#"{"models":{}}"#
+    }
+}
+
+test "a declared wrapper key is flattened once and collisions conflict" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-wrap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let targets: str = TARGETS.replace(r#""persistence": "dense""#, r#""persistence": "dense", "legacyWrapperKey": "settings""#)
+        put("$base/state/client.json", r#"{"settings": {"a": 1, "b": 2}, "b": 2, "c": 3}"#)?
+        assert run_with(base, Parts { operations: atomic("client", "d", "4", ""), targets: targets.clone() }, NOON)? == "d:applied"
+        assert doc("$base/state/client.json") == r#"{"a":1,"b":2,"c":3,"d":4}"#
+        put("$base/state/client.json", r#"{"settings": {"a": 1}, "a": 2}"#)?
+        assert run_with(base, Parts { operations: atomic("client", "d", "4", ""), targets: targets.clone() }, NOON)? == "exit 5"
+        assert run_with(base, Parts { operations: atomic("client", "d", "4", "") }, NOON)? == "d:preserved-user-edit clean"
+    }
+}
+
+test "unset forms count as absent on first management only" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-unset")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let unset: str = r#", "unsetForms": ["locale", 2]"#
+        let parts: Parts = Parts { operations: atomic("client", "clock", "\"24-hour\"", unset) }
+        put(file, r#"{"clock": "locale", "z": 0}"#)?
+        assert run_with(base, Parts { operations: atomic("client", "clock", "\"24-hour\"", "") }, NOON)? == "clock:preserved-user-edit"
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        assert run_with(base, parts, NOON)? == "clock:applied"
+        assert doc(file) == r#"{"clock":"24-hour","z":0}"#
+        assert !ledger_field(base, "units").contains("locale")
+        assert ledger_field(base, "schemaVersion") == "1"
+        put(file, r#"{"clock": "locale", "z": 0}"#)?
+        assert run_with(base, parts, NOON)? == "clock:preserved-user-edit clean"
+        assert doc(file) == r#"{"clock":"locale","z":0}"#
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        put(file, r#"{"clock": 2.0}"#)?
+        assert run_with(base, parts, NOON)? == "clock:applied"
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        put(file, r#"{"clock": "12-hour"}"#)?
+        assert run_with(base, parts, NOON)? == "clock:preserved-user-edit"
+    }
+}
+
+test "seeded settings are never treated as unset" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-seeded")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let op: str = atomic("client", "clock", "\"24-hour\"", r#", "unsetForms": ["locale"]"#)
+        let seed: str = op.replace(r#""default""#, r#""seedOnce""#).replace("removeKey", "none")
+        put(file, r#"{"clock": "locale"}"#)?
+        assert run_with(base, Parts { operations: seed.clone() }, NOON)? == "clock:applied"
+        put(file, r#"{"clock": "locale"}"#)?
+        assert run_with(base, Parts { operations: seed.clone() }, NOON)? == "clock:preserved-user-edit clean"
+        assert run_with(base, Parts { operations: op.clone(), migrations: DENSE_MIGRATION }, NOON)? == "reconcile-dense-defaults:unchanged clock:preserved-user-edit"
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        put("$base/state/old.json", r#"["clock"]"#)?
+        let import: str = r#"{"id": "import", "version": 1, "kind": "importLegacySeedLedger", "target": "client", "params": {"legacyRelativePath": "old.json"}}"#
+        let both: str = "$DENSE_MIGRATION, $import"
+        assert run_with(base, Parts { operations: op.clone(), migrations: both }, NOON)? == "import:migrated reconcile-dense-defaults:unchanged clock:preserved-user-edit"
+        assert doc(file) == r#"{"clock":"locale"}"#
+    }
+}
+
+test "the dense default migration reconsiders tracked built-in values once" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-dense")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let old: str = "${atomic("client", "clock", "\"24-hour\"", "")}, ${atomic("client", "wrap", "true", "")}"
+        put(file, r#"{"clock": "locale", "wrap": "mine"}"#)?
+        assert run_with(base, Parts { operations: old }, NOON)? == "clock:preserved-user-edit wrap:preserved-user-edit"
+        assert ledger_field(base, "schemaVersion") == "1"
+        let unset: str = "${atomic("client", "clock", "\"24-hour\"", r#", "unsetForms": ["locale"]"#)}, ${atomic("client", "wrap", "true", r#", "unsetForms": [false]"#)}"
+        assert run_with(base, Parts { operations: unset.clone() }, NOON)? == "clock:preserved-user-edit wrap:preserved-user-edit clean"
+        let limited: str = DENSE_MIGRATION.replace(r#"{"target": "client"}"#, r#"{"target": "client", "paths": [["wrap"]]}"#)
+        put("$base/manifest.json", manifest_v2(base, Parts { operations: unset.clone(), migrations: limited }))?
+        assert preview_as(request(base)) == "reconcile-dense-defaults:unchanged clock:preserved-user-edit wrap:preserved-user-edit"
+        let parts: Parts = Parts { operations: unset.clone(), migrations: DENSE_MIGRATION }
+        put("$base/manifest.json", manifest_v2(base, parts))?
+        assert preview_as(request(base)) == "clock:migrated clock:applied wrap:preserved-user-edit"
+        assert doc(file) == r#"{"clock":"locale","wrap":"mine"}"#
+        assert run_with(base, parts, NOON)? == "clock:migrated clock:applied wrap:preserved-user-edit"
+        assert doc(file) == r#"{"clock":"24-hour","wrap":"mine"}"#
+        assert ledger_field(base, "completedMigrations") == r#"[{"id":"reconcile-dense-defaults","version":1}]"#
+        put(file, r#"{"clock": "locale", "wrap": "mine"}"#)?
+        assert run_with(base, parts, NOON)? == "clock:preserved-user-edit wrap:preserved-user-edit clean"
+    }
+}
+
+test "the dense default migration completes on a fresh profile" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-fresh")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        assert run_with(base, Parts { migrations: DENSE_MIGRATION }, NOON)? == "reconcile-dense-defaults:unchanged"
+        assert ledger_field(base, "completedMigrations") == r#"[{"id":"reconcile-dense-defaults","version":1}]"#
+    }
+}
+
+test "number forms match by value while member identities stay exact" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-number")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        put(file, r#"{"n": 2.0, "list": [2.0]}"#)?
+        let members: str = r#"{"id": "list", "target": "server", "path": ["list"], "mode": "default", "strategy": "setMembers", "value": [2], "expectedPersistedForms": [[2]], "retire": "removeOwnedMembers"}"#
+        assert run_with(base, Parts { operations: "${atomic("server", "n", "2", "")}, $members" }, NOON)? == "n:unchanged list:applied"
+        assert doc(file) == r#"{"list":[2.0,2],"n":2.0}"#
+        assert run_with(base, Parts {}, NOON)? == "list:retired n:retired"
+        assert doc(file) == r#"{"list":[2.0]}"#
+    }
+}
+
+test "a later reset is respected even when the managed value was the built-in one" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-reset")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let unset: str = r#", "unsetForms": ["locale"]"#
+        let stock: str = atomic("client", "clock", "\"12-hour\"", unset).replace(r#"["12-hour"]"#, r#"["12-hour", {"__iced_t3_absent__": true}]"#)
+        assert run_with(base, Parts { operations: stock }, NOON)? == "clock:unchanged"
+        put(file, r#"{"clock": "locale"}"#)?
+        assert run_with(base, Parts { operations: atomic("client", "clock", "\"24-hour\"", unset) }, NOON)? == "clock:preserved-user-edit clean"
+        assert doc(file) == r#"{"clock":"locale"}"#
+    }
+}
+
+test "the dense default migration leaves settings seeded by older tools alone" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-legacy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let seeds: str = IMPORT_SEEDS.replace(r#""server""#, r#""client""#)
+        put(file, r#"{"clock": "locale", "zone": "locale"}"#)?
+        put("$base/state/$SEEDS", r#"["clock"]"#)?
+        let plain: str = "${atomic("client", "clock", "\"24-hour\"", "")}, ${atomic("client", "zone", "\"utc\"", "")}"
+        assert run_with(base, Parts { operations: plain, migrations: seeds.clone() }, NOON)? == "import-seeds:migrated clock:preserved-user-edit zone:preserved-user-edit"
+        let unset: str = r#", "unsetForms": ["locale"]"#
+        let dense: str = "${atomic("client", "clock", "\"24-hour\"", unset)}, ${atomic("client", "zone", "\"utc\"", unset)}"
+        assert run_with(base, Parts { operations: dense, migrations: "$seeds, $DENSE_MIGRATION" }, NOON)? == "zone:migrated clock:preserved-user-edit zone:applied"
+        assert doc(file) == r#"{"clock":"locale","zone":"utc"}"#
+    }
+}
+
+test "the dense default migration leaves settings seeded by this tool alone" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-once")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let plain: str = atomic("client", "clock", "\"24-hour\"", "")
+        let seed: str = plain.replace(r#""default""#, r#""seedOnce""#).replace("removeKey", "none")
+        assert run_with(base, Parts { operations: seed }, NOON)? == "clock:applied"
+        assert run_with(base, Parts { operations: plain }, NOON)? == "clock:unchanged"
+        put(file, r#"{"clock": "locale"}"#)?
+        let dense: str = atomic("client", "clock", "\"24-hour\"", r#", "unsetForms": ["locale"]"#)
+        assert run_with(base, Parts { operations: dense, migrations: DENSE_MIGRATION.clone() }, NOON)? == "reconcile-dense-defaults:unchanged clock:preserved-user-edit"
+        assert doc(file) == r#"{"clock":"locale"}"#
+    }
+}

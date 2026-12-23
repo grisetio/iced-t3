@@ -1,0 +1,535 @@
+namespace ledger
+
+pub const FILE: str = ".iced-t3-ledger.json"
+pub const FILE_MODE: u32 = 0o600
+
+pub struct StampRecord {
+    pub path: Vec<str>
+    pub forms: Vec<json.Value>
+    pub group: Option<str>
+    pub dependency: Option<str>
+}
+
+pub struct Unit {
+    pub target: str
+    pub path: Vec<str>
+    pub operation: str
+    pub mode: manifest.Mode
+    pub strategy: manifest.Strategy
+    pub retire: manifest.Retire
+    pub forms: Vec<json.Value>
+    pub declared: Option<Vec<json.Value>>
+    pub owned: Option<Vec<json.Value>>
+    pub stamp: Option<StampRecord>
+}
+
+pub struct Seed {
+    pub target: str
+    pub path: Vec<str>
+    pub forms: Vec<json.Value>
+    pub record: json.Value
+}
+
+pub struct ThemeTarget {
+    pub id: str
+    pub path: str
+    pub mode: u32
+    pub dir_mode: u32
+}
+
+pub struct BackgroundRecord {
+    pub extension: str
+    pub digest: str
+}
+
+pub struct ThemeRecord {
+    pub id: str
+    pub digest: str
+    pub mode: manifest.Mode
+    pub retire: manifest.Retire
+    pub seeded: Option<bool>
+    pub background: Option<BackgroundRecord>
+}
+
+@derive(Eq)
+pub struct Completed {
+    pub id: str
+    pub version: i64
+}
+
+@derive(Eq)
+pub struct Marker {
+    pub target: str
+    pub path: Vec<str>
+}
+
+pub struct Ledger {
+    pub runtime: str
+    pub targets: Vec<manifest.Target>
+    pub theme_target: Option<ThemeTarget>
+    pub units: Vec<Unit>
+    pub seeded: Vec<Seed>
+    pub legacy: Vec<Marker>
+    pub themes: Vec<ThemeRecord>
+    pub completed: Vec<Completed>
+    pub parents: Vec<Marker>
+    pub deferred: Vec<str>
+}
+
+pub fn empty(runtime: str) -> Ledger {
+    Ledger {
+        runtime: runtime.clone(),
+        targets: [],
+        theme_target: .None,
+        units: [],
+        seeded: [],
+        legacy: [],
+        themes: [],
+        completed: [],
+        parents: [],
+        deferred: [],
+    }
+}
+
+pub fn find_unit(units: Vec<Unit>, target: str, path: Vec<str>) -> Option<u64> {
+    for i in 0..units.len() {
+        if units[i].path == path && units[i].target == target { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_seed(seeds: Vec<Seed>, target: str, path: Vec<str>) -> Option<u64> {
+    for i in 0..seeds.len() {
+        if seeds[i].path == path && seeds[i].target == target { return .Some(i) }
+    }
+    .None
+}
+
+pub fn has_marker(markers: Vec<Marker>, target: str, path: Vec<str>) -> bool {
+    for marker in markers {
+        if marker.path == path && marker.target == target { return true }
+    }
+    false
+}
+
+pub fn version(state: Ledger) -> i64 {
+    if !state.deferred.is_empty() { return 2 }
+    for unit in state.units {
+        if unit.stamp is .Some(_) { return 2 }
+    }
+    for theme in state.themes {
+        if theme.background is .Some(_) { return 2 }
+    }
+    1
+}
+
+pub fn encode(state: Ledger) -> json.Value {
+    let full: bool = version(state) == 2
+    let targets: Vec<json.Entry> = [json.field(target.id, encode_target(target, full)) for target in state.targets]
+    let units: Vec<json.Entry> = [json.field(shape.path_key(unit.target, unit.path), encode_unit(unit)) for unit in state.units]
+    let seeded: Vec<json.Entry> = [json.field(shape.path_key(seed.target, seed.path), seed.record.clone()) for seed in state.seeded]
+    let themes: Vec<json.Entry> = [json.field(theme.id, encode_theme(theme)) for theme in state.themes]
+    let completed: Vec<json.Value> = [
+        .Object([json.field("id", json.text(entry.id)), json.field("version", .Int(entry.version))]) for entry in state.completed
+    ]
+    let entries: Vec<json.Entry> = [
+        json.field("schemaVersion", .Int(if full { 2 } else { 1 })),
+        json.field("runtimeVersion", json.text(state.runtime)),
+        json.field("targets", .Object(targets)),
+        json.field("themeTarget", encode_theme_target(state.theme_target)),
+        json.field("units", .Object(units)),
+        json.field("seededUnits", .Object(seeded)),
+        json.field("legacySeeded", encode_markers(state.legacy)),
+        json.field("themes", .Object(themes)),
+        json.field("completedMigrations", .List(completed)),
+        json.field("createdParents", encode_parents(state.parents)),
+    ]
+    if full { entries.push(json.field("deferredTargets", json.texts(state.deferred))) }
+    .Object(entries)
+}
+
+pub fn decode(document: json.Value) -> Ledger fails { errors.Error } {
+    let .Int(schema) = shape.member(document, "schemaVersion", "ledger")? else { fail errors.validation("ledger: invalid schemaVersion") }
+    shape.require(schema == 1 || schema == 2, "ledger: unsupported schemaVersion (expected 1 or 2)")?
+    let full: bool = schema == 2
+    let needed: Vec<str> = ["schemaVersion", "runtimeVersion", "units", "themes", "completedMigrations"]
+    if full { needed.push("deferredTargets") }
+    shape.fields(document, "ledger", needed, ["targets", "themeTarget", "seededUnits", "legacySeeded", "createdParents"])?
+    let state: Ledger = empty(shape.name(document, "runtimeVersion", "ledger")?)
+    if json.has(document, "targets") { state.targets = decode_targets(document, full)? }
+    if json.get(document, "themeTarget") is .Some(value) && !(value is .Null) { state.theme_target = .Some(decode_theme_target(value)?) }
+    for entry in shape.object(document, "units", "ledger")?.view_of() { state.units.push(decode_unit(entry, full)?) }
+    if json.has(document, "seededUnits") {
+        for entry in shape.object(document, "seededUnits", "ledger")?.view_of() { state.seeded.push(decode_seed(entry)?) }
+    }
+    for unit in state.units { check_known(state.targets, unit.target)? }
+    for seed in state.seeded { check_known(state.targets, seed.target)? }
+    for entry in shape.object(document, "themes", "ledger")?.view_of() { state.themes.push(decode_theme(entry, full)?) }
+    shape.require(state.themes.is_empty() || state.theme_target is .Some(_), "ledger.themes requires ledger.themeTarget")?
+    for entry in shape.list(document, "completedMigrations", "ledger")?.view_of() {
+        shape.fields(entry, "ledger.completedMigrations", ["id", "version"], [])?
+        let done: Completed = Completed {
+            id: shape.name(entry, "id", "ledger.completedMigrations")?,
+            version: shape.version(entry, "version", "ledger.completedMigrations")?,
+        }
+        shape.require(!state.completed.contains(done), "ledger.completedMigrations: duplicate migration id/version")?
+        state.completed.push(done)
+    }
+    if json.has(document, "legacySeeded") { state.legacy = decode_markers(document)? }
+    if json.has(document, "createdParents") { state.parents = decode_parents(document)? }
+    if full {
+        state.deferred = shape.strings(document, "deferredTargets", "ledger")?
+        for id in state.deferred { manifest.check_target_id(id, "ledger.deferredTargets")? }
+    }
+    state
+}
+
+pub fn merge_targets(previous: Ledger, declared: manifest.Manifest, reserved: Vec<str>) -> Vec<manifest.Target> fails { errors.Error } {
+    let paths: Vec<str> = [target.path.clone() for target in declared.targets]
+    for path in reserved { paths.push(path.clone()) }
+    for migration in declared.migrations {
+        if migration.change is .ImportSeeds { path, .. } && !paths.contains(path) { paths.push(path.clone()) }
+    }
+    let merged: Vec<manifest.Target> = declared.targets.clone()
+    for old in historical_targets(previous)? {
+        if manifest.find_target(declared.targets, old.id) is .Some(current) {
+            if current.path == old.path {
+                if current.format != old.format { fail errors.conflict("target format changed in place") }
+                continue
+            }
+        } else if is_seeded_target(previous, old.id) {
+            merged.push(old.clone())
+        }
+        paths.push(old.path.clone())
+    }
+    shape.distinct_paths(paths)?
+    merged
+}
+
+pub fn unit_value(unit: Unit) -> json.Value { encode_unit(unit) }
+
+priv fn is_seeded_target(state: Ledger, id: str) -> bool {
+    for seed in state.seeded {
+        if seed.target == id { return true }
+    }
+    for marker in state.legacy {
+        if marker.target == id { return true }
+    }
+    false
+}
+
+priv fn historical_targets(state: Ledger) -> Vec<manifest.Target> fails { errors.Error } {
+    let targets: Vec<manifest.Target> = state.targets.clone()
+    let .Some(theme) = state.theme_target else { return targets }
+    let owned: bool = false
+    for record in state.themes {
+        if !(record.mode is .SeedOnce) { owned = true }
+    }
+    if !owned { return targets }
+    if manifest.find_target(targets, theme.id) is .Some(known) {
+        if !(known.format is .Themes) || known.path != theme.path { fail errors.conflict("inconsistent historical theme target") }
+        return targets
+    }
+    targets.push(manifest.Target {
+        id: theme.id.clone(),
+        path: theme.path.clone(),
+        format: .Themes,
+        mode: theme.mode,
+        dir_mode: .Some(theme.dir_mode),
+        defer_locks: [],
+        backgrounds: [],
+    })
+    targets
+}
+
+priv fn encode_target(target: manifest.Target, full: bool) -> json.Value {
+    let entries: Vec<json.Entry> = [
+        json.field("relativePath", json.text(target.path)),
+        json.field("format", json.text(target.format.name())),
+        json.field("permissions", json.text(shape.octal_text(target.mode))),
+    ]
+    if target.dir_mode is .Some(mode) { entries.push(json.field("dirPermissions", json.text(shape.octal_text(mode)))) }
+    if full && !target.defer_locks.is_empty() { entries.push(json.field("deferLocks", json.texts(target.defer_locks))) }
+    .Object(entries)
+}
+
+priv fn encode_theme_target(target: Option<ThemeTarget>) -> json.Value {
+    let .Some(theme) = target else { return .Null }
+    .Object([
+        json.field("targetId", json.text(theme.id)),
+        json.field("relativePath", json.text(theme.path)),
+        json.field("permissions", json.text(shape.octal_text(theme.mode))),
+        json.field("dirPermissions", json.text(shape.octal_text(theme.dir_mode))),
+    ])
+}
+
+priv fn encode_unit(unit: Unit) -> json.Value {
+    let entries: Vec<json.Entry> = [
+        json.field("target", json.text(unit.target)),
+        json.field("path", json.texts(unit.path)),
+        json.field("operationId", json.text(unit.operation)),
+        json.field("mode", json.text(unit.mode.name())),
+        json.field("strategy", json.text(unit.strategy.name())),
+        json.field("retire", json.text(unit.retire.name())),
+        json.field("expectedPersistedForms", .List(unit.forms.clone())),
+    ]
+    if unit.declared is .Some(members) { entries.push(json.field("declaredMembers", .List(members.clone()))) }
+    if unit.owned is .Some(members) { entries.push(json.field("ownedMembers", .List(members.clone()))) }
+    if unit.stamp is .Some(record) {
+        let fields: Vec<json.Entry> = [
+            json.field("path", json.texts(record.path)),
+            json.field("expectedPersistedForms", .List(record.forms.clone())),
+        ]
+        if record.group is .Some(group) { fields.push(json.field("coupledGroup", json.text(group))) }
+        if record.dependency is .Some(dependency) { fields.push(json.field("dependencyHash", json.text(dependency))) }
+        entries.push(json.field("stamp", .Object(fields)))
+    }
+    .Object(entries)
+}
+
+priv fn encode_theme(theme: ThemeRecord) -> json.Value {
+    let entries: Vec<json.Entry> = [
+        json.field("contentHash", json.text("sha256:${theme.digest}")),
+        json.field("mode", json.text(theme.mode.name())),
+        json.field("retire", json.text(theme.retire.name())),
+    ]
+    if theme.seeded is .Some(seeded) { entries.push(json.field("seeded", .Bool(seeded))) }
+    if theme.background is .Some(background) {
+        entries.push(json.field("background", .Object([
+            json.field("extension", json.text(background.extension)),
+            json.field("contentHash", json.text("sha256:${background.digest}")),
+        ])))
+    }
+    .Object(entries)
+}
+
+priv fn compare_paths(a: Vec<str>, b: Vec<str>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let order: Ordering = json.compare_text(a[i], b[i])
+        if !(order is .Equal) { return order }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn sorted_markers(markers: Vec<Marker>) -> Vec<Marker> {
+    let sorted: Vec<Marker> = markers.clone()
+    sorted.sort_by { a, b => {
+        let order: Ordering = json.compare_text(a.target, b.target)
+        if order is .Equal { compare_paths(a.path, b.path) } else { order }
+    } }
+    sorted
+}
+
+priv fn encode_markers(markers: Vec<Marker>) -> json.Value {
+    .List([.List([json.text(marker.target), json.texts(marker.path)]) for marker in sorted_markers(markers)])
+}
+
+priv fn encode_parents(parents: Vec<Marker>) -> json.Value {
+    let entries: Vec<json.Entry> = []
+    let paths: Vec<json.Value> = []
+    let sorted: Vec<Marker> = sorted_markers(parents)
+    for i in 0..sorted.len() {
+        paths.push(json.texts(sorted[i].path))
+        if i + 1 == sorted.len() || sorted[i + 1].target != sorted[i].target {
+            entries.push(json.field(sorted[i].target, .List(paths)))
+            paths = []
+        }
+    }
+    .Object(entries)
+}
+
+priv fn check_known(targets: Vec<manifest.Target>, id: str) fails { errors.Error } {
+    shape.require(manifest.find_target(targets, id) is .Some(_), "ledger: unit references a target missing from ledger.targets")?
+}
+
+priv fn decode_targets(document: json.Value, full: bool) -> Vec<manifest.Target> fails { errors.Error } {
+    let optional: Vec<str> = ["dirPermissions"]
+    if full { optional.push("deferLocks") }
+    let targets: Vec<manifest.Target> = []
+    for entry in shape.object(document, "targets", "ledger")?.view_of() {
+        targets.push(manifest.read_target(entry.key, entry.value, "ledger.targets.${entry.key}", optional)?)
+    }
+    manifest.check_targets(targets, [], "ledger.targets")?
+    targets
+}
+
+priv fn decode_theme_target(value: json.Value) -> ThemeTarget fails { errors.Error } {
+    let where_: str = "ledger.themeTarget"
+    shape.fields(value, where_, ["targetId", "relativePath", "permissions", "dirPermissions"], [])?
+    let id: str = shape.text(value, "targetId", where_)?
+    manifest.check_target_id(id, where_)?
+    let path: str = shape.text(value, "relativePath", where_)?
+    shape.relative_path(path, where_, false)?
+    ThemeTarget {
+        id,
+        path,
+        mode: shape.octal(shape.text(value, "permissions", where_)?, where_)?,
+        dir_mode: shape.octal(shape.text(value, "dirPermissions", where_)?, where_)?,
+    }
+}
+
+priv fn read_members(value: json.Value, key: str, strategy: manifest.Strategy, where_: str) -> Option<Vec<json.Value>> fails { errors.Error } {
+    if !json.has(value, key) { return .None }
+    shape.require(strategy.is_members(), "$where_: member lists are only valid for member strategies")?
+    let members: Vec<json.Value> = shape.values(value, key, where_)?
+    if strategy is .KeybindingRules {
+        keybindings.check_rules(.List(members.clone()), where_)?
+    } else {
+        let seen: Vec<str> = member_keys(members, strategy)
+        for i in 1..seen.len() { shape.require(seen[i - 1] != seen[i], "$where_: duplicate member")? }
+    }
+    .Some(members)
+}
+
+priv fn member_keys(members: Vec<json.Value>, strategy: manifest.Strategy) -> Vec<str> {
+    let keys: Vec<str> = []
+    for member in members {
+        keys.push(if strategy is .KeybindingRules { keybindings.identity(member) ?? "" } else { json.canonical(member) })
+    }
+    keys.sort()
+    keys
+}
+
+priv fn check_unit(value: json.Value, where_: str) fails { errors.Error } {
+    let path: Vec<str> = shape.segments(shape.member(value, "path", where_)?, where_, 0)?
+    manifest.check_target_id(shape.text(value, "target", where_)?, where_)?
+    if json.has(value, "operationId") { let _ = shape.name(value, "operationId", where_)? }
+    let seeded: bool = json.has(value, "mode") && manifest.read_mode(value, where_)? is .SeedOnce
+    if json.has(value, "expectedPersistedForms") { let _ = manifest.read_forms(value, where_)? }
+    if !json.has(value, "strategy") {
+        for key in ["retire", "ownedMembers", "declaredMembers"] { shape.require(!json.has(value, key), "$where_: $key requires a strategy")? }
+        return
+    }
+    let strategy: manifest.Strategy = manifest.read_strategy(value, where_)?
+    shape.require(!path.is_empty() || strategy is .KeybindingRules | .Atomic, "$where_: empty path requires an array strategy")?
+    shape.require(!(strategy is .RecordEntry) || path.len() >= 2, "$where_: invalid record path")?
+    if json.has(value, "retire") {
+        let retire: manifest.Retire = manifest.read_retire(value, where_)?
+        shape.require(strategy.allows(retire), "$where_: retire is incompatible with strategy")?
+        shape.require(!seeded || retire is .Keep, "$where_: seedOnce requires retire=none")?
+    }
+    let owned: Option<Vec<json.Value>> = read_members(value, "ownedMembers", strategy, where_)?
+    let declared: Option<Vec<json.Value>> = read_members(value, "declaredMembers", strategy, where_)?
+    if owned is .Some(some) && declared is .Some(all) {
+        let known: Vec<str> = member_keys(all, strategy)
+        for key in member_keys(some, strategy) { shape.require(known.contains(key), "$where_: ownedMembers must be a subset of declaredMembers")? }
+    }
+}
+
+priv fn check_unit_key(entry: json.Entry, target: str, path: Vec<str>) fails { errors.Error } {
+    shape.require(entry.key == shape.path_key(target, path), "ledger: unit key does not match its target and path")?
+}
+
+priv fn decode_unit(entry: json.Entry, full: bool) -> Unit fails { errors.Error } {
+    let where_: str = "ledger unit"
+    let value: view json.Value = entry.value
+    let optional: Vec<str> = ["ownedMembers", "declaredMembers"]
+    if full { optional.push("stamp") }
+    shape.fields(value, where_, ["target", "path", "operationId", "mode", "strategy", "retire", "expectedPersistedForms"], optional)?
+    check_unit(value, where_)?
+    let strategy: manifest.Strategy = manifest.read_strategy(value, where_)?
+    let unit: Unit = Unit {
+        target: shape.text(value, "target", where_)?,
+        path: shape.segments(shape.member(value, "path", where_)?, where_, 0)?,
+        operation: shape.name(value, "operationId", where_)?,
+        mode: manifest.read_mode(value, where_)?,
+        strategy,
+        retire: manifest.read_retire(value, where_)?,
+        forms: manifest.read_forms(value, where_)?,
+        declared: read_members(value, "declaredMembers", strategy, where_)?,
+        owned: read_members(value, "ownedMembers", strategy, where_)?,
+        stamp: .None,
+    }
+    check_unit_key(entry, unit.target, unit.path)?
+    if json.get(value, "stamp") is .Some(record) {
+        shape.require(strategy is .Atomic && !unit.path.is_empty(), "$where_: a stamp requires an atomic key")?
+        unit.stamp = .Some(decode_stamp(record, where_)?)
+    }
+    unit
+}
+
+priv fn decode_stamp(value: json.Value, where_: str) -> StampRecord fails { errors.Error } {
+    shape.fields(value, where_, ["path", "expectedPersistedForms"], ["coupledGroup", "dependencyHash"])?
+    StampRecord {
+        path: shape.segments(shape.member(value, "path", where_)?, where_, 1)?,
+        forms: manifest.read_forms(value, where_)?,
+        group: optional_name(value, "coupledGroup", where_)?,
+        dependency: optional_name(value, "dependencyHash", where_)?,
+    }
+}
+
+priv fn optional_name(value: json.Value, key: str, where_: str) -> Option<str> fails { errors.Error } {
+    if json.has(value, key) { .Some(shape.name(value, key, where_)?) } else { .None }
+}
+
+priv fn decode_seed(entry: json.Entry) -> Seed fails { errors.Error } {
+    let where_: str = "ledger seeded unit"
+    let value: view json.Value = entry.value
+    shape.fields(
+        value,
+        where_,
+        ["target", "path"],
+        ["operationId", "mode", "strategy", "retire", "expectedPersistedForms", "ownedMembers", "declaredMembers"],
+    )?
+    check_unit(value, where_)?
+    let seed: Seed = Seed {
+        target: shape.text(value, "target", where_)?,
+        path: shape.segments(shape.member(value, "path", where_)?, where_, 0)?,
+        forms: shape.values(value, "expectedPersistedForms", where_)?,
+        record: value.to_owned(),
+    }
+    check_unit_key(entry, seed.target, seed.path)?
+    seed
+}
+
+priv fn decode_theme(entry: json.Entry, full: bool) -> ThemeRecord fails { errors.Error } {
+    let where_: str = "ledger.themes.${entry.key}"
+    let value: view json.Value = entry.value
+    manifest.check_theme_id(entry.key, where_)?
+    let optional: Vec<str> = ["seeded"]
+    if full { optional.push("background") }
+    shape.fields(value, where_, ["contentHash", "mode", "retire"], optional)?
+    let mode: manifest.Mode = manifest.read_mode(value, where_)?
+    let seeded: Option<bool> = .None
+    if json.has(value, "seeded") { seeded = .Some(shape.flag(value, "seeded", where_, true)?) }
+    let background: Option<BackgroundRecord> = .None
+    if json.get(value, "background") is .Some(record) {
+        shape.fields(record, where_, ["extension", "contentHash"], [])?
+        let extension: str = shape.text(record, "extension", where_)?
+        manifest.check_extension(extension, where_)?
+        background = .Some(BackgroundRecord { extension, digest: shape.digest(shape.text(record, "contentHash", where_)?, where_)? })
+    }
+    ThemeRecord {
+        id: entry.key.clone(),
+        digest: shape.digest(shape.text(value, "contentHash", where_)?, where_)?,
+        mode,
+        retire: manifest.read_file_retire(value, mode, where_)?,
+        seeded,
+        background,
+    }
+}
+
+priv fn decode_markers(document: json.Value) -> Vec<Marker> fails { errors.Error } {
+    let where_: str = "ledger.legacySeeded"
+    let markers: Vec<Marker> = []
+    for item in shape.list(document, "legacySeeded", "ledger")?.view_of() {
+        let .List(pair) = item else { fail errors.validation("$where_: expected a [targetId, path] pair") }
+        shape.require(pair.len() == 2, "$where_: expected a [targetId, path] pair")?
+        let .Str(target) = pair[0] else { fail errors.validation("$where_: invalid target") }
+        manifest.check_target_id(target, where_)?
+        let marker: Marker = Marker { target: target.clone(), path: shape.segments(pair[1], where_, 0)? }
+        shape.require(!markers.contains(marker), "$where_: duplicate legacy marker")?
+        markers.push(marker)
+    }
+    markers
+}
+
+priv fn decode_parents(document: json.Value) -> Vec<Marker> fails { errors.Error } {
+    let parents: Vec<Marker> = []
+    let listed: view json.Value = shape.member(document, "createdParents", "ledger")?
+    for entry in shape.object(document, "createdParents", "ledger")?.view_of() {
+        manifest.check_target_id(entry.key, "ledger.createdParents")?
+        for path in shape.paths(listed, entry.key, "ledger.createdParents")? { parents.push(Marker { target: entry.key.clone(), path: path.clone() }) }
+    }
+    parents
+}

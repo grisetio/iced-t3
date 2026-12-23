@@ -1,0 +1,143 @@
+namespace v1_compat
+
+const SERVER_TARGET: str = "serverSettings"
+const DESKTOP_TARGET: str = "desktopSettings"
+const CLIENT_TARGET: str = "clientSettings"
+const CLIENT_WRAPPER_KEY: str = "settings"
+const MAX_DOTTED_GAPS: u64 = 8
+
+pub fn load(document: json.Value, reserved: Vec<str>) -> manifest.Manifest fails { errors.Error } {
+    check_shape(document)?
+    let wrapped: bool = !manages_wrapper(document)
+    let loaded: manifest.Manifest = manifest.read(upgrade(document, wrapped)?, reserved)?
+    if wrapped && !std.slice.any(loaded.shapes, { shape => shape.target == CLIENT_TARGET }) {
+        loaded.shapes.push(manifest.Shape { target: CLIENT_TARGET, wrapper_key: .Some(CLIENT_WRAPPER_KEY), nullable: [] })
+    }
+    loaded
+}
+
+priv fn check_shape(document: json.Value) fails { errors.Error } {
+    shape.fields(
+        document,
+        "manifest",
+        ["schemaVersion", "runtimeVersion", "targets", "operations", "themes", "migrations", "defaults"],
+        [],
+    )?
+    for entry in shape.object(document, "targets", "manifest")?.view_of() {
+        shape.fields(entry.value, "targets.${entry.key}", ["relativePath", "format", "permissions"], ["dirPermissions"])?
+    }
+    for op in shape.list(document, "operations", "manifest")?.view_of() {
+        shape.fields(
+            op,
+            "operation",
+            ["id", "target", "path", "mode", "strategy", "value", "expectedPersistedForms", "retire"],
+            ["leafUnits", "source", "allowExternalInstance"],
+        )?
+        if !json.has(op, "leafUnits") { continue }
+        for unit in shape.list(op, "leafUnits", "operation")?.view_of() {
+            shape.fields(unit, "leafUnits", ["path", "value", "expectedPersistedForms"], [])?
+        }
+    }
+    for entry in shape.object(document, "themes", "manifest")?.view_of() {
+        shape.fields(entry.value, "themes.${entry.key}", ["sourcePath", "contentHash"], ["mode", "retire"])?
+    }
+    for migration in shape.list(document, "migrations", "manifest")?.view_of() {
+        shape.require(shape.text(migration, "kind", "migration")? != "reconcileDenseDefaults", "migration: unknown kind")?
+    }
+}
+
+priv fn manages_wrapper(document: json.Value) -> bool {
+    let .Some(listed) = json.get(document, "operations") else { return false }
+    let .List(operations) = listed else { return false }
+    for op in operations {
+        if json.get(op, "target") is .Some(target) && target is .Str(id) && id == CLIENT_TARGET {
+            if json.get(op, "path") is .Some(path) && path is .List(segments) && !segments.is_empty() {
+                if segments[0] is .Str(first) && first == CLIENT_WRAPPER_KEY { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn upgrade(document: json.Value, wrapped: bool) -> json.Value fails { errors.Error } {
+    let entries: Vec<json.Entry> = [
+        json.field("nullableAncestors", .Object([json.field(SERVER_TARGET, nullable_paths(document)?)])),
+        json.field("capabilities", .Object([json.field("serverClientSettingsSync", json.text("unknown"))])),
+    ]
+    let .Object(fields) = document else { return .Object(entries) }
+    for entry in fields {
+        entries.push(json.field(entry.key, match entry.key {
+            "schemaVersion" => .Int(2),
+            "targets" => upgrade_targets(entry.value, wrapped),
+            "themes" => upgrade_themes(entry.value),
+            _ => entry.value.clone(),
+        }))
+    }
+    .Object(entries)
+}
+
+priv fn upgrade_targets(targets: json.Value, wrapped: bool) -> json.Value {
+    let .Object(entries) = targets else { return .Object([]) }
+    let out: Vec<json.Entry> = []
+    for entry in entries {
+        let spec: json.Value = entry.value.clone()
+        if entry.key == SERVER_TARGET || entry.key == DESKTOP_TARGET {
+            spec = with_default(spec, "persistence", "sparse")
+        } else if entry.key == CLIENT_TARGET {
+            spec = with_default(spec, "persistence", "dense")
+            if wrapped && json.get(spec, "format") is .Some(format) && json.equal(format, json.text(manifest.Format.Record.name())) {
+                spec = with_default(spec, "legacyWrapperKey", CLIENT_WRAPPER_KEY)
+            }
+        }
+        out.push(json.field(entry.key, spec))
+    }
+    .Object(out)
+}
+
+priv fn upgrade_themes(themes: json.Value) -> json.Value {
+    let .Object(entries) = themes else { return .Object([]) }
+    let out: Vec<json.Entry> = []
+    for entry in entries {
+        let spec: json.Value = with_default(entry.value.clone(), "mode", manifest.Mode.Enforce.name())
+        let seeded: bool = json.get(spec, "mode") is .Some(mode) && json.equal(mode, json.text(manifest.Mode.SeedOnce.name()))
+        let retire: manifest.Retire = if seeded { .Keep } else { .RemoveFile }
+        out.push(json.field(entry.key, with_default(spec, "retire", retire.name())))
+    }
+    .Object(out)
+}
+
+priv fn with_default(move value: json.Value, key: str, fallback: str) -> json.Value {
+    if json.has(value, key) { return value }
+    json.put(move value, [key.clone()], 0, json.text(fallback))
+}
+
+priv fn nullable_paths(document: json.Value) -> json.Value fails { errors.Error } {
+    let paths: Vec<json.Value> = []
+    for entry in shape.object(document, "defaults", "manifest")?.view_of() {
+        if !shape.flag(entry.value, "hasDefault", "defaults", false)? { continue }
+        if !(json.get(entry.value, "value") is .Some(value) && value is .Null) { continue }
+        for path in readings(entry.key) {
+            if !std.slice.any(path, { segment => unicode.is_blank(segment) }) { paths.push(json.texts(path)) }
+        }
+    }
+    .List(paths)
+}
+
+priv fn readings(name: str) -> Vec<Vec<str>> {
+    let parts: Vec<str> = [part.clone() for part in name.split(".")]
+    let gaps: u64 = parts.len() - 1
+    if gaps > MAX_DOTTED_GAPS { return [parts] }
+    let out: Vec<Vec<str>> = []
+    for joined in 0..1u64 << gaps {
+        let path: Vec<str> = [parts[0].clone()]
+        for i in 0..gaps {
+            if joined >> i & 1 == 1 {
+                path[path.len() - 1] = "${path[path.len() - 1]}.${parts[i + 1]}"
+            } else {
+                path.push(parts[i + 1].clone())
+            }
+        }
+        out.push(path)
+    }
+    out
+}

@@ -1,0 +1,57 @@
+namespace errors
+
+@derive(Copy, Eq)
+pub enum Kind {
+    General
+    Usage
+    Lock
+    Recovery
+    Conflict
+    Security
+    Validation
+}
+
+pub struct Error {
+    pub kind: Kind
+    pub detail: str
+}
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_PENDING: u8 = 8
+
+pub fn exit_code(kind: Kind) -> u8 {
+    match kind {
+        .General => 1,
+        .Usage => 2,
+        .Lock => 3,
+        .Recovery => 4,
+        .Conflict => 5,
+        .Security => 6,
+        .Validation => 7,
+    }
+}
+
+pub fn general(detail: str) -> Error { Error { kind: .General, detail: detail.clone() } }
+
+pub fn usage(detail: str) -> Error { Error { kind: .Usage, detail: detail.clone() } }
+
+pub fn lock(detail: str) -> Error { Error { kind: .Lock, detail: detail.clone() } }
+
+pub fn recovery(detail: str) -> Error { Error { kind: .Recovery, detail: detail.clone() } }
+
+pub fn conflict(detail: str) -> Error { Error { kind: .Conflict, detail: detail.clone() } }
+
+pub fn security(detail: str) -> Error { Error { kind: .Security, detail: detail.clone() } }
+
+pub fn validation(detail: str) -> Error { Error { kind: .Validation, detail: detail.clone() } }
+
+pub fn message(error: Error) -> str {
+    match error.kind {
+        .Validation => "invalid manifest, ledger, or profile data",
+        .Security => "unsafe profile path or non-regular file",
+        .Recovery => "cannot safely commit or recover; check for concurrent edits or damaged staging",
+        .Lock => "cannot lock profile or server owner database",
+        .Conflict | .Usage => error.detail.clone(),
+        .General => "operation failed",
+    }
+}

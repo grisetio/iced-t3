@@ -1,0 +1,193 @@
+namespace runner
+
+const LATER: i64 = NOON + 60_000
+const NOON_TEXT: str = "2025-12-23T12:00:00.000Z"
+const V1_TARGETS: str = r#"{
+  "server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"},
+  "client": {"relativePath": "client.json", "format": "json-object", "permissions": "0600"},
+  "keys": {"relativePath": "keys.json", "format": "json-array", "permissions": "0600"},
+  "themes": {"relativePath": "themes", "format": "theme-files", "permissions": "0644"}
+}"#
+
+priv fn run_v1(base: str, operations: str, now_ms: i64) -> str needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.os.Errno, std.sys.IoError } {
+    let text: str = r#"{"schemaVersion": 1, "runtimeVersion": "8.0", "defaults": {}, "themes": {}, "migrations": [], "targets": "#
+    text.push(V1_TARGETS)
+    text.push(r#", "operations": ["#)
+    text.push(operations)
+    text.push("]}")
+    put("$base/manifest.json", text)?
+    apply_as(Request { now_ms, ..request(base) })
+}
+
+priv fn theme_op(value: str) -> str {
+    atomic("server", "theme", value, r#", "stampPath": ["themeAt"], "coupledGroup": "look", "dependencyHash": "sha256:1", "absorbLegacyUnitPaths": [["themeAt"]]"#)
+}
+
+priv fn look_op(value: str) -> str { atomic("server", "look", value, r#", "stampPath": ["lookAt"], "coupledGroup": "look""#) }
+
+priv fn rows_op(value: str) -> str { atomic("server", "rows", value, r#", "stampPath": ["rowsAt"]"#) }
+
+priv fn field_of(path: str, key: str) -> str needs { std.sys.Fs } {
+    let document: json.Value = json.parse(text_of(path), "test") catch { errors.Error { .. } => .Null }
+    if json.get(document, key) is .Some(value) && value is .Str(text) { text.clone() } else { "none" }
+}
+
+test "timestamps parse and print in one fixed width" {
+    assert stamp.format(NOON)? == NOON_TEXT
+    assert stamp.format(0)? == "1970-01-01T00:00:00.000Z"
+    assert stamp.format(951_782_400_000)? == "2000-02-29T00:00:00.000Z"
+    assert stamp.format(253_402_300_799_999)? == "9999-12-31T23:59:59.999Z"
+    assert (try stamp.format(253_402_300_800_000)).is_err()
+    for ms in [0i64, 1, 68_169_599_999, 951_782_400_123, NOON, 4_102_444_799_999] { assert stamp.parse(stamp.format(ms)?) == .Some(ms) }
+    assert stamp.parse("2025-12-23T12:00:00Z") == .Some(NOON)
+    assert stamp.parse("2025-12-23T12:00:00.0001Z") == .Some(NOON + 1)
+    for bad in ["", "nix:abc", "2025-12-23", "2025-02-29T00:00:00.000Z", "2025-13-01T00:00:00.000Z", "2025-12-23T24:00:00.000Z", "2025-12-23 12:00:00.000Z", "2025-12-23T12:00:00.Z", "2025-12-23T12:00:00.000+00:00"] {
+        assert stamp.parse(bad) == .None
+    }
+}
+
+test "a coupled group is stamped together and then left alone" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-stamp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        let ops: str = "${theme_op("\"ocean\"")}, ${look_op("\"dark\"")}, ${rows_op("[1]")}"
+        assert run_with(base, Parts { operations: ops.clone() }, NOON)? == "theme:applied look:applied rows:applied"
+        assert field_of(file, "themeAt") == NOON_TEXT && field_of(file, "lookAt") == NOON_TEXT && field_of(file, "rowsAt") == NOON_TEXT
+        assert ledger_field(base, "schemaVersion") == "2"
+        assert run_with(base, Parts { operations: ops.clone() }, LATER)? == "theme:unchanged look:unchanged rows:unchanged clean"
+        assert run_with(base, Parts { operations: ops.replace("sha256:1", "sha256:2") }, LATER)? == "theme:unchanged look:unchanged rows:unchanged"
+        assert field_of(file, "themeAt") == NOON_TEXT
+        assert run_with(base, Parts { operations: ops.replace("dark", "light") }, LATER)? == "theme:applied look:applied rows:unchanged"
+        assert field_of(file, "themeAt") == "2025-12-23T12:01:00.000Z" && field_of(file, "lookAt") == "2025-12-23T12:01:00.000Z"
+        assert field_of(file, "rowsAt") == NOON_TEXT
+        assert run_with(base, Parts { operations: ops.replace("[1]", "[2]").replace("dark", "light") }, NOON - 5000)? == "theme:unchanged look:unchanged rows:applied"
+        assert field_of(file, "rowsAt") == "2025-12-23T12:00:00.001Z"
+    }
+}
+
+test "an unchanged legacy token survives the upgrade and a changed value replaces it" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-absorb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        let legacy: str = "${atomic("server", "theme", "\"ocean\"", "")}, ${atomic("server", "themeAt", "\"nix:abc\"", "")}"
+        assert run_v1(base, legacy, NOON)? == "theme:applied themeAt:applied"
+        assert ledger_field(base, "schemaVersion") == "1"
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"") }, NOON)? == "theme:unchanged"
+        assert doc(file) == r#"{"theme":"ocean","themeAt":"nix:abc"}"#
+        assert ledger_field(base, "schemaVersion") == "2" && !ledger_field(base, "units").contains(r#"["server",["themeAt"]]"#)
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"") }, LATER)? == "theme:unchanged clean"
+        assert run_with(base, Parts { operations: "${theme_op("\"ocean\"")}, ${look_op("\"dark\"")}" }, NOON)? == "theme:applied look:applied"
+        assert field_of(file, "themeAt") == NOON_TEXT && field_of(file, "lookAt") == NOON_TEXT
+        assert run_v1(base, legacy, LATER)? == "look:retired theme:unchanged themeAt:applied"
+        assert doc(file) == r#"{"theme":"ocean","themeAt":"nix:abc"}"#
+        assert ledger_field(base, "schemaVersion") == "1"
+        assert run_with(base, Parts { operations: theme_op("\"grove\"") }, NOON)? == "theme:applied"
+        assert field_of(file, "themeAt") == NOON_TEXT
+        assert run_with(base, Parts {}, NOON)? == "theme:retired"
+        assert doc(file) == "{}" && ledger_field(base, "schemaVersion") == "1"
+    }
+}
+
+test "a legacy token is retired with its value when both are dropped" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-token")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let legacy: str = "${atomic("server", "theme", "\"ocean\"", "")}, ${atomic("server", "themeAt", "\"nix:abc\"", "")}"
+        assert run_v1(base, legacy, NOON)? == "theme:applied themeAt:applied"
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"") }, NOON)? == "theme:unchanged"
+        assert run_with(base, Parts {}, NOON)? == "theme:retired"
+        assert doc("$base/state/settings.json") == "{}"
+    }
+}
+
+test "a user choice keeps its stamp unless the setting is enforced" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-choice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        let ops: str = "${theme_op("\"ocean\"")}, ${look_op("\"dark\"")}"
+        assert run_with(base, Parts { operations: ops.clone() }, NOON)? == "theme:applied look:applied"
+        let chosen: str = r#"{"look":"dark","lookAt":"2025-12-23T12:00:00.000Z","theme":"mine","themeAt":"2031-01-01T00:00:00.000Z"}"#
+        put(file, chosen)?
+        assert run_with(base, Parts { operations: ops.clone() }, LATER)? == "theme:preserved-user-edit look:unchanged clean"
+        assert run_with(base, Parts { operations: ops.replace("dark", "light") }, LATER)? == "theme:preserved-user-edit look:applied"
+        assert field_of(file, "theme") == "mine" && field_of(file, "themeAt") == "2031-01-01T00:00:00.000Z"
+        assert field_of(file, "lookAt") == "2031-01-01T00:00:00.001Z"
+        assert run_with(base, Parts { operations: ops.replace("dark", "light").replace(r#""default""#, r#""enforce""#) }, LATER)? == "theme:applied look:applied"
+        assert field_of(file, "theme") == "ocean" && field_of(file, "themeAt") == "2031-01-01T00:00:00.002Z" && field_of(file, "lookAt") == "2031-01-01T00:00:00.002Z"
+    }
+}
+
+test "a stamped pair retires only when both halves are still ours" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-pair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"") }, NOON)? == "theme:applied"
+        put(file, r#"{"theme": "ocean", "themeAt": "2026-01-01T00:00:00.000Z"}"#)?
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"") }, NOON)? == "theme:unchanged clean"
+        assert run_with(base, Parts {}, NOON)? == "theme:preserved-user-edit"
+        assert doc(file) == r#"{"theme":"ocean","themeAt":"2026-01-01T00:00:00.000Z"}"#
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"").replace(r#""default""#, r#""enforce""#) }, NOON)? == "theme:unchanged"
+        assert run_with(base, Parts {}, NOON)? == "theme:retired"
+        assert doc(file) == "{}"
+    }
+}
+
+test "a missing stamp is written on first management, also for a stock value" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-stock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        let stock: str = theme_op("\"stock\"").replace(r#"["stock"]"#, r#"["stock", {"__iced_t3_absent__": true}]"#)
+        assert run_with(base, Parts { operations: stock.clone() }, NOON)? == "theme:applied"
+        assert doc(file) == r#"{"themeAt":"2025-12-23T12:00:00.000Z"}"#
+        assert run_with(base, Parts { operations: stock.clone() }, LATER)? == "theme:unchanged clean"
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"") }, LATER)? == "theme:applied"
+        assert run_with(base, Parts { operations: stock }, LATER)? == "theme:applied"
+        assert doc(file) == r#"{"theme":"stock","themeAt":"2025-12-23T12:01:00.001Z"}"#
+        put(file, r#"{"theme": "stock"}"#)?
+        assert run_with(base, Parts { operations: theme_op("\"stock\"") }, LATER)? == "theme:unchanged"
+        assert doc(file) == r#"{"theme":"stock"}"#
+    }
+}
+
+test "seeding stamps once and never again" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-seed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        let seed: str = theme_op("\"ocean\"").replace(r#""default""#, r#""seedOnce""#).replace("removeKey", "none")
+        assert run_with(base, Parts { operations: seed.clone() }, NOON)? == "theme:applied"
+        assert doc(file) == r#"{"theme":"ocean","themeAt":"2025-12-23T12:00:00.000Z"}"#
+        assert ledger_field(base, "schemaVersion") == "1"
+        put(file, "{}")?
+        assert run_with(base, Parts { operations: seed }, LATER)? == "theme:preserved-user-edit clean"
+    }
+}
+
+test "an exhausted timestamp is a conflict instead of a malformed stamp" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-last")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        put("$base/state/settings.json", r#"{"theme": "x", "themeAt": "9999-12-31T23:59:59.999Z"}"#)?
+        assert run_with(base, Parts { operations: theme_op("\"ocean\"").replace(r#""default""#, r#""enforce""#) }, NOON)? == "exit 5"
+    }
+}

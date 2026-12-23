@@ -1,0 +1,157 @@
+namespace runner
+
+const LOCK_GONE: str = "gone"
+
+priv fn hold(base: str, holder: str) needs { std.os.Libc } fails { std.os.Errno } {
+    release(base)?
+    if holder != LOCK_GONE { std.os.symlink(holder, "$base/Lock")? }
+}
+
+priv fn release(base: str) needs { std.os.Libc } fails { std.os.Errno } {
+    try { std.os.unlink("$base/Lock")? } catch { std.os.Errno { code } => if code != std.os.ENOENT { fail std.os.Errno { code } } }
+}
+
+priv fn live_holder() -> str needs { sys_posix.Proc, std.sys.Process } fails { std.os.Errno } {
+    let buffer: [u8; 256] = [0; 256]
+    sys_posix.Proc.gethostname(mut buffer)?
+    let end: u64 = 0
+    while end < 256 && buffer[end] != 0 { end += 1 }
+    let name: str = std.text.from_utf8_lossy(buffer[0..end])
+    "$name-${std.sys.Process.pid()}"
+}
+
+priv fn defer_locks(base: str) -> str needs { std.sys.Fs } {
+    let document: json.Value = json.parse(text_of("$base/state/${ledger.FILE}"), "ledger") catch { errors.Error { .. } => .Null }
+    if json.get(document, "deferredTargets") is .Some(value) { json.canonical(value) } else { "missing" }
+}
+
+test "a running desktop defers its own files and nothing else" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-desktop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let ops: str = "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "2", "")}"
+        let parts: Parts = Parts { operations: ops }
+        put("$base/manifest.json", manifest_v2(base, parts))?
+        for holder in [live_holder()?, "elsewhere-1", "not a lock"] {
+            hold(base, holder)?
+            assert preview_as(request(base)) == "a:applied b:deferred pending-exit"
+            assert text_of("$base/state/settings.json") == "absent"
+            assert apply_as(request(base)) == "a:applied b:deferred pending-exit"
+            assert doc("$base/state/settings.json") == r#"{"a":1}"# && text_of(file) == "absent"
+            assert ledger_field(base, "schemaVersion") == "2" && defer_locks(base) == r#"["client"]"#
+            assert !ledger_field(base, "units").contains("client")
+            assert apply_as(request(base)) == "a:unchanged b:deferred pending-exit clean"
+            release(base)?
+            assert apply_as(request(base)) == "a:unchanged b:applied"
+            assert doc(file) == r#"{"b":2}"#
+            assert ledger_field(base, "schemaVersion") == "1" && defer_locks(base) == "missing"
+            hold(base, holder)?
+            assert apply_as(request(base)) == "a:unchanged b:unchanged clean"
+            std.os.unlink("$base/state/settings.json")?
+            std.os.unlink(file)?
+            std.os.unlink("$base/state/${ledger.FILE}")?
+        }
+    }
+}
+
+test "owned desktop units survive edits, retirement and a restart while deferred" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-kept")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let ops: str = "${atomic("client", "a", "1", "")}, ${atomic("client", "b", "2", "")}"
+        assert run_with(base, Parts { operations: ops.clone() }, NOON)? == "a:applied b:applied"
+        let owned: str = ledger_field(base, "units")
+        hold(base, "elsewhere-1")?
+        let changed: str = atomic("client", "a", "3", "")
+        assert run_with(base, Parts { operations: changed.clone() }, NOON)? == "b:deferred a:deferred pending-exit"
+        assert doc(file) == r#"{"a":1,"b":2}"#
+        assert ledger_field(base, "units").replace(r#","unsetForms":[]"#, "") == owned || ledger_field(base, "units") == owned
+        put(file, r#"{"a": 1, "b": 9}"#)?
+        release(base)?
+        assert run_with(base, Parts { operations: changed }, NOON)? == "b:preserved-user-edit a:applied"
+        assert doc(file) == r#"{"a":3,"b":9}"#
+        assert ledger_field(base, "schemaVersion") == "1"
+    }
+}
+
+test "a target dropped from the manifest still waits for the desktop" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-dropped")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let ops: str = "${atomic("client", "a", "1", "")}, ${atomic("server", "r", "[1]", r#", "stampPath": ["rAt"]"#)}"
+        let rest: str = r#"{"server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"}}"#
+        assert run_with(base, Parts { operations: ops }, NOON)? == "a:applied r:applied"
+        hold(base, "elsewhere-1")?
+        let dropped: Parts = Parts { operations: atomic("server", "r", "[1]", r#", "stampPath": ["rAt"]"#), targets: rest }
+        assert run_with(base, dropped, NOON)? == "a:deferred r:unchanged pending-exit"
+        assert doc(file) == r#"{"a":1}"#
+        release(base)?
+        assert run_with(base, dropped, NOON)? == "a:retired r:unchanged"
+        assert doc(file) == "{}"
+    }
+}
+
+test "deferred migrations are not completed until they run" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-later")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let op: str = atomic("client", "clock", "\"24-hour\"", r#", "unsetForms": ["locale"]"#)
+        let remove: str = r#"{"id": "drop-old", "version": 1, "kind": "removeKey", "target": "client", "params": {"path": ["old"], "onlyIfValueEquals": 1}}"#
+        let parts: Parts = Parts { operations: op.clone(), migrations: "$DENSE_MIGRATION, $remove" }
+        put(file, r#"{"clock": "locale", "old": 1}"#)?
+        assert run_with(base, Parts { operations: atomic("client", "clock", "\"24-hour\"", "") }, NOON)? == "clock:preserved-user-edit"
+        hold(base, "elsewhere-1")?
+        assert run_with(base, parts, NOON)? == "old:deferred clock:deferred clock:deferred pending-exit"
+        assert doc(file) == r#"{"clock":"locale","old":1}"#
+        assert ledger_field(base, "completedMigrations") == "[]"
+        release(base)?
+        assert run_with(base, parts, NOON)? == "old:migrated clock:migrated clock:applied"
+        assert doc(file) == r#"{"clock":"24-hour"}"#
+        assert ledger_field(base, "completedMigrations").contains("reconcile-dense-defaults")
+        assert ledger_field(base, "completedMigrations").contains("drop-old")
+        assert run_with(base, parts, NOON)?.ends_with("clean")
+    }
+}
+
+test "a file the desktop is still writing never blocks the server settings" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-torn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let ops: str = "${atomic("client", "b", "2", "")}, ${atomic("server", "a", "1", "")}"
+        for (torn, code) in [("{\"b\": ", "exit 7"), ("[]", "exit 5"), (r#"{"b": 1, "b": 2}"#, "exit 7")] {
+            hold(base, "elsewhere-1")?
+            put("$base/state/client.json", torn)?
+            assert run_with(base, Parts { operations: ops.clone() }, NOON)? == "b:deferred a:applied pending-exit"
+            assert text_of("$base/state/client.json") == torn && doc("$base/state/settings.json") == r#"{"a":1}"#
+            release(base)?
+            assert run_with(base, Parts { operations: ops.clone() }, NOON)? == code
+            std.os.unlink("$base/state/settings.json")?
+            std.os.unlink("$base/state/${ledger.FILE}")?
+        }
+    }
+}
+
+test "stamps and seeds on a deferred target stay unspent" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-unspent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let seed: str = atomic("client", "s", "1", "").replace(r#""default""#, r#""seedOnce""#).replace("removeKey", "none")
+        let ops: str = "${atomic("client", "t", "1", r#", "stampPath": ["tAt"]"#)}, $seed"
+        hold(base, "elsewhere-1")?
+        assert run_with(base, Parts { operations: ops.clone() }, NOON)? == "t:deferred s:deferred pending-exit"
+        assert ledger_field(base, "seededUnits") == "{}"
+        release(base)?
+        assert run_with(base, Parts { operations: ops }, NOON + 1000)? == "t:applied s:applied"
+        assert doc("$base/state/client.json") == r#"{"s":1,"t":1,"tAt":"2025-12-23T12:00:01.000Z"}"#
+    }
+}

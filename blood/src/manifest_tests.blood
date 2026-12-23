@@ -1,0 +1,163 @@
+namespace manifest
+
+const SAMPLE: str = r#"{
+  "schemaVersion": 2,
+  "runtimeVersion": "9.0",
+  "capabilities": {"serverClientSettingsSync": "unsupported"},
+  "defaults": {"x": {"hasDefault": true, "value": null}, "y": {"hasDefault": false}},
+  "nullableAncestors": {"server": [["models"], ["a.b", "c"]]},
+  "targets": {
+    "server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600", "consumer": "server", "persistence": "sparse"},
+    "client": {"relativePath": "client.json", "format": "json-object", "permissions": "0600", "consumer": "desktop", "persistence": "dense", "legacyWrapperKey": "settings", "deferLocks": ["/x/SingletonLock"]},
+    "keys": {"relativePath": "keys.json", "format": "json-array", "permissions": "0644"},
+    "themes": {"relativePath": "themes", "format": "theme-files", "permissions": "0644", "dirPermissions": "0755", "themeBackgroundPrecedence": ["webp", "png"]}
+  },
+  "operations": [
+    {"id": "theme", "target": "server", "path": ["theme"], "mode": "default", "strategy": "atomic", "value": "sea", "expectedPersistedForms": ["sea"], "retire": "removeKey", "stampPath": ["themeAt"], "coupledGroup": "look", "dependencyHash": "h", "absorbLegacyUnitPaths": [["oldAt"]]},
+    {"id": "look", "target": "server", "path": ["look"], "mode": "enforce", "strategy": "atomic", "value": "dark", "expectedPersistedForms": ["dark"], "retire": "removeKey", "stampPath": ["lookAt"], "coupledGroup": "look"},
+    {"id": "clock", "target": "client", "path": ["clock"], "mode": "default", "strategy": "atomic", "value": 24, "expectedPersistedForms": [24], "unsetForms": ["locale"], "retire": "removeKey"},
+    {"id": "leaf", "target": "server", "path": ["store"], "mode": "default", "strategy": "leaves", "value": {"a": 1, "b": {"c": 2}}, "expectedPersistedForms": [{"a": 1, "b": {"c": 2}}], "leafUnits": [{"path": ["store", "a"], "value": 1, "expectedPersistedForms": [1], "unsetForms": [0]}, {"path": ["store", "b", "c"], "value": 2, "expectedPersistedForms": [2]}], "retire": "removeKey"},
+    {"id": "tags", "target": "server", "path": ["tags"], "mode": "default", "strategy": "setMembers", "value": [2, 2.0], "expectedPersistedForms": [[2, 2.0]], "retire": "removeOwnedMembers"}
+  ],
+  "themes": {"sea": {"sourcePath": "/s/sea.json", "contentHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "default", "retire": "removeFile", "background": {"extension": "png", "sourcePath": "/s/sea.png", "contentHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "sizeBytes": 3}}},
+  "migrations": [
+    {"id": "reconcile-dense-defaults", "version": 1, "target": "client", "kind": "reconcileDenseDefaults", "params": {"target": "client", "paths": [["clock"]]}},
+    {"id": "seeds", "version": 1, "target": "server", "kind": "importLegacySeedLedger", "params": {"legacyRelativePath": ".seeds.json"}},
+    {"id": "drop", "version": 2, "target": "server", "kind": "removeKey", "params": {"path": ["old"], "onlyIfValueEquals": null}}
+  ]
+}"#
+const LEGACY: str = r#"{
+  "schemaVersion": 1,
+  "runtimeVersion": "8.0",
+  "defaults": {"plain": {"hasDefault": true, "value": null}, "a.b": {"hasDefault": true, "value": null}, "set": {"hasDefault": true, "value": 1}},
+  "targets": {
+    "serverSettings": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"},
+    "clientSettings": {"relativePath": "client-settings.json", "format": "json-object", "permissions": "0600"}
+  },
+  "operations": [{"id": "o", "target": "@TARGET@", "path": ["@KEY@"], "mode": "default", "strategy": "atomic", "value": 1, "expectedPersistedForms": [1], "retire": "removeKey"}],
+  "themes": {},
+  "migrations": []
+}"#
+
+priv fn verdict(text: str, reserved: Vec<str>) -> str {
+    try {
+        let _ = load(json.parse(text, "test")?, reserved)?
+        "ok"
+    } catch { errors.Error { detail, .. } => detail }
+}
+
+test "a complete v2 manifest is read into typed operations" {
+    let declared: Manifest = load(json.parse(SAMPLE, "test")?, [])?
+    assert declared.runtime == "9.0" && declared.targets.len() == 4 && declared.operations.len() == 5
+    assert declared.operations[0].stamp is .Some(stamp) && stamp.path == ["themeAt"] && stamp.absorbs == [["oldAt"]] && stamp.group == .Some("look")
+    assert declared.operations[2].units[0].unset.len() == 1
+    assert declared.operations[3].units.len() == 2 && declared.operations[3].units[1].path == ["store", "b", "c"]
+    assert find_target(declared.targets, "client") is .Some(client) && client.defer_locks == ["/x/SingletonLock"]
+    assert find_target(declared.targets, "themes") is .Some(themes) && themes.backgrounds == ["webp", "png"] && themes.dir_mode == .Some(0o755)
+    assert declared.themes[0].background is .Some(background) && background.size == 3 && background.extension == "png"
+    assert declared.migrations[0].change is .ReconcileDefaults { paths } && paths == [["clock"]]
+    assert declared.migrations[2].change is .RemoveKey { only_if, .. } && only_if is .Some(_)
+}
+
+test "malformed v2 manifests are refused with the offending place" {
+    assert verdict(SAMPLE, []) == "ok"
+    let wrong: Vec<str> = []
+    for (from, to, why) in [
+        (r#""schemaVersion": 2"#, r#""schemaVersion": 3"#, "unsupported schemaVersion"),
+        (r#""schemaVersion": 2"#, r#""schemaVersion": 1"#, "manifest"),
+        (r#""schemaVersion": 2"#, r#""schemaVersion": true"#, "invalid schemaVersion"),
+        (r#""runtimeVersion": "9.0","#, "", "runtimeVersion"),
+        (r#""runtimeVersion": "9.0""#, r#""runtimeVersion": "9.0", "extra": 1"#, "unknown field"),
+        (r#""serverClientSettingsSync": "unsupported""#, r#""serverClientSettingsSync": "maybe""#, "serverClientSettingsSync"),
+        (r#""consumer": "desktop""#, r#""consumer": "web""#, "consumer"),
+        (r#""persistence": "dense""#, r#""persistence": "thick""#, "persistence"),
+        (r#""relativePath": "client.json""#, r#""relativePath": "../client.json""#, "relativePath"),
+        (r#""relativePath": "client.json""#, r#""relativePath": "SETTINGS.json""#, "collides"),
+        (r#""relativePath": "client.json""#, r#""relativePath": "settings.json/x""#, "collides"),
+        (r#""relativePath": "client.json""#, r#""relativePath": ".iced-t3-ledger.json""#, "relativePath"),
+        (r#""permissions": "0644""#, r#""permissions": "0999""#, "permissions"),
+        (r#""deferLocks": ["/x/SingletonLock"]"#, r#""deferLocks": ["x/SingletonLock"]"#, "deferLocks"),
+        (r#""themeBackgroundPrecedence": ["webp", "png"]"#, r#""themeBackgroundPrecedence": ["json", "png"]"#, "extension"),
+        (r#""themeBackgroundPrecedence": ["webp", "png"]"#, r#""themeBackgroundPrecedence": ["webp"]"#, "extension"),
+        (r#""persistence": "dense""#, r#""persistence": "dense", "themeBackgroundPrecedence": ["png"]"#, "theme-files"),
+        (r#""permissions": "0644"}"#, r#""permissions": "0644", "legacyWrapperKey": "x"}"#, "legacyWrapperKey"),
+        (r#""nullableAncestors": {"server": [["models"]"#, r#""nullableAncestors": {"server": [[""]"#, "nullableAncestors"),
+        (r#""stampPath": ["lookAt"]"#, r#""stampPath": ["themeAt"]"#, "overlaps another stamp"),
+        (r#""stampPath": ["lookAt"]"#, r#""stampPath": ["tags", "at"]"#, "overlaps an operation"),
+        (r#""stampPath": ["lookAt"]"#, r#""stampPath": ["store", "b"]"#, "overlaps an operation"),
+        (r#""stampPath": ["lookAt"]"#, r#""stampPath": ["look"]"#, "overlaps an operation"),
+        (r#""stampPath": ["lookAt"]"#, r#""stampPath": ["old"]"#, "overlaps a migration"),
+        (r#""stampPath": ["lookAt"], "coupledGroup""#, r#""coupledGroup""#, "requires stampPath"),
+        (r#""absorbLegacyUnitPaths": [["oldAt"]]"#, r#""absorbLegacyUnitPaths": [["look"]]"#, "absorbed path"),
+        (r#""retire": "removeOwnedMembers""#, r#""retire": "removeOwnedMembers", "stampPath": ["tagsAt"]"#, "atomic"),
+        (r#""value": 24, "expected"#, r#""value": 25, "expected"#, "declared value"),
+        (r#""unsetForms": ["locale"]"#, r#""unsetForms": [{"__iced_t3_absent__": true}]"#, "unsetForms"),
+        (r#""unsetForms": ["locale"]"#, r#""unsetForms": "locale""#, "unsetForms"),
+        (r#""value": [2, 2.0]"#, r#""value": [2, 2]"#, ""),
+        (r#""path": ["store", "b", "c"]"#, r#""path": ["store", "b", "d"]"#, "leafUnits"),
+        (r#""id": "look""#, r#""id": "theme""#, "duplicate operation id"),
+        (r#""path": ["tags"]"#, r#""path": ["store"]"#, "overlapping"),
+        (r#""path": ["tags"]"#, r#""path": ["store", "a", "x"]"#, "overlapping"),
+        (r#""target": "client", "path": ["clock"]"#, r#""target": "themes", "path": ["clock"]"#, "theme-files"),
+        (r#""target": "client", "path": ["clock"]"#, r#""target": "none", "path": ["clock"]"#, "unknown target"),
+        (r#""id": "reconcile-dense-defaults", "version": 1"#, r#""id": "other", "version": 1"#, "reserved"),
+        (r#""id": "reconcile-dense-defaults", "version": 1"#, r#""id": "reconcile-dense-defaults", "version": 2"#, "reserved"),
+        (r#""id": "drop""#, r#""id": "reconcile-dense-defaults""#, "reserved"),
+        (r#""params": {"target": "client""#, r#""params": {"target": "server""#, "target mismatch"),
+        (r#"".seeds.json""#, r#""client.json""#, "collides"),
+        (r#""sizeBytes": 3"#, r#""sizeBytes": 16777217"#, "size limit"),
+        (r#""sizeBytes": 3"#, r#""sizeBytes": 0"#, "sizeBytes"),
+        (r#""sourcePath": "/s/sea.png""#, r#""sourcePath": "s/sea.png""#, "background"),
+        (r#""themes": {"sea""#, r#""themes": {"ocean""#, "reserved built-in"),
+        (r#""themes": {"sea""#, r#""themes": {"Sea""#, "invalid theme ID"),
+        (r#""retire": "removeFile""#, r#""retire": "removeKey""#, "invalid retire"),
+    ] {
+        let changed: str = SAMPLE.replace(from, to)
+        assert changed != SAMPLE
+        let found: str = verdict(changed, [])
+        if found == "ok" || !found.contains(why) { wrong.push("$to: $found") }
+    }
+    assert wrong == []
+}
+
+test "the database and its sidecar paths cannot be managed targets" {
+    assert verdict(SAMPLE, ["state.sqlite"]) == "ok"
+    assert verdict(SAMPLE, ["Settings.JSON"]).contains("collides")
+    assert verdict(SAMPLE, ["themes/state.sqlite"]).contains("collides")
+    assert verdict(SAMPLE, [".seeds.json"]).contains("reserved path")
+}
+
+test "a v1 manifest gains the profile rules that v1 left implicit" {
+    let declared: Manifest = load(json.parse(LEGACY.replace("@TARGET@", "clientSettings").replace("@KEY@", "k"), "test")?, [])?
+    let wrappers: Vec<str> = []
+    let nullable: Vec<str> = []
+    for shape_ in declared.shapes {
+        if shape_.wrapper_key is .Some(key) { wrappers.push("${shape_.target}:$key") }
+        for path in shape_.nullable { nullable.push("${shape_.target}:${std.text.join(path, "/")}") }
+    }
+    nullable.sort()
+    assert wrappers == ["clientSettings:settings"]
+    assert nullable == ["serverSettings:a.b", "serverSettings:a/b", "serverSettings:plain"]
+    let direct: Manifest = load(json.parse(LEGACY.replace("@TARGET@", "clientSettings").replace("@KEY@", "settings"), "test")?, [])?
+    for shape_ in direct.shapes { assert shape_.wrapper_key is .None }
+}
+
+test "v2 fields are refused inside a v1 manifest" {
+    let text: str = LEGACY.replace("@TARGET@", "serverSettings").replace("@KEY@", "k")
+    assert verdict(text, []) == "ok"
+    for (from, to) in [
+        (r#""migrations": []"#, r#""migrations": [], "capabilities": {"serverClientSettingsSync": "unknown"}"#),
+        (r#""migrations": []"#, r#""migrations": [], "nullableAncestors": {}"#),
+        (r#""permissions": "0600"}"#, r#""permissions": "0600", "consumer": "server"}"#),
+        (r#""permissions": "0600"}"#, r#""permissions": "0600", "deferLocks": []}"#),
+        (r#""retire": "removeKey""#, r#""retire": "removeKey", "unsetForms": [0]"#),
+        (r#""retire": "removeKey""#, r#""retire": "removeKey", "stampPath": ["kAt"]"#),
+        (
+            r#""migrations": []"#,
+            r#""migrations": [{"id": "reconcile-dense-defaults", "version": 1, "target": "serverSettings", "kind": "reconcileDenseDefaults", "params": {"target": "serverSettings"}}]"#,
+        ),
+    ] {
+        let changed: str = text.replace(from, to)
+        assert changed != text && verdict(changed, []) != "ok"
+    }
+}

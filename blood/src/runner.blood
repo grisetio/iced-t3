@@ -1,0 +1,154 @@
+namespace runner
+
+pub const DATABASE_TIMEOUT_MS: i32 = 5000
+
+pub struct Request {
+    pub state_dir: str
+    pub manifest: str
+    pub database: Option<str>
+    pub operations: Vec<str>
+    pub all: bool
+    pub now_ms: i64
+    pub timeout_ms: i32 = DATABASE_TIMEOUT_MS
+}
+
+pub struct Report {
+    pub events: Vec<reconcile.Event>
+    pub changed: bool
+    pub pending_recovery: bool
+    pub recovered: bool
+    pub pending_exit: bool
+}
+
+struct Input {
+    declared: manifest.Manifest
+    selection: reconcile.Selection
+    reserved: Vec<str>
+}
+
+pub fn preview(request: Request) -> Report needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } fails { errors.Error } {
+    let input: Input = load_input(request)?
+    let .Some(root) = sys_posix.open_state_dir(request.state_dir, false)? else { return preview_plan(.None, input, request.now_ms)? }
+    defer std.os.DirFd.close_quiet(move root)
+    if commit.has_journal(root)? {
+        return Report { events: [], changed: true, pending_recovery: true, recovered: false, pending_exit: false }
+    }
+    preview_plan(.Some(root), input, request.now_ms)?
+}
+
+pub fn apply(request: Request) -> Report needs { std.sys.Fs, std.os.Libc, std.sys.Random, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint } fails { errors.Error, commit.Crash } {
+    let input: Input = load_input(request)?
+    let .Some(root) = sys_posix.open_state_dir(request.state_dir, true)? else { fail errors.general("stateDir disappeared") }
+    defer std.os.DirFd.close_quiet(move root)
+    let lock: sys_posix.ProfileLock = sys_posix.lock_profile(root)?
+    defer sys_posix.unlock_profile(move lock)
+    let guard: Option<sys_posix.DbGuard> = lock_owner(request.database, request.timeout_ms)?
+    defer unlock_owner(move guard)
+    apply_locked(root, input, request.now_ms)?
+}
+
+pub fn reserved_paths(state_dir: str, database: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { errors.Error } {
+    let .Some(path) = database else { return [] }
+    let clean: str = sys_posix.clean_path(path)
+    let root: str = sys_posix.resolve_path(state_dir)?
+    let parent: str = sys_posix.resolve_path(std.path.parent(clean) ?? ".")?
+    let name: str = try { std.text.rsplit_once(clean, "/")?.after } catch { std.NotFound { .. } => clean.clone() }
+    let full: str = if parent == "/" { "/$name" } else { "$parent/$name" }
+    let root_parts: Vec<str> = shape.identity_parts(if root == "/" { "" } else { root })
+    if !shape.is_prefix(root_parts, shape.identity_parts(full)) { return [] }
+    let relative: Vec<str> = []
+    let index: u64 = 0
+    for part in full.split("/") {
+        if index >= root_parts.len() { relative.push(part.clone()) }
+        index += 1
+    }
+    let inside: str = std.text.join(relative, "/")
+    shape.relative_path(inside, "server owner database", false)?
+    [inside]
+}
+
+priv fn load_input(request: Request) -> Input needs { std.sys.Fs, std.os.Libc } fails { errors.Error } {
+    let reserved: Vec<str> = reserved_paths(request.state_dir, request.database)?
+    let data: Vec<u8> = sys_posix.read_external(request.manifest, std.u64.MAX)?
+    let declared: manifest.Manifest = manifest.load(json.parse(data, "compiled manifest")?, reserved)?
+    let selection: reconcile.Selection = reconcile.select(declared, request.operations, request.all)?
+    Input { declared, selection, reserved }
+}
+
+priv fn preview_plan(root: Option<view std.os.DirFd>, input: Input, now_ms: i64) -> Report needs { std.os.Libc, sys_posix.Proc } fails { errors.Error } {
+    let planned: reconcile.Plan = reconcile.plan(root, input.declared, input.selection, input.reserved, now_ms)?
+    Report { events: planned.events, changed: planned.changed, pending_recovery: false, recovered: false, pending_exit: planned.pending_exit }
+}
+
+priv fn apply_locked(root: std.os.DirFd, input: Input, now_ms: i64) -> Report needs { std.os.Libc, std.sys.Random, sys_posix.Proc, commit.Checkpoint } fails { errors.Error, commit.Crash } {
+    let recovered: bool = false
+    if commit.load_journal(root, input.reserved)? is .Some(journal) {
+        let targets: Vec<manifest.Target> = known_targets(root, input.declared)
+        let blocked: Vec<str> = []
+        for target in targets {
+            if !reconcile.is_locked(target.defer_locks) { continue }
+            for path in journal.paths() {
+                if manifest.contains(target, path) { blocked.push(path.clone()) }
+            }
+        }
+        for set in journal.locks {
+            if reconcile.is_locked(set.locks) { blocked.push(set.path.clone()) }
+        }
+        let waiting: Vec<str> = commit.recover(root, journal, blocked)?
+        if !waiting.is_empty() { return deferred_report(waiting, targets) }
+        recovered = true
+    }
+    let planned: reconcile.Plan = reconcile.plan(.Some(root), input.declared, input.selection, input.reserved, now_ms)?
+    commit.clean_orphans(root, planned.directories)?
+    if planned.changed { commit.publish(root, planned.batch)? }
+    Report { events: planned.events, changed: planned.changed, pending_recovery: false, recovered, pending_exit: planned.pending_exit }
+}
+
+priv fn known_targets(root: std.os.DirFd, declared: manifest.Manifest) -> Vec<manifest.Target> needs { std.os.Libc } {
+    let targets: Vec<manifest.Target> = declared.targets.clone()
+    for target in recorded_targets(root) { targets.push(target.clone()) }
+    targets
+}
+
+priv fn recorded_targets(root: std.os.DirFd) -> Vec<manifest.Target> needs { std.os.Libc } {
+    try {
+        let .Some(data) = sys_posix.read_file(root, ledger.FILE)? else { return [] }
+        ledger.decode(json.parse(data, ledger.FILE)?)?.targets
+    } catch { errors.Error { .. } => [] }
+}
+
+priv fn deferred_report(waiting: Vec<str>, targets: Vec<manifest.Target>) -> Report {
+    let events: Vec<reconcile.Event> = []
+    for path in waiting {
+        let id: str = path.clone()
+        for target in targets {
+            if manifest.contains(target, path) {
+                id = target.id.clone()
+                break
+            }
+        }
+        events.push(reconcile.Event {
+            kind: "recovery",
+            id: id.clone(),
+            target: id,
+            file: path.clone(),
+            path: [],
+            mode: .None,
+            strategy: "none",
+            action: .Deferred,
+        })
+    }
+    Report { events, changed: false, pending_recovery: true, recovered: false, pending_exit: true }
+}
+
+priv fn lock_owner(database: Option<str>, timeout_ms: i32) -> Option<sys_posix.DbGuard> needs { std.os.Libc, sys_posix.Sqlite } fails { errors.Error } {
+    let .Some(path) = database else { return .None }
+    sys_posix.lock_database(path, timeout_ms)?
+}
+
+priv fn unlock_owner(move guard: Option<sys_posix.DbGuard>) needs { sys_posix.Sqlite } {
+    match move guard {
+        .Some(held) => sys_posix.unlock_database(move held),
+        .None => {}
+    }
+}

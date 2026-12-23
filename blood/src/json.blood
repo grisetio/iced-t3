@@ -1,0 +1,606 @@
+namespace json
+
+const MAX_DEPTH: u64 = 1000
+const MAX_INTEGER_DIGITS: u64 = 4300
+const SURROGATE_ESCAPE: u32 = 0x10fffe
+const SURROGATE_PRIVATE: u32 = 0xe000
+const SURROGATE_FIRST: u32 = 0xd800
+
+pub struct Entry {
+    pub key: str
+    pub value: Value
+}
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    BigInt(str)
+    Float(f64)
+    Str(str)
+    List(Vec<Value>)
+    Object(Vec<Entry>)
+}
+
+struct Style {
+    item: str
+    key: str
+    indent: u64
+}
+
+struct Broken {
+    at: u64
+    why: str
+}
+
+pub fn parse(data: [u8], where_: str) -> Value fails { errors.Error } {
+    try {
+        std.bytes.validate_utf8(data)?
+        let at: u64 = 0
+        skip_space(data, mut at)
+        let value: Value = parse_value(data, mut at, 0)?
+        skip_space(data, mut at)
+        if at != data.len() { fail Broken { at, why: "trailing data" } }
+        value
+    } catch {
+        std.Malformed { .. } => fail errors.validation("$where_: invalid UTF-8"),
+        Broken { at, why } => fail errors.validation("$where_: invalid JSON at byte $at: $why"),
+    }
+}
+
+pub fn canonical(value: Value) -> str {
+    let out: str = ""
+    push_value(mut out, value, Style { item: ",", key: ":", indent: 0 }, 0)
+    out
+}
+
+pub fn spaced(value: Value) -> str {
+    let out: str = ""
+    push_value(mut out, value, Style { item: ", ", key: ": ", indent: 0 }, 0)
+    out
+}
+
+pub fn pretty(value: Value) -> str {
+    let out: str = ""
+    push_value(mut out, value, Style { item: ",", key: ": ", indent: 2 }, 0)
+    out.push("\n")
+    out
+}
+
+pub fn equal(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Int(x) => b is .Int(y) && x == y,
+        .Str(x) => b is .Str(y) && x == y,
+        _ => canonical(a) == canonical(b),
+    }
+}
+
+pub fn normalized(value: Value) -> Value {
+    match value {
+        .Float(x) => integral(x),
+        .List(items) => {
+            let out: Vec<Value> = []
+            for item in items { out.push(normalized(item)) }
+            .List(out)
+        }
+        .Object(entries) => {
+            let out: Vec<Entry> = []
+            for e in entries { out.push(Entry { key: e.key.clone(), value: normalized(e.value) }) }
+            .Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+pub fn compare_text(a: str, b: str) -> Ordering {
+    if !has_escape(a) && !has_escape(b) { return std.text.cmp(a, b) }
+    let left: Vec<u32> = code_points(a)
+    let right: Vec<u32> = code_points(b)
+    std.slice.cmp(left, right)
+}
+
+pub fn has_lone_surrogate(s: str) -> bool {
+    for c in code_points(s) {
+        if c >= SURROGATE_FIRST && c < SURROGATE_PRIVATE { return true }
+    }
+    false
+}
+
+pub fn get(value: Value, key: str) -> Option<view Value> {
+    match value {
+        .Object(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].key == key { return .Some(entries[i].value) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn has(value: Value, key: str) -> bool { get(value, key) is .Some(_) }
+
+pub fn text(value: str) -> Value { .Str(value.clone()) }
+
+pub fn texts(values: Vec<str>) -> Value {
+    let items: Vec<Value> = []
+    for v in values { items.push(text(v)) }
+    .List(items)
+}
+
+pub fn field(key: str, move value: Value) -> Entry { Entry { key: key.clone(), value } }
+
+pub fn put(move root: Value, path: Vec<str>, at: u64, move leaf: Value) -> Value {
+    if at == path.len() { return leaf }
+    match move root {
+        .Object(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].key == path[at] {
+                    let child: Value = std.mem.replace(mut entries[i].value, .Null)
+                    entries[i].value = put(move child, path, at + 1, move leaf)
+                    return .Object(entries)
+                }
+            }
+            let child: Value = put(.Object([]), path, at + 1, move leaf)
+            entries.push(Entry { key: path[at].clone(), value: child })
+            .Object(entries)
+        }
+        _ => put(.Object([]), path, at, move leaf),
+    }
+}
+
+pub fn drop_key(move root: Value, path: Vec<str>, at: u64) -> Value {
+    match move root {
+        .Object(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].key != path[at] { continue }
+                if at + 1 == path.len() {
+                    let kept: Vec<Entry> = []
+                    let index: u64 = 0
+                    for e in move entries {
+                        if index != i { kept.push(e) }
+                        index += 1
+                    }
+                    return .Object(kept)
+                }
+                let child: Value = std.mem.replace(mut entries[i].value, .Null)
+                entries[i].value = drop_key(move child, path, at + 1)
+                break
+            }
+            .Object(entries)
+        }
+        .Null => .Null,
+        .Bool(x) => .Bool(x),
+        .Int(x) => .Int(x),
+        .BigInt(x) => .BigInt(x),
+        .Float(x) => .Float(x),
+        .Str(x) => .Str(x),
+        .List(x) => .List(x),
+    }
+}
+
+priv fn skip_space(data: [u8], mut at: u64) {
+    while at < data.len() && (data[at] == ' ' || data[at] == '\t' || data[at] == '\n' || data[at] == '\r') { at += 1 }
+}
+
+priv fn parse_value(data: [u8], mut at: u64, depth: u64) -> Value fails { Broken } {
+    if depth > MAX_DEPTH { fail Broken { at, why: "nested too deeply" } }
+    if at >= data.len() { fail Broken { at, why: "unexpected end" } }
+    let c: u8 = data[at]
+    if c == '{' { return parse_object(data, mut at, depth)? }
+    if c == '[' { return parse_list(data, mut at, depth)? }
+    if c == '"' { return .Str(parse_string(data, mut at)?) }
+    if c == '-' || (c >= '0' && c <= '9') { return parse_number(data, mut at)? }
+    if take_word(data, mut at, "true") { return .Bool(true) }
+    if take_word(data, mut at, "false") { return .Bool(false) }
+    if take_word(data, mut at, "null") { return .Null }
+    fail Broken { at, why: "unexpected token" }
+}
+
+priv fn take_word(data: [u8], mut at: u64, word: str) -> bool {
+    if data.len() - at < word.len() { return false }
+    for i in 0..word.len() {
+        if data[at + i] != word.byte(i) { return false }
+    }
+    at += word.len()
+    true
+}
+
+priv fn parse_list(data: [u8], mut at: u64, depth: u64) -> Value fails { Broken } {
+    let items: Vec<Value> = []
+    at += 1
+    skip_space(data, mut at)
+    if at < data.len() && data[at] == ']' {
+        at += 1
+        return .List(items)
+    }
+    loop {
+        skip_space(data, mut at)
+        items.push(parse_value(data, mut at, depth + 1)?)
+        skip_space(data, mut at)
+        if at < data.len() && data[at] == ',' {
+            at += 1
+            continue
+        }
+        if at < data.len() && data[at] == ']' {
+            at += 1
+            return .List(items)
+        }
+        fail Broken { at, why: "expected a comma or closing bracket" }
+    }
+}
+
+priv fn parse_object(data: [u8], mut at: u64, depth: u64) -> Value fails { Broken } {
+    let entries: Vec<Entry> = []
+    let start: u64 = at
+    at += 1
+    skip_space(data, mut at)
+    if at < data.len() && data[at] == '}' {
+        at += 1
+        return .Object(entries)
+    }
+    loop {
+        skip_space(data, mut at)
+        if at >= data.len() || data[at] != '"' { fail Broken { at, why: "expected an object key" } }
+        let key: str = parse_string(data, mut at)?
+        skip_space(data, mut at)
+        if at >= data.len() || data[at] != ':' { fail Broken { at, why: "expected a colon" } }
+        at += 1
+        skip_space(data, mut at)
+        let value: Value = parse_value(data, mut at, depth + 1)?
+        entries.push(Entry { key, value })
+        skip_space(data, mut at)
+        if at < data.len() && data[at] == ',' {
+            at += 1
+            continue
+        }
+        if at < data.len() && data[at] == '}' {
+            at += 1
+            break
+        }
+        fail Broken { at, why: "expected a comma or closing brace" }
+    }
+    let order: Vec<u64> = sorted_order(entries)
+    for i in 1..order.len() {
+        if entries[order[i - 1]].key == entries[order[i]].key { fail Broken { at: start, why: "duplicate object key" } }
+    }
+    .Object(entries)
+}
+
+priv fn sorted_order(entries: Vec<Entry>) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..entries.len()]
+    let sorted: bool = for i in 1..entries.len() {
+        if compare_text(entries[i - 1].key, entries[i].key) is .Greater { break false }
+    } else { true }
+    if !sorted { order.sort_by { a, b => compare_text(entries[a].key, entries[b].key) } }
+    order
+}
+
+priv fn hex_unit(data: [u8], at: u64) -> u32 fails { Broken } {
+    if data.len() - at < 4 { fail Broken { at, why: "short unicode escape" } }
+    let unit: u32 = 0
+    for i in at..at + 4 {
+        if !std.text.is_ascii_hexdigit(data[i]) { fail Broken { at, why: "invalid unicode escape" } }
+        unit = unit * 16 + std.num.digit_value(data[i]).to_u32()
+    }
+    unit
+}
+
+priv fn push_code(mut out: str, code: u32) {
+    if code >= SURROGATE_FIRST && code < SURROGATE_PRIVATE {
+        out.push_scalar(SURROGATE_ESCAPE)
+        out.push_scalar(code - SURROGATE_FIRST + SURROGATE_PRIVATE)
+    } else {
+        if code == SURROGATE_ESCAPE { out.push_scalar(code) }
+        out.push_scalar(code)
+    }
+}
+
+priv fn parse_string(data: [u8], mut at: u64) -> str fails { Broken } {
+    let out: str = ""
+    at += 1
+    let from: u64 = at
+    loop {
+        if at >= data.len() { fail Broken { at, why: "unterminated string" } }
+        let c: u8 = data[at]
+        if c == '"' {
+            push_raw(mut out, data, from, at)?
+            at += 1
+            return out
+        }
+        if c < 0x20 { fail Broken { at, why: "control character in string" } }
+        if c == 0xf4 && data.len() - at >= 4 && data[at + 1] == 0x8f && data[at + 2] == 0xbf && data[at + 3] == 0xbe {
+            push_raw(mut out, data, from, at)?
+            push_code(mut out, SURROGATE_ESCAPE)
+            at += 4
+            from = at
+            continue
+        }
+        if c != '\\' {
+            at += 1
+            continue
+        }
+        push_raw(mut out, data, from, at)?
+        at += 1
+        if at >= data.len() { fail Broken { at, why: "unterminated string" } }
+        let e: u8 = data[at]
+        at += 1
+        if e == 'u' {
+            let unit: u32 = hex_unit(data, at)?
+            at += 4
+            if unit >= 0xd800 && unit < 0xdc00 && data.len() - at >= 6 && data[at] == '\\' && data[at + 1] == 'u' {
+                let low: u32 = hex_unit(data, at + 2)?
+                if low >= 0xdc00 && low < 0xe000 {
+                    at += 6
+                    unit = 0x10000 + (unit - 0xd800) * 0x400 + (low - 0xdc00)
+                }
+            }
+            push_code(mut out, unit)
+        } else {
+            match e {
+                '"' => out.push("\""),
+                '\\' => out.push("\\"),
+                '/' => out.push("/"),
+                'b' => out.push_scalar(8),
+                'f' => out.push_scalar(12),
+                'n' => out.push("\n"),
+                'r' => out.push("\r"),
+                't' => out.push("\t"),
+                _ => fail Broken { at, why: "invalid escape" },
+            }
+        }
+        from = at
+    }
+}
+
+priv fn push_raw(mut out: str, data: [u8], from: u64, to: u64) fails { Broken } {
+    try { out.push_utf8(data[from..to])? } catch { std.Malformed { .. } => fail Broken { at: from, why: "invalid UTF-8" } }
+}
+
+priv fn digits(data: [u8], mut at: u64) -> u64 {
+    let from: u64 = at
+    while at < data.len() && data[at] >= '0' && data[at] <= '9' { at += 1 }
+    at - from
+}
+
+priv fn parse_number(data: [u8], mut at: u64) -> Value fails { Broken } {
+    let from: u64 = at
+    if data[at] == '-' { at += 1 }
+    let whole: u64 = at
+    if digits(data, mut at) == 0 { fail Broken { at, why: "expected a digit" } }
+    if data[whole] == '0' && at - whole > 1 { fail Broken { at: whole, why: "leading zero" } }
+    let count: u64 = at - whole
+    let float: bool = false
+    if at + 1 < data.len() && data[at] == '.' && data[at + 1] >= '0' && data[at + 1] <= '9' {
+        float = true
+        at += 1
+        digits(data, mut at)
+    }
+    if at < data.len() && (data[at] == 'e' || data[at] == 'E') {
+        let exponent: u64 = at + 1
+        if exponent < data.len() && (data[exponent] == '+' || data[exponent] == '-') { exponent += 1 }
+        if digits(data, mut exponent) > 0 {
+            float = true
+            at = exponent
+        }
+    }
+    let token: str = ""
+    push_raw(mut token, data, from, at)?
+    if float {
+        let x: f64 = std.num.parse_f64(token) catch { std.Malformed { .. } => fail Broken { at: from, why: "invalid number" } }
+        if !x.is_finite() { fail Broken { at: from, why: "non-finite number" } }
+        return .Float(x)
+    }
+    if count > MAX_INTEGER_DIGITS { fail Broken { at: from, why: "integer too long" } }
+    integer(token)
+}
+
+priv fn integer(token: str) -> Value {
+    try { .Int(std.num.parse_i64(token)?) } catch {
+        std.Malformed { .. } => .BigInt(token.clone()),
+        std.Overflow { .. } => .BigInt(token.clone()),
+    }
+}
+
+priv fn integral(x: f64) -> Value {
+    if x.trunc() != x { return .Float(x) }
+    if x.abs() < 9223372036854775808.0 { return .Int(x.to_i64()) }
+    let bits: u64 = x.to_bits()
+    let mantissa: u64 = (bits & 0xfffffffffffff) | 0x10000000000000
+    let shift: u64 = ((bits >> 52) & 0x7ff) - 1075
+    let limbs: Vec<u64> = [mantissa % 1000000000, mantissa / 1000000000]
+    for _ in 0..shift {
+        let carry: u64 = 0
+        for limb in mut limbs {
+            let doubled: u64 = limb * 2 + carry
+            limb = doubled % 1000000000
+            carry = doubled / 1000000000
+        }
+        if carry > 0 { limbs.push(carry) }
+    }
+    let out: str = if x < 0.0 { "-" } else { "" }
+    let last: u64 = limbs.len() - 1
+    out.push_u64(limbs[last])
+    for i in 0..last { out.push_u64_pad_start(limbs[last - 1 - i], 9, std.text.Char('0')) }
+    integer(out)
+}
+
+priv fn has_escape(s: str) -> bool { s.contains("\u{10fffe}") }
+
+priv fn code_points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let escaped: bool = false
+    for c in s.chars() {
+        let point: u32 = c
+        if escaped {
+            escaped = false
+            out.push(if c == SURROGATE_ESCAPE { c } else { c - SURROGATE_PRIVATE + SURROGATE_FIRST })
+        } else if c == SURROGATE_ESCAPE {
+            escaped = true
+        } else {
+            out.push(point)
+        }
+    }
+    out
+}
+
+pub fn push_string(mut out: str, s: str) {
+    out.push("\"")
+    if has_escape(s) {
+        for c in code_points(s) { push_escaped(mut out, c) }
+    } else {
+        for c in s.chars() { push_escaped(mut out, c) }
+    }
+    out.push("\"")
+}
+
+priv fn push_unit(mut out: str, unit: u32) {
+    out.push("\\u")
+    out.push_hex_u64(unit.to_u64(), 4)
+}
+
+priv fn push_escaped(mut out: str, c: u32) {
+    if c >= 0x20 && c < 0x7f && c != 0x22 && c != 0x5c {
+        out.push_scalar(c)
+        return
+    }
+    match c {
+        0x22 => out.push("\\\""),
+        0x5c => out.push("\\\\"),
+        0x08 => out.push("\\b"),
+        0x09 => out.push("\\t"),
+        0x0a => out.push("\\n"),
+        0x0c => out.push("\\f"),
+        0x0d => out.push("\\r"),
+        _ => {
+            if c < 0x10000 {
+                push_unit(mut out, c)
+            } else {
+                push_unit(mut out, 0xd800 + (c - 0x10000) / 0x400)
+                push_unit(mut out, 0xdc00 + (c - 0x10000) % 0x400)
+            }
+        }
+    }
+}
+
+priv fn push_break(mut out: str, style: Style, level: u64) {
+    if style.indent == 0 { return }
+    out.push("\n")
+    for _ in 0..level * style.indent { out.push(" ") }
+}
+
+priv fn push_value(mut out: str, value: Value, style: Style, level: u64) {
+    match value {
+        .Null => out.push("null"),
+        .Bool(x) => out.push(if x { "true" } else { "false" }),
+        .Int(x) => out.push_i64(x),
+        .BigInt(x) => out.push(x),
+        .Float(x) => push_float(mut out, x),
+        .Str(x) => push_string(mut out, x),
+        .List(items) => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(style.item) }
+                push_break(mut out, style, level + 1)
+                push_value(mut out, items[i], style, level + 1)
+            }
+            push_break(mut out, style, level)
+            out.push("]")
+        }
+        .Object(entries) => {
+            if entries.is_empty() {
+                out.push("{}")
+                return
+            }
+            out.push("{")
+            let first: bool = true
+            for i in sorted_order(entries) {
+                if !first { out.push(style.item) }
+                first = false
+                push_break(mut out, style, level + 1)
+                push_string(mut out, entries[i].key)
+                out.push(style.key)
+                push_value(mut out, entries[i].value, style, level + 1)
+            }
+            push_break(mut out, style, level)
+            out.push("}")
+        }
+    }
+}
+
+priv fn exponent_of(digits: str) -> i64 {
+    let size: i64 = 0
+    for i in 0..digits.len() {
+        let c: u8 = digits.byte(i)
+        if std.text.is_ascii_digit(c) { size = size * 10 + (c - '0').to_i64() }
+    }
+    if digits.starts_with("-") { -size } else { size }
+}
+
+priv fn push_float(mut out: str, x: f64) {
+    let shortest: str = ""
+    std.text.push_f64_shortest(mut shortest, x.abs())
+    if x.to_bits() >> 63 == 1 { out.push("-") }
+    let kept: str = ""
+    let zeros: u64 = 0
+    let point: i64 = 0
+    let exponent: i64 = 0
+    let fraction: bool = false
+    let at: u64 = 0
+    while at < shortest.len() {
+        let c: u8 = shortest.byte(at)
+        if c == 'e' {
+            exponent = exponent_of(shortest[at + 1..])
+            break
+        }
+        if c == '.' {
+            fraction = true
+        } else {
+            if !fraction { point += 1 }
+            if c != '0' {
+                for _ in 0..zeros { kept.push("0") }
+                zeros = 0
+                kept.push(shortest[at..at + 1])
+            } else if kept.is_empty() {
+                point -= 1
+            } else {
+                zeros += 1
+            }
+        }
+        at += 1
+    }
+    if kept.is_empty() {
+        out.push("0.0")
+        return
+    }
+    point += exponent
+    let count: i64 = kept.len().to_i64()
+    if point > 16 || point < -3 {
+        out.push(kept[0..1])
+        if count > 1 {
+            out.push(".")
+            out.push(kept[1..])
+        }
+        let power: i64 = point - 1
+        out.push(if power < 0 { "e-" } else { "e+" })
+        out.push_u64_pad_start(power.abs().to_u64(), 2, std.text.Char('0'))
+    } else if point <= 0 {
+        out.push("0.")
+        for _ in 0..-point { out.push("0") }
+        out.push(kept)
+    } else if point >= count {
+        out.push(kept)
+        for _ in 0..point - count { out.push("0") }
+        out.push(".0")
+    } else {
+        out.push(kept[0..point.to_u64()])
+        out.push(".")
+        out.push(kept[point.to_u64()..])
+    }
+}

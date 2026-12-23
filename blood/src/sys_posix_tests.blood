@@ -1,0 +1,247 @@
+namespace sys_posix
+
+pub extern service TestSys {
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+priv fn make_pipe(path: str) needs { TestSys } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let _ = TestSys.mkfifo(std.ffi.CStr.from_str(path)?, 0o600)?
+    }
+}
+
+priv fn kind_of(move result: Result<(), errors.Error>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(e) => "${errors.exit_code(e.kind)}",
+    }
+}
+
+priv fn opens(path: str, create: bool) -> bool needs { std.os.Libc } fails { errors.Error } {
+    let .Some(dir) = open_state_dir(path, create)? else { return false }
+    std.os.DirFd.close_quiet(move dir)
+    true
+}
+
+priv fn probe(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    try {
+        std.os.flock(fd, .ExclusiveNonBlocking)?
+        "free"
+    } catch { std.os.Errno { code } => if code == std.os.EAGAIN { "busy" } else { "broken" } }
+}
+
+priv fn probe_while_held(root: std.os.DirFd, other: std.os.Fd) -> str needs { std.os.Libc } fails { errors.Error } {
+    let held: ProfileLock = lock_profile(root)?
+    defer unlock_profile(move held)
+    probe(other)
+}
+
+priv fn relock(root: std.os.DirFd) needs { std.os.Libc } fails { errors.Error } { unlock_profile(lock_profile(root)?) }
+
+priv fn write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.os.Libc } fails { std.os.Errno } { std.sys.stat_mode(std.os.lstat_bytes(path)?) & 0o7777 }
+
+test "paths are cleaned and resolved without requiring the last component" {
+    assert clean_path("/a//b/./c/") == "/a/b/c"
+    assert clean_path("a/../b") == "a/../b"
+    assert clean_path("") == "."
+    assert clean_path("/") == "/"
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-path")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = resolve_path(tmp.path())?
+        std.os.mkdir_all("$base/real/inner")?
+        std.os.symlink("real", "$base/link")?
+        assert resolve_path("$base/link/inner")? == "$base/real/inner"
+        assert resolve_path("$base/link/new/deep")? == "$base/real/new/deep"
+    }
+}
+
+test "the state directory is created privately and never through a final symlink" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        assert !opens("$base/a/b", false)?
+        let .Some(dir) = open_state_dir("$base/a/b", true)? else { return }
+        std.os.DirFd.close_quiet(move dir)
+        assert mode_of("$base/a/b")? == 0o700
+        std.os.symlink("a", "$base/link")?
+        assert kind_of(try { let _ = opens("$base/link", true)?; () }) == "6"
+        assert kind_of(try { let _ = opens("$base/link/", true)?; () }) == "6"
+        let .Some(through) = open_state_dir("$base/link/b", true)? else { return }
+        std.os.DirFd.close_quiet(move through)
+        write("$base/file", "x")?
+        assert kind_of(try { let _ = opens("$base/file", true)?; () }) == "6"
+    }
+}
+
+test "staged writes are private, exclusive and replace atomically" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let .Some(root) = open_state_dir(base, true)? else { return }
+        defer std.os.DirFd.close_quiet(move root)
+        assert read_file(root, "x/y/file")? is .None
+        write_staged(root, "x/y/.stage", std.bytes.of_str("hello"), 0o600, 0o750)?
+        assert mode_of("$base/x")? == 0o750
+        assert mode_of("$base/x/y")? == 0o750
+        assert kind_of(try write_staged(root, "x/y/.stage", std.bytes.of_str("again"), 0o600, 0o750)) == "6"
+        assert kind_of(try replace_file(root, "x/y/.stage", "x/file", 0o600)) == "6"
+        replace_file(root, "x/y/.stage", "x/y/file", 0o640)?
+        assert mode_of("$base/x/y/file")? == 0o640
+        assert std.sys.Fs.read_text("$base/x/y/file")? == "hello"
+        let state: FileState = stat_file(root, "x/y/file")?
+        assert state.exists && state.digest is .Some(d) && d == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        assert std.text.join(list_names(root, "x/y")?, ",") == "file"
+        assert list_names(root, "none")?.is_empty()
+        unlink_file(root, "x/y/file", false)?
+        unlink_file(root, "x/y/file", true)?
+        assert kind_of(try unlink_file(root, "x/y/file", false)) == "1"
+    }
+}
+
+test "symlinks, directories and pipes are refused in every component" {
+    provide { std.sys.Host, std.os.Libc, TestSys } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        std.os.mkdir_all("$base/state/real")?
+        std.os.mkdir_all("$base/outside")?
+        write("$base/outside/victim", "keep")?
+        std.os.symlink("../outside/victim", "$base/state/file")?
+        std.os.symlink("../outside", "$base/state/dir")?
+        make_pipe("$base/state/pipe")?
+        let .Some(root) = open_state_dir("$base/state", false)? else { return }
+        defer std.os.DirFd.close_quiet(move root)
+        for path in ["file", "dir/victim", "dir", "pipe", "real", "real/../file"] {
+            assert kind_of(try { let _ = read_file(root, path)?; () }) == "6"
+            assert kind_of(try unlink_file(root, path, true)) == "6"
+        }
+        assert kind_of(try write_staged(root, "dir/new", std.bytes.of_str("x"), 0o600, 0o755)) == "6"
+        assert kind_of(try { let _ = list_names(root, "dir")?; () }) == "6"
+        write_staged(root, "stage", std.bytes.of_str("x"), 0o600, 0o755)?
+        assert kind_of(try replace_file(root, "stage", "file", 0o600)) == "6"
+        assert kind_of(try replace_file(root, "file", "other", 0o600)) == "6"
+        assert std.sys.Fs.read_text("$base/outside/victim")? == "keep"
+        assert !std.sys.Fs.exists("$base/outside/new")?
+    }
+}
+
+test "external files must be regular and within the limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-ext")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        write("$base/file", "12345")?
+        std.os.symlink("file", "$base/link")?
+        assert read_external("$base/link", 5)?.len() == 5
+        assert kind_of(try { let _ = read_external("$base/file", 4)?; () }) == "7"
+        assert kind_of(try { let _ = read_external("$base/none", 4)?; () }) == "7"
+        assert kind_of(try { let _ = read_external(base, 4)?; () }) == "6"
+    }
+}
+
+test "the profile lock refuses links and excludes a second holder" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let .Some(root) = open_state_dir(base, true)? else { return }
+        defer std.os.DirFd.close_quiet(move root)
+        relock(root)?
+        let other: std.os.Fd = std.os.open("$base/.iced-t3.lock", std.os.O_RDWR, 0)?
+        defer std.os.close_quiet(move other)
+        assert probe_while_held(root, other)? == "busy"
+        assert mode_of("$base/.iced-t3.lock")? == 0o600
+        assert probe(other) == "free"
+        std.os.flock(other, .Unlock)?
+        std.os.link("$base/.iced-t3.lock", "$base/hard")?
+        assert kind_of(try relock(root)) == "6"
+        std.os.unlink("$base/hard")?
+        std.os.rename("$base/.iced-t3.lock", "$base/elsewhere")?
+        std.os.symlink("elsewhere", "$base/.iced-t3.lock")?
+        assert kind_of(try relock(root)) == "6"
+    }
+}
+
+priv fn database_result(path: str) -> str needs { std.os.Libc, Sqlite } {
+    match move (try lock_database(path, 50)) {
+        .Err(e) => "${errors.exit_code(e.kind)}",
+        .Ok(found) => {
+            if move found is .Some(guard) {
+                unlock_database(move guard)
+                "locked"
+            } else {
+                "none"
+            }
+        }
+    }
+}
+
+priv fn run_sql(path: str, sql: str) -> i32 needs { Sqlite, std.os.Libc } fails { errors.Error, std.Malformed } {
+    let addr: u64 = open_database(path, 6, 0)?
+    let code: i32 = provide { std.mem.Arena } { Sqlite.exec(addr, std.ffi.CStr.from_str(sql)?, 0, 0, 0) }
+    let _ = Sqlite.close(addr)
+    code
+}
+
+priv fn guarded(db: str) -> str needs { Sqlite, std.os.Libc } fails { errors.Error, std.Malformed } {
+    let .Some(guard) = lock_database(db, 50)? else { return "no guard" }
+    defer unlock_database(move guard)
+    "${run_sql(db, "INSERT INTO t VALUES (2);")?} ${database_result(db)}"
+}
+
+test "the database guard blocks writers, reports busy databases and never creates one" {
+    provide { std.sys.Host, std.os.Libc, Sqlite } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-db")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let db: str = "$base/state.sqlite"
+        assert database_result(db) == "none"
+        assert !std.sys.Fs.exists(db)?
+        assert run_sql(db, "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);")? == 0
+        assert guarded(db)? == "5 3"
+        assert run_sql(db, "INSERT INTO t VALUES (3);")? == 0
+        let writer: u64 = open_database(db, SQLITE_OPEN_READWRITE, 0)?
+        assert Sqlite.exec(writer, c"BEGIN IMMEDIATE", 0, 0, 0) == 0
+        assert database_result(db) == "3"
+        close_database(writer)
+        assert database_result(db) == "locked"
+        write("$base/garbage", "not a database, just some text that is long enough to be read as a header")?
+        assert database_result("$base/garbage") == "3"
+        std.os.symlink("state.sqlite", "$base/link")?
+        assert database_result("$base/link") == "6"
+        assert database_result(base) == "6"
+    }
+}
+
+test "the desktop lock is classified without following its symlink" {
+    provide { std.sys.Host, std.os.Libc, Proc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-single")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let .Some(host) = host_name() else { return }
+        assert inspect_lock("$base/missing/SingletonLock") is .Absent
+        assert inspect_lock("$base/SingletonLock") is .Absent
+        std.os.symlink("$host-${std.sys.Process.pid()}", "$base/live")?
+        assert inspect_lock("$base/live") is .Active
+        std.os.symlink("$host-2147483646", "$base/dead")?
+        assert inspect_lock("$base/dead") is .Stale
+        std.os.symlink("elsewhere-$host-2147483646", "$base/remote")?
+        assert inspect_lock("$base/remote") is .Indeterminate
+        for target in ["$host", "$host-", "$host-0", "$host--5", "$host-99999999999", "$host-12x"] {
+            std.os.symlink(target, "$base/odd")?
+            assert inspect_lock("$base/odd") is .Indeterminate
+            std.os.unlink("$base/odd")?
+        }
+        write("$base/plain", "x")?
+        assert inspect_lock("$base/plain") is .Indeterminate
+        write("$base/$host-1", "x")?
+        assert inspect_lock("$base/plain/SingletonLock") is .Absent
+    }
+}

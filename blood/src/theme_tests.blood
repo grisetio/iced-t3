@@ -1,0 +1,155 @@
+namespace runner
+
+priv fn sha(text: str) -> str { sys_posix.sha256_hex(text) }
+
+priv fn theme(base: str, id: str, body: str, background: str, mode: str) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let source: str = "$base/source/$id-${sha(body)}.json"
+    put(source, body)?
+    r#""@ID@": {"sourcePath": "@SOURCE@", "contentHash": "sha256:@HASH@", "mode": "@MODE@", "retire": "@RETIRE@"@BACKGROUND@}"#
+        .replace("@ID@", id)
+        .replace("@SOURCE@", source)
+        .replace("@HASH@", sha(body))
+        .replace("@MODE@", mode)
+        .replace("@RETIRE@", if mode == "seedOnce" { "none" } else { "removeFile" })
+        .replace("@BACKGROUND@", background)
+}
+
+priv fn image(base: str, extension: str, body: str) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let source: str = "$base/source/${sha(body)}.$extension"
+    put(source, body)?
+    r#", "background": {"sourcePath": "@SOURCE@", "contentHash": "sha256:@HASH@", "extension": "@EXT@", "sizeBytes": @SIZE@}"#
+        .replace("@SOURCE@", source)
+        .replace("@HASH@", sha(body))
+        .replace("@EXT@", extension)
+        .replace("@SIZE@", "${body.len()}")
+}
+
+priv fn files_in(path: str) -> str needs { std.os.Libc } {
+    let found: Option<std.os.DirFd> = sys_posix.open_state_dir(path, false) catch { errors.Error { .. } => return "broken" }
+    let .Some(root) = found else { return "absent" }
+    defer std.os.DirFd.close_quiet(move root)
+    let names: Vec<str> = sys_posix.list_names(root, "") catch { errors.Error { .. } => return "broken" }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "a theme background is installed, swapped and removed with its theme" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-background")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let dir: str = "$base/state/themes"
+        let plain: Parts = Parts { themes: theme(base, "sea", "{}", "", "default")? }
+        let png: Parts = Parts { themes: theme(base, "sea", "{}", image(base, "png", "PNG")?, "default")? }
+        let webp: Parts = Parts { themes: theme(base, "sea", "{}", image(base, "webp", "WEBP")?, "default")? }
+        let jpg: Parts = Parts { themes: theme(base, "sea", "{}", image(base, "jpg", "JPG")?, "default")? }
+        assert run_with(base, plain, NOON)? == "sea:applied"
+        assert ledger_field(base, "schemaVersion") == "1"
+        assert run_with(base, png, NOON)? == "sea:applied"
+        assert files_in(dir) == "sea.json sea.png" && text_of("$dir/sea.png") == "PNG"
+        assert ledger_field(base, "schemaVersion") == "2"
+        assert run_with(base, png, NOON)? == "sea:unchanged clean"
+        assert run_with(base, webp, NOON)? == "sea:applied"
+        assert files_in(dir) == "sea.json sea.webp" && text_of("$dir/sea.webp") == "WEBP"
+        assert run_with(base, jpg, NOON)? == "sea:applied"
+        assert files_in(dir) == "sea.jpg sea.json"
+        assert run_with(base, plain, NOON)? == "sea:applied"
+        assert files_in(dir) == "sea.json" && ledger_field(base, "schemaVersion") == "1"
+        assert run_with(base, png, NOON)? == "sea:applied"
+        assert run_with(base, Parts {}, NOON)? == "sea:retired"
+        assert files_in(dir) == ""
+    }
+}
+
+test "an unmanaged image that would win over the managed one is a conflict" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-shadow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let dir: str = "$base/state/themes"
+        let png: Parts = Parts { themes: theme(base, "sea", "{}", image(base, "png", "PNG")?, "default")? }
+        let webp: Parts = Parts { themes: theme(base, "sea", "{}", image(base, "webp", "WEBP")?, "default")? }
+        put("$dir/sea.webp", "mine")?
+        assert run_with(base, png, NOON)? == "exit 5"
+        assert files_in(dir) == "sea.webp" && preview_as(request(base)) == "exit 5"
+        std.os.unlink("$dir/sea.webp")?
+        put("$dir/sea.jpg", "mine")?
+        put("$dir/other.webp", "mine")?
+        assert run_with(base, png, NOON)? == "sea:applied"
+        assert files_in(dir) == "other.webp sea.jpg sea.json sea.png"
+        put("$dir/sea.webp", "mine")?
+        assert run_with(base, png, NOON)? == "exit 5"
+        assert run_with(base, webp, NOON)? == "sea:preserved-user-edit clean"
+        assert text_of("$dir/sea.webp") == "mine" && text_of("$dir/sea.png") == "PNG"
+        std.os.unlink("$dir/sea.webp")?
+        assert run_with(base, webp, NOON)? == "sea:applied"
+        assert files_in(dir) == "other.webp sea.jpg sea.json sea.webp"
+    }
+}
+
+test "a theme and its background are one bundle" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-bundle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let dir: str = "$base/state/themes"
+        let first: Parts = Parts { themes: theme(base, "sea", "{}", image(base, "png", "PNG")?, "default")? }
+        let second: Parts = Parts { themes: theme(base, "sea", r#"{"v":2}"#, image(base, "webp", "WEBP")?, "default")? }
+        let forced: Parts = Parts { themes: theme(base, "sea", r#"{"v":2}"#, image(base, "webp", "WEBP")?, "enforce")? }
+        assert run_with(base, first, NOON)? == "sea:applied"
+        put("$dir/sea.png", "mine")?
+        assert run_with(base, second, NOON)? == "sea:preserved-user-edit clean"
+        assert files_in(dir) == "sea.json sea.png" && text_of("$dir/sea.json") == "{}" && text_of("$dir/sea.png") == "mine"
+        assert run_with(base, Parts {}, NOON)? == "sea:preserved-user-edit"
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        put("$dir/sea.png", "PNG")?
+        assert run_with(base, first, NOON)? == "sea:unchanged"
+        put("$dir/sea.json", r#"{"mine":1}"#)?
+        assert run_with(base, second, NOON)? == "sea:preserved-user-edit clean"
+        assert text_of("$dir/sea.png") == "PNG"
+        assert run_with(base, forced, NOON)? == "sea:applied"
+        assert files_in(dir) == "sea.json sea.webp" && text_of("$dir/sea.json") == r#"{"v":2}"#
+        put("$dir/sea.webp", "edited")?
+        assert run_with(base, forced, NOON)? == "sea:applied"
+        assert text_of("$dir/sea.webp") == "WEBP"
+    }
+}
+
+test "a seeded bundle is written once" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-seeded-theme")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let dir: str = "$base/state/themes"
+        assert run_with(base, Parts { themes: theme(base, "sea", "{}", image(base, "png", "PNG")?, "seedOnce")? }, NOON)? == "sea:applied"
+        std.os.unlink("$dir/sea.png")?
+        assert run_with(base, Parts { themes: theme(base, "sea", "{}", image(base, "png", "PNG")?, "seedOnce")? }, NOON)? == "sea:preserved-user-edit clean"
+        assert files_in(dir) == "sea.json"
+        assert run_with(base, Parts {}, NOON)? == "clean"
+        assert files_in(dir) == "sea.json"
+    }
+}
+
+test "an asset that does not match the manifest is refused before any write" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-hash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let good: str = theme(base, "sea", "{}", image(base, "png", "PNG")?, "default")?
+        let ops: str = atomic("server", "a", "1", "")
+        for bad in [
+            good.replace(r#""sizeBytes": 3"#, r#""sizeBytes": 2"#),
+            good.replace(r#""sizeBytes": 3"#, r#""sizeBytes": 4"#),
+            good.replace(r#""sizeBytes": 3"#, r#""sizeBytes": 999999999"#),
+            good.replace(sha("PNG"), sha("other")),
+            good.replace("sha256:${sha("PNG")}", "sha256:${sha("other")}"),
+            good.replace("sha256:${sha("{}")}", "sha256:${sha("other")}"),
+            good.replace(r#""extension": "png""#, r#""extension": "gif""#),
+            good.replace(r#""extension": "png""#, r#""extension": "../png""#),
+        ] {
+            assert run_with(base, Parts { operations: ops.clone(), themes: bad.clone() }, NOON)?.starts_with("exit ")
+            assert text_of("$base/state/settings.json") == "absent" && files_in("$base/state/themes") == "absent"
+        }
+        assert run_with(base, Parts { operations: ops, themes: good }, NOON)? == "a:applied sea:applied"
+    }
+}

@@ -1,0 +1,195 @@
+namespace shape
+
+const RESERVED_NAMES: [str; 3] = [".iced-t3.lock", ".iced-t3-ledger.json", ".iced-t3-commit.json"]
+const RESERVED_PREFIXES: [str; 2] = [".iced-t3-stage.", ".iced-t3-commit."]
+const MAX_VALUE_DEPTH: u64 = 512
+
+pub fn require(condition: bool, detail: str) fails { errors.Error } {
+    if !condition { fail errors.validation(detail) }
+}
+
+pub fn fields(value: json.Value, where_: str, needed: [str], optional: [str]) fails { errors.Error } {
+    let .Object(entries) = value else { fail errors.validation("$where_: expected an object") }
+    for key in needed { require(json.has(value, key), "$where_: missing field $key")? }
+    for entry in entries {
+        require(std.slice.any(needed, { k => k == entry.key }) || std.slice.any(optional, { k => k == entry.key }), "$where_: unknown field")?
+    }
+}
+
+pub fn member(value: json.Value, key: str, where_: str) -> view json.Value from { value } fails { errors.Error } {
+    let .Some(found) = json.get(value, key) else { fail errors.validation("$where_: missing field $key") }
+    found
+}
+
+pub fn text(value: json.Value, key: str, where_: str) -> str fails { errors.Error } {
+    let .Str(found) = member(value, key, where_)? else { fail errors.validation("$where_.$key: expected a string") }
+    found.clone()
+}
+
+pub fn name(value: json.Value, key: str, where_: str) -> str fails { errors.Error } {
+    let found: str = text(value, key, where_)?
+    require(!unicode.is_blank(found), "$where_.$key: expected a non-empty string")?
+    found
+}
+
+pub fn list(value: json.Value, key: str, where_: str) -> view Vec<json.Value> from { value } fails { errors.Error } {
+    let .List(found) = member(value, key, where_)? else { fail errors.validation("$where_.$key: expected an array") }
+    found
+}
+
+pub fn object(value: json.Value, key: str, where_: str) -> view Vec<json.Entry> from { value } fails { errors.Error } {
+    let .Object(found) = member(value, key, where_)? else { fail errors.validation("$where_.$key: expected an object") }
+    found
+}
+
+pub fn flag(value: json.Value, key: str, where_: str, fallback: bool) -> bool fails { errors.Error } {
+    let .Some(found) = json.get(value, key) else { return fallback }
+    let .Bool(set) = found else { fail errors.validation("$where_.$key: expected a boolean") }
+    set
+}
+
+pub fn version(value: json.Value, key: str, where_: str) -> i64 fails { errors.Error } {
+    let .Int(found) = member(value, key, where_)? else { fail errors.validation("$where_.$key: expected an integer") }
+    require(found >= 1, "$where_.$key: expected a positive integer")?
+    found
+}
+
+pub fn segments(value: json.Value, where_: str, minimum: u64) -> Vec<str> fails { errors.Error } {
+    let .List(items) = value else { fail errors.validation("$where_: expected a path array") }
+    require(items.len() >= minimum, "$where_: path needs at least $minimum segment(s)")?
+    let out: Vec<str> = []
+    for item in items {
+        let .Str(segment) = item else { fail errors.validation("$where_: path segments must be strings") }
+        require(!unicode.is_blank(segment), "$where_: empty path segment")?
+        out.push(segment.clone())
+    }
+    out
+}
+
+pub fn paths(value: json.Value, key: str, where_: str) -> Vec<Vec<str>> fails { errors.Error } {
+    let out: Vec<Vec<str>> = []
+    if !json.has(value, key) { return out }
+    for item in list(value, key, where_)?.view_of() {
+        let path: Vec<str> = segments(item, "$where_.$key", 1)?
+        require(!out.contains(path), "$where_.$key: duplicate path")?
+        out.push(path)
+    }
+    out
+}
+
+pub fn values(value: json.Value, key: str, where_: str) -> Vec<json.Value> fails { errors.Error } {
+    let out: Vec<json.Value> = []
+    if !json.has(value, key) { return out }
+    for item in list(value, key, where_)?.view_of() {
+        plain(item, "$where_.$key", 0)?
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn plain(value: json.Value, where_: str, depth: u64) fails { errors.Error } {
+    require(depth <= MAX_VALUE_DEPTH, "$where_: value nested too deeply")?
+    match value {
+        .List(items) => for item in items { plain(item, where_, depth + 1)? },
+        .Object(entries) => for entry in entries { plain(entry.value, where_, depth + 1)? },
+        _ => {}
+    }
+}
+
+pub fn is_reserved_name(segment: str) -> bool {
+    let folded: str = unicode.casefold(segment)
+    for reserved in RESERVED_NAMES {
+        if folded == reserved { return true }
+    }
+    for prefix in RESERVED_PREFIXES {
+        if folded.starts_with(prefix) { return true }
+    }
+    false
+}
+
+pub fn relative_path(path: str, where_: str, allow_reserved: bool) fails { errors.Error } {
+    for i in 0..path.len() { require(path.byte(i) >= 0x20 && path.byte(i) != '\\', "$where_: unsafe relative path")? }
+    require(!json.has_lone_surrogate(path), "$where_: unsafe relative path")?
+    for segment in path.split("/") {
+        require(segment != "" && segment != "." && segment != "..", "$where_: unsafe relative path")?
+        require(allow_reserved || !is_reserved_name(segment), "$where_: relative path collides with a reserved iced-t3 internal file")?
+    }
+}
+
+pub fn octal(value: str, where_: str) -> u32 fails { errors.Error } {
+    require(value.len() == 4 && value.byte(0) == '0', "$where_: invalid octal permissions (expected 0NNN)")?
+    let mode: u32 = 0
+    for i in 1..4 {
+        let c: u8 = value.byte(i)
+        require(c >= '0' && c <= '7', "$where_: invalid octal permissions (expected 0NNN)")?
+        mode = mode * 8 + (c - '0').to_u32()
+    }
+    mode
+}
+
+pub fn octal_text(mode: u32) -> str {
+    let out: str = "0"
+    for shift in [6u32, 3, 0] { out.push_u64((mode >> shift & 7).to_u64()) }
+    out
+}
+
+pub fn is_hex(value: str, length: u64) -> bool {
+    if value.len() != length { return false }
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn digest(value: str, where_: str) -> str fails { errors.Error } {
+    let bare: str = std.text.strip_prefix(value, "sha256:") ?? value.clone()
+    require(is_hex(bare, 64), "$where_: invalid SHA-256 digest (expected [sha256:]<64 hex>)")?
+    bare
+}
+
+pub fn path_key(target: str, path: Vec<str>) -> str { json.canonical(.List([json.text(target), json.texts(path)])) }
+
+pub fn is_prefix(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn overlaps(a: Vec<str>, b: Vec<str>) -> bool { is_prefix(a, b) || is_prefix(b, a) }
+
+pub fn folded_parts(path: str) -> Vec<str> { [unicode.casefold(part) for part in path.split("/")] }
+
+pub fn identity_parts(path: str) -> Vec<str> { [unicode.path_identity(part) for part in path.split("/")] }
+
+pub fn distinct_paths(paths: Vec<str>) fails { errors.Error } {
+    let parts: Vec<Vec<str>> = [identity_parts(path) for path in paths]
+    parts.sort()
+    for i in 1..parts.len() {
+        if is_prefix(parts[i - 1], parts[i]) { fail errors.conflict("overlapping profile paths") }
+    }
+}
+
+pub fn absolute_path(path: str, where_: str) fails { errors.Error } {
+    require(path.len() >= 2 && path.starts_with("/") && !path.contains("\0"), "$where_: expected an absolute path")?
+}
+
+pub fn strings(value: json.Value, key: str, where_: str) -> Vec<str> fails { errors.Error } {
+    let out: Vec<str> = []
+    if !json.has(value, key) { return out }
+    for item in list(value, key, where_)?.view_of() {
+        let .Str(found) = item else { fail errors.validation("$where_.$key: expected strings") }
+        require(!unicode.is_blank(found) && !out.contains(found), "$where_.$key: empty or duplicate entry")?
+        out.push(found.clone())
+    }
+    out
+}
+
+pub fn parent_of(path: str) -> str {
+    match std.bytes.rfind_byte(path, '/') {
+        .Some(end) => path[..end].clone(),
+        .None => "",
+    }
+}

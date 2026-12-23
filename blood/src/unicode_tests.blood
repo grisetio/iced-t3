@@ -1,0 +1,29 @@
+namespace unicode
+
+test "casefold covers simple, multi-character and stepped folds" {
+    assert casefold("AbC ÀÉ") == "abc àé"
+    assert casefold("Straße") == "strasse"
+    assert casefold("\u{130}") == "i\u{307}"
+    assert casefold("ΑΣΣ") == "ασσ"
+    assert casefold("ĀāĂ") == "āāă"
+    assert casefold("Ꭰꭰ") == "ᎠᎠ"
+    assert casefold("\u{1e9e}ﬁ") == "ssfi"
+}
+
+test "path identity joins composed and decomposed names" {
+    assert path_identity("é") == path_identity("e\u{301}")
+    assert path_identity("É") == path_identity("e\u{301}")
+    assert path_identity("한") == "\u{1112}\u{1161}\u{11ab}"
+    assert path_identity("a\u{301}\u{323}") == path_identity("a\u{323}\u{301}")
+    assert path_identity("Å") == path_identity("Å")
+    assert path_identity("state.json") != path_identity("state2.json")
+}
+
+test "stripping uses Python whitespace" {
+    assert strip("\u{1c}\u{a0} a b\u{3000}\n") == "a b"
+    assert strip(" \t ") == ""
+    assert is_blank("\u{85}\u{2028}")
+    assert !is_blank("\u{200b}")
+    assert collapse_spaces("  a \t\n b\u{a0}c ") == "a b c"
+    assert lower("ÀB\u{130}") == "àbi\u{307}"
+}

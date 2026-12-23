@@ -1,0 +1,106 @@
+namespace runner
+
+priv fn make_pipe(path: str) needs { sys_posix.TestSys } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let _ = sys_posix.TestSys.mkfifo(std.ffi.CStr.from_str(path)?, 0o600)?
+    }
+}
+
+priv fn while_held(db: str, request: Request) -> str needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { errors.Error } {
+    let .Some(guard) = sys_posix.lock_database(db, 50)? else { return "no guard" }
+    defer sys_posix.unlock_database(move guard)
+    apply_as(request)
+}
+
+test "links and special files anywhere under the profile are refused untouched" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, sys_posix.TestSys, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let index: u64 = 0
+        for name in ["settings.json", "nested", "themes", "themes/sea.json", "themes/sea.png", ledger.FILE, commit.JOURNAL, ".iced-t3.lock"] {
+            for kind in ["link", "dangling", "pipe"] {
+                let base: str = "${tmp.path()}/$index"
+                index += 1
+                let targets: str = TARGETS.replace(r#""client.json""#, r#""nested/client.json""#)
+                let parts: Parts = Parts {
+                    operations: "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "1", "")}",
+                    themes: theme(base, "sea", "{}", image(base, "png", "PNG")?, "default")?,
+                    targets,
+                }
+                put("$base/outside/file", "{}")?
+                put("$base/state/themes/keep", "")?
+                if name == "themes" {
+                    std.os.unlink("$base/state/themes/keep")?
+                    std.os.rmdir("$base/state/themes")?
+                }
+                let place: str = "$base/state/$name"
+                match kind {
+                    "link" => std.os.symlink(if name == "nested" || name == "themes" { "$base/outside" } else { "$base/outside/file" }, place)?,
+                    "dangling" => std.os.symlink("$base/missing", place)?,
+                    _ => make_pipe(place)?,
+                }
+                assert "$name $kind ${run_with(base, parts, NOON)?}" == "$name $kind exit 6"
+                assert files_in("$base/outside") == "file" && text_of("$base/outside/file") == "{}"
+                assert text_of("$base/missing") == "absent"
+                assert name == "settings.json" || text_of("$base/state/settings.json") == "absent"
+            }
+        }
+    }
+}
+
+test "the state directory itself may not be a link or a file" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let parts: Parts = Parts { operations: atomic("server", "a", "1", "") }
+        std.os.mkdir_all("$base/real")?
+        std.os.symlink("real", "$base/state")?
+        assert run_with(base, parts, NOON)? == "exit 6" && preview_as(request(base)) == "exit 6"
+        assert files_in("$base/real") == ""
+        std.os.unlink("$base/state")?
+        put("$base/state", "")?
+        assert run_with(base, parts, NOON)? == "exit 6"
+    }
+}
+
+test "a busy database stops the run before any write" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let db: str = "$base/state/state.sqlite"
+        put("$base/manifest.json", manifest_v2(base, Parts { operations: atomic("server", "a", "1", "") }))?
+        put("$base/state/keep", "")?
+        put(db, "")?
+        let guarded: Request = Request { database: .Some(db.clone()), ..request(base) }
+        assert while_held(db, guarded)? == "exit 3"
+        assert text_of("$base/state/settings.json") == "absent"
+        assert apply_as(guarded) == "a:applied"
+        assert while_held(db, request(base))? == "a:unchanged clean"
+        assert apply_as(Request { database: .Some("$base/state/missing.sqlite"), ..request(base) }) == "a:unchanged clean"
+        assert text_of("$base/state/missing.sqlite") == "absent"
+        put("$base/manifest.json", manifest_v2(base, Parts { operations: atomic("server", "a", "1", ""), targets: TARGETS.replace("settings.json", "State.sqlite") }))?
+        assert apply_as(guarded) == "exit 7"
+    }
+}
+
+test "a changed target path cannot alias the old one" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-alias")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let ops: str = atomic("server", "a", "1", "")
+        assert run_with(base, Parts { operations: ops.clone() }, NOON)? == "a:applied"
+        assert run_with(base, Parts { operations: ops.clone(), targets: TARGETS.replace("settings.json", "SETTINGS.json") }, NOON)?.starts_with("exit ")
+        assert run_with(base, Parts { operations: ops, targets: TARGETS.replace("settings.json", "moved.json") }, NOON)? == "a:retired a:applied"
+        assert doc("$base/state/settings.json") == "{}" && doc("$base/state/moved.json") == r#"{"a":1}"#
+    }
+}

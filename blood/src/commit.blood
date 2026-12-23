@@ -1,0 +1,394 @@
+namespace commit
+
+pub const JOURNAL: str = ".iced-t3-commit.json"
+const JOURNAL_MODE: u32 = 0o600
+const STAGE_PREFIX: str = ".iced-t3-stage."
+const COMMIT_PREFIX: str = ".iced-t3-commit."
+
+pub struct Crash { pub at: str }
+
+pub service Checkpoint default Checkpoint.Off { fn reach(name: str) fails { Crash }; }
+
+pub layer Checkpoint.Off: Checkpoint { fn reach(name: str) {} }
+
+@derive(Copy, Eq)
+pub enum Role {
+    Target
+    Theme
+    Legacy
+    Ledger
+}
+
+pub struct Replacement {
+    pub role: Role
+    pub path: str
+    pub data: Vec<u8>
+    pub mode: u32
+    pub dir_mode: u32
+    pub before: Option<str>
+}
+
+pub struct Removal {
+    pub role: Role
+    pub path: str
+    pub before: str
+}
+
+pub struct LockSet {
+    pub path: str
+    pub locks: Vec<str>
+}
+
+pub struct Batch {
+    pub replacements: Vec<Replacement>
+    pub removals: Vec<Removal>
+    pub ledger: Replacement
+    pub version: i64
+    pub locks: Vec<LockSet>
+}
+
+struct Entry {
+    role: Role
+    path: str
+    before: Option<str>
+    staged: str
+    after: str
+    mode: u32
+}
+
+pub struct Journal {
+    pub locks: Vec<LockSet>
+    version: i64
+    token: str
+    replacements: Vec<Entry>
+    removals: Vec<Entry>
+    ledger: Entry
+}
+
+struct Pending {
+    replacements: Vec<u64>
+    removals: Vec<u64>
+    ledger: bool
+}
+
+pub fn Journal.paths(journal: Journal) -> Vec<str> {
+    let paths: Vec<str> = [entry.path.clone() for entry in journal.replacements]
+    for entry in journal.removals { paths.push(entry.path.clone()) }
+    paths
+}
+
+pub fn has_journal(root: std.os.DirFd) -> bool needs { std.os.Libc } fails { errors.Error } { sys_posix.stat_file(root, JOURNAL)?.exists }
+
+pub fn load_journal(root: std.os.DirFd, reserved: Vec<str>) -> Option<Journal> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(data) = sys_posix.read_file(root, JOURNAL)? else { return .None }
+    try { .Some(decode(json.parse(data, JOURNAL)?, reserved)?) } catch {
+        errors.Error { .. } => fail errors.recovery("cannot validate pending commit"),
+    }
+}
+
+pub fn publish(root: std.os.DirFd, batch: Batch) needs { std.os.Libc, std.sys.Random, Checkpoint } fails { errors.Error, Crash } {
+    if has_journal(root)? { fail errors.recovery("pending journal must be recovered first") }
+    let journal: Journal = describe(batch)?
+    let scratch: str = "$COMMIT_PREFIX${journal.token}.tmp"
+    let stages: Vec<str> = []
+    let pending: Pending = try { stage(root, batch, journal, scratch, mut stages)? } catch {
+        errors.Error { kind, detail } => {
+            for path in stages { sys_posix.unlink_file(root, path, true)? }
+            fail errors.Error { kind, detail }
+        }
+        Crash { at } => fail Crash { at },
+    }
+    sys_posix.replace_file(root, scratch, JOURNAL, JOURNAL_MODE)?
+    sys_posix.sync_dir(root, "")?
+    Checkpoint.reach("after_journal_write")?
+    finish(root, journal, pending, false)?
+}
+
+pub fn recover(root: std.os.DirFd, journal: Journal, blocked: Vec<str>) -> Vec<str> needs { std.os.Libc, Checkpoint } fails { errors.Error, Crash } {
+    let pending: Pending = try { preflight(root, journal, true)? } catch {
+        errors.Error { kind, detail } => fail if kind is .Recovery { errors.Error { kind, detail } } else { errors.recovery("cannot validate pending commit") },
+    }
+    let waiting: Vec<str> = []
+    for i in pending.replacements {
+        if blocked.contains(journal.replacements[i].path) { waiting.push(journal.replacements[i].path.clone()) }
+    }
+    for i in pending.removals {
+        if blocked.contains(journal.removals[i].path) { waiting.push(journal.removals[i].path.clone()) }
+    }
+    if !waiting.is_empty() { return waiting }
+    finish(root, journal, pending, true)?
+    for entry in journal.replacements { sys_posix.unlink_file(root, entry.staged, true)? }
+    sys_posix.unlink_file(root, journal.ledger.staged, true)?
+    []
+}
+
+pub fn clean_orphans(root: std.os.DirFd, directories: Vec<str>) needs { std.os.Libc } fails { errors.Error } {
+    if has_journal(root)? { return }
+    for directory in directories {
+        for name in sys_posix.list_names(root, directory)? {
+            if name == JOURNAL || !(name.starts_with(STAGE_PREFIX) || name.starts_with(COMMIT_PREFIX)) { continue }
+            try { sys_posix.unlink_file(root, join(directory, name), true)? } catch {
+                errors.Error { kind, detail } => {
+                    if !(kind is .Security) { fail errors.Error { kind, detail } }
+                }
+            }
+        }
+    }
+}
+
+priv fn stage(root: std.os.DirFd, batch: Batch, journal: Journal, scratch: str, mut stages: Vec<str>) -> Pending needs { std.os.Libc, Checkpoint } fails { errors.Error, Crash } {
+    for i in 0..batch.replacements.len() {
+        write_stage(root, batch.replacements[i], journal.replacements[i].staged, mut stages)?
+    }
+    write_stage(root, batch.ledger, journal.ledger.staged, mut stages)?
+    Checkpoint.reach("after_stage_files")?
+    let text: str = json.pretty(encode(journal))
+    sys_posix.write_staged(root, scratch, text, JOURNAL_MODE, 0o755)?
+    stages.push(scratch.clone())
+    let pending: Pending = preflight(root, journal, false)?
+    if has_journal(root)? { fail errors.recovery("concurrent journal publication") }
+    pending
+}
+
+priv fn write_stage(root: std.os.DirFd, change: Replacement, staged: str, mut stages: Vec<str>) needs { std.os.Libc } fails { errors.Error } {
+    sys_posix.write_staged(root, staged, change.data, change.mode, change.dir_mode)?
+    stages.push(staged.clone())
+}
+
+priv fn join(directory: str, name: str) -> str { if directory == "" { name.clone() } else { "$directory/$name" } }
+
+priv fn describe(batch: Batch) -> Journal needs { std.sys.Random } fails { errors.Error } {
+    let token: str = ""
+    let noise: Vec<u8> = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail errors.general("cannot read random bytes") }
+    for byte in noise { token.push_hex_u64(byte.to_u64(), 2) }
+    let replacements: Vec<Entry> = []
+    for i in 0..batch.replacements.len() { replacements.push(stage_entry(batch.replacements[i], token, i)) }
+    let removals: Vec<Entry> = [
+        Entry { role: removal.role, path: removal.path.clone(), before: .Some(removal.before.clone()), staged: "", after: "", mode: 0 } for removal in batch.removals
+    ]
+    let journal: Journal = Journal {
+        locks: batch.locks.clone(),
+        version: batch.version,
+        ledger: stage_entry(batch.ledger, token, batch.replacements.len()),
+        token,
+        replacements,
+        removals,
+    }
+    decode(encode(journal), [])?
+}
+
+priv fn stage_entry(change: Replacement, token: str, index: u64) -> Entry {
+    Entry {
+        role: change.role,
+        path: change.path.clone(),
+        before: change.before.clone(),
+        staged: join(shape.parent_of(change.path), "$STAGE_PREFIX$token.$index"),
+        after: sys_posix.sha256_hex(change.data),
+        mode: change.mode,
+    }
+}
+
+priv fn role_name(role: Role) -> str {
+    match role {
+        .Target => "target",
+        .Theme => "theme",
+        .Legacy => "legacy",
+        .Ledger => "ledger",
+    }
+}
+
+priv fn encode_entry(entry: Entry, removal: bool) -> json.Value {
+    let before: json.Value = .Null
+    if entry.before is .Some(digest) { before = json.text(digest) }
+    let fields: Vec<json.Entry> = [
+        json.field("role", json.text(role_name(entry.role))),
+        json.field("relativePath", json.text(entry.path)),
+        json.field("beforeExists", .Bool(entry.before is .Some(_))),
+        json.field("beforeSha256", before),
+    ]
+    if removal {
+        fields.push(json.field("phase", json.text(if entry.role is .Legacy { "afterLedger" } else { "beforeLedger" })))
+    } else {
+        fields.push(json.field("stagedRelativePath", json.text(entry.staged)))
+        fields.push(json.field("afterSha256", json.text(entry.after)))
+        fields.push(json.field("permissions", json.text(shape.octal_text(entry.mode))))
+    }
+    .Object(fields)
+}
+
+priv fn encode(journal: Journal) -> json.Value {
+    let fields: Vec<json.Entry> = [
+        json.field("schemaVersion", .Int(journal.version)),
+        json.field("commitId", json.text(journal.token)),
+        json.field("replacements", .List([encode_entry(entry, false) for entry in journal.replacements])),
+        json.field("removals", .List([encode_entry(entry, true) for entry in journal.removals])),
+        json.field("ledger", encode_entry(journal.ledger, false)),
+    ]
+    if journal.version == 2 {
+        fields.push(json.field("deferLocks", .Object([json.field(set.path, json.texts(set.locks)) for set in journal.locks])))
+    }
+    .Object(fields)
+}
+
+priv fn decode(document: json.Value, reserved: Vec<str>) -> Journal fails { errors.Error } {
+    let where_: str = "commit journal"
+    let version: i64 = shape.version(document, "schemaVersion", where_)?
+    shape.require(version <= 2, "$where_: unsupported schemaVersion")?
+    let needed: Vec<str> = ["schemaVersion", "commitId", "replacements", "removals", "ledger"]
+    if version == 2 { needed.push("deferLocks") }
+    shape.fields(document, where_, needed, [])?
+    let token: str = shape.text(document, "commitId", where_)?
+    shape.require(shape.is_hex(token, 32), "$where_: invalid commitId")?
+    let paths: Vec<str> = reserved.clone()
+    paths.push(JOURNAL.clone())
+    let replacements: Vec<Entry> = []
+    for item in shape.list(document, "replacements", where_)?.view_of() { replacements.push(decode_stage(item, token, false, mut paths)?) }
+    let removals: Vec<Entry> = []
+    for item in shape.list(document, "removals", where_)?.view_of() { removals.push(decode_removal(item, mut paths)?) }
+    let ledger: Entry = decode_stage(shape.member(document, "ledger", where_)?, token, true, mut paths)?
+    let locks: Vec<LockSet> = []
+    if version == 2 {
+        let listed: view json.Value = shape.member(document, "deferLocks", where_)?
+        for entry in shape.object(document, "deferLocks", where_)?.view_of() {
+            shape.relative_path(entry.key, where_, false)?
+            let set: LockSet = LockSet { path: entry.key.clone(), locks: shape.strings(listed, entry.key, where_)? }
+            for lock in set.locks { shape.absolute_path(lock, where_)? }
+            locks.push(set)
+        }
+    }
+    shape.distinct_paths(paths)?
+    Journal { locks, version, token, replacements, removals, ledger }
+}
+
+priv fn decode_before(item: json.Value, where_: str) -> Option<str> fails { errors.Error } {
+    if !shape.flag(item, "beforeExists", where_, false)? {
+        shape.require(shape.member(item, "beforeSha256", where_)? is .Null, "$where_: unexpected beforeSha256")?
+        return .None
+    }
+    .Some(decode_digest(item, "beforeSha256", where_)?)
+}
+
+priv fn decode_digest(item: json.Value, key: str, where_: str) -> str fails { errors.Error } {
+    let digest: str = shape.text(item, key, where_)?
+    shape.require(shape.is_hex(digest, 64), "$where_: invalid digest")?
+    digest
+}
+
+priv fn decode_stage(item: json.Value, token: str, is_ledger: bool, mut paths: Vec<str>) -> Entry fails { errors.Error } {
+    let where_: str = "commit entry"
+    shape.fields(
+        item,
+        where_,
+        ["role", "relativePath", "beforeExists", "beforeSha256", "stagedRelativePath", "afterSha256", "permissions"],
+        [],
+    )?
+    let role: Role = match shape.text(item, "role", where_)? {
+        "target" => .Target,
+        "theme" => .Theme,
+        "ledger" => .Ledger,
+        _ => fail errors.validation("$where_: invalid role"),
+    }
+    let path: str = shape.text(item, "relativePath", where_)?
+    let staged: str = shape.text(item, "stagedRelativePath", where_)?
+    let mode: u32 = shape.octal(shape.text(item, "permissions", where_)?, where_)?
+    shape.relative_path(path, where_, is_ledger)?
+    shape.relative_path(staged, where_, true)?
+    shape.require((role is .Ledger) == is_ledger, "$where_: invalid role")?
+    if is_ledger { shape.require(path == ledger.FILE && mode == ledger.FILE_MODE, "$where_: invalid ledger entry")? }
+    let prefix: str = join(shape.parent_of(path), "$STAGE_PREFIX$token.")
+    shape.require(staged.starts_with(prefix) && staged.len() > prefix.len() && shape.parent_of(staged) == shape.parent_of(path), "$where_: invalid stage")?
+    paths.push(path.clone())
+    paths.push(staged.clone())
+    Entry { role, path, before: decode_before(item, where_)?, staged, after: decode_digest(item, "afterSha256", where_)?, mode }
+}
+
+priv fn decode_removal(item: json.Value, mut paths: Vec<str>) -> Entry fails { errors.Error } {
+    let where_: str = "commit removal"
+    shape.fields(item, where_, ["role", "relativePath", "beforeExists", "beforeSha256", "phase"], [])?
+    let path: str = shape.text(item, "relativePath", where_)?
+    shape.relative_path(path, where_, false)?
+    paths.push(path.clone())
+    let role: str = shape.text(item, "role", where_)?
+    let phase: str = shape.text(item, "phase", where_)?
+    let early: bool = role == "theme" && phase == "beforeLedger"
+    shape.require(early || (role == "legacy" && phase == "afterLedger"), "$where_: invalid role or phase")?
+    Entry { role: if early { .Theme } else { .Legacy }, path, before: decode_before(item, where_)?, staged: "", after: "", mode: 0 }
+}
+
+priv fn check_ledger(root: std.os.DirFd, path: str, digest: str) needs { std.os.Libc } fails { errors.Error } {
+    let data: Vec<u8> = sys_posix.read_file(root, path)? ?? []
+    if sys_posix.sha256_hex(data) != digest { fail errors.recovery("missing, damaged or concurrently edited ledger") }
+    let _ = ledger.decode(json.parse(data, path)?)?
+}
+
+priv fn holds(root: std.os.DirFd, path: str, digest: Option<str>) -> bool needs { std.os.Libc } fails { errors.Error } {
+    sys_posix.stat_file(root, path)?.digest == digest
+}
+
+priv fn is_pending_write(root: std.os.DirFd, entry: Entry, recovery: bool) -> bool needs { std.os.Libc } fails { errors.Error } {
+    if recovery && holds(root, entry.path, .Some(entry.after.clone()))? {
+        if entry.role is .Ledger { check_ledger(root, entry.path, entry.after)? }
+        return false
+    }
+    if !holds(root, entry.path, entry.before)? { fail errors.recovery("concurrent edit at ${entry.path}") }
+    if entry.role is .Ledger {
+        check_ledger(root, entry.staged, entry.after)?
+    } else if !holds(root, entry.staged, .Some(entry.after.clone()))? {
+        fail errors.recovery("missing or damaged stage for ${entry.path}")
+    }
+    true
+}
+
+priv fn is_pending_removal(root: std.os.DirFd, entry: Entry, recovery: bool) -> bool needs { std.os.Libc } fails { errors.Error } {
+    if recovery && holds(root, entry.path, .None)? { return false }
+    if !holds(root, entry.path, entry.before)? { fail errors.recovery("concurrent edit at ${entry.path}") }
+    entry.before is .Some(_)
+}
+
+priv fn preflight(root: std.os.DirFd, journal: Journal, recovery: bool) -> Pending needs { std.os.Libc } fails { errors.Error } {
+    let pending: Pending = Pending { replacements: [], removals: [], ledger: false }
+    let last: view Entry = journal.ledger
+    if recovery && last.before != .Some(last.after.clone()) && holds(root, last.path, .Some(last.after.clone()))? {
+        check_ledger(root, last.path, last.after)?
+        for i in 0..journal.removals.len() {
+            if journal.removals[i].role is .Legacy && is_pending_removal(root, journal.removals[i], recovery)? { pending.removals.push(i) }
+        }
+        return pending
+    }
+    for i in 0..journal.replacements.len() {
+        if is_pending_write(root, journal.replacements[i], recovery)? { pending.replacements.push(i) }
+    }
+    for i in 0..journal.removals.len() {
+        if is_pending_removal(root, journal.removals[i], recovery)? { pending.removals.push(i) }
+    }
+    pending.ledger = is_pending_write(root, last, recovery)?
+    pending
+}
+
+priv fn remove(root: std.os.DirFd, journal: Journal, pending: Pending, role: Role, hook: Option<str>) needs { std.os.Libc, Checkpoint } fails { errors.Error, Crash } {
+    for i in pending.removals {
+        let entry: view Entry = journal.removals[i]
+        if entry.role != role { continue }
+        sys_posix.unlink_file(root, entry.path, false)?
+        if hook is .Some(name) { Checkpoint.reach("$name:${entry.path}")? }
+    }
+}
+
+priv fn finish(root: std.os.DirFd, journal: Journal, pending: Pending, recovery: bool) needs { std.os.Libc, Checkpoint } fails { errors.Error, Crash } {
+    let prefix: str = if recovery { "recovery_after_replace" } else { "after_replace" }
+    for i in pending.replacements {
+        let entry: view Entry = journal.replacements[i]
+        sys_posix.replace_file(root, entry.staged, entry.path, entry.mode)?
+        Checkpoint.reach("$prefix:${entry.path}")?
+    }
+    remove(root, journal, pending, .Theme, if recovery { .None } else { .Some("after_remove") })?
+    if !recovery { Checkpoint.reach("after_targets_before_ledger")? }
+    if pending.ledger {
+        sys_posix.replace_file(root, journal.ledger.staged, journal.ledger.path, journal.ledger.mode)?
+        sys_posix.sync_dir(root, "")?
+        Checkpoint.reach(if recovery { "recovery_after_ledger" } else { "after_ledger_before_journal_unlink" })?
+    }
+    remove(root, journal, pending, .Legacy, if recovery { .None } else { .Some("after_post_ledger_remove") })?
+    sys_posix.unlink_file(root, JOURNAL, false)?
+    sys_posix.sync_dir(root, "")?
+}

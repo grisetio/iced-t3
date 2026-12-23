@@ -1,0 +1,126 @@
+namespace keybindings
+
+pub const MAX_RULES: u64 = 256
+const MODIFIERS: [str; 5] = ["mod", "ctrl", "alt", "shift", "meta"]
+
+pub fn identity(rule: json.Value) -> Option<str> {
+    let .Object(_) = rule else { return .None }
+    let .Some(key_value) = json.get(rule, "key") else { return .None }
+    let .Some(command_value) = json.get(rule, "command") else { return .None }
+    let .Str(key) = key_value else { return .None }
+    let .Str(command) = command_value else { return .None }
+    let when: json.Value = .Null
+    if json.get(rule, "when") is .Some(found) {
+        let .Str(condition) = found else { return .None }
+        when = .Str(unicode.collapse_spaces(condition))
+    }
+    let chords: Vec<str> = canonical_chords(key) ?? []
+    if chords.is_empty() { return .None }
+    .Some(json.canonical(.List([.Str(unicode.strip(command)), json.texts(chords), when])))
+}
+
+pub fn canonical_rule(rule: json.Value) -> json.Value {
+    let entries: Vec<json.Entry> = []
+    if json.get(rule, "command") is .Some(found) && found is .Str(command) {
+        entries.push(json.field("command", .Str(unicode.strip(command))))
+    }
+    if json.get(rule, "key") is .Some(found) && found is .Str(key) {
+        entries.push(json.field("key", .Str(std.text.join(canonical_chords(key) ?? [], " "))))
+    }
+    if json.get(rule, "when") is .Some(found) && found is .Str(when) {
+        entries.push(json.field("when", .Str(unicode.collapse_spaces(when))))
+    }
+    let candidate: json.Value = .Object(entries)
+    if json.get(candidate, "key") is .Some(found) && found is .Str(short) && !unicode.is_blank(short) {
+        if identity(candidate) is .Some(a) && identity(rule) is .Some(b) && a == b { return candidate }
+    }
+    if json.get(rule, "key") is .Some(original) { return json.put(move candidate, ["key"], 0, original.to_owned()) }
+    candidate
+}
+
+pub fn check_rules(value: json.Value, where_: str) fails { errors.Error } {
+    let .List(rules) = value else { fail errors.validation("$where_: expected an array of keybinding rules") }
+    shape.require(rules.len() <= MAX_RULES, "$where_: expected at most $MAX_RULES keybinding rules")?
+    let seen: Vec<str> = []
+    for i in 0..rules.len() {
+        let at: str = "$where_ rule $i"
+        shape.fields(rules[i], at, ["key", "command"], ["when"])?
+        shape.require(shape.text(rules[i], "key", at)? != "", "$at: expected a non-empty key")?
+        let _ = shape.name(rules[i], "command", at)?
+        if json.has(rules[i], "when") { let _ = shape.name(rules[i], "when", at)? }
+        let .Some(found) = identity(rules[i]) else { fail errors.validation("$at: invalid shortcut") }
+        shape.require(!seen.contains(found), "$at: duplicate keybinding rule")?
+        seen.push(found)
+    }
+}
+
+priv fn canonical_chords(shortcut: str) -> Vec<str> fails { std.Malformed } {
+    if shortcut == " " { return [" "] }
+    let chords: Vec<str> = []
+    let current: str = ""
+    for c in shortcut.chars() {
+        if !unicode.is_space(c) {
+            current.push_scalar(c)
+        } else if current.ends_with("+") {
+            current.push(" ")
+        } else if !current.is_empty() {
+            chords.push(canonical_chord(current)?)
+            current = ""
+        }
+    }
+    if !current.is_empty() { chords.push(canonical_chord(current)?) }
+    if chords.is_empty() { fail std.Malformed { at: 0 } }
+    chords
+}
+
+priv fn canonical_chord(chord: str) -> str fails { std.Malformed } {
+    if chord == " " { return " " }
+    let trailing: str = ""
+    let prefix: str = chord.clone()
+    if chord == "+" {
+        trailing = "+"
+        prefix = ""
+    } else if chord.ends_with("++") {
+        trailing = "+"
+        prefix = chord[0..chord.len() - 2].clone()
+    } else if chord.ends_with("+ ") {
+        trailing = " "
+        prefix = chord[0..chord.len() - 2].clone()
+    }
+    let modifiers: Vec<str> = []
+    let keys: Vec<str> = []
+    if !prefix.is_empty() {
+        for part in prefix.split("+") {
+            let token: str = unicode.lower(unicode.strip(part))
+            if token.is_empty() { fail std.Malformed { at: 0 } }
+            if modifier_name(token) is .Some(found) { modifiers.push(found) } else { keys.push(key_name(token)) }
+        }
+    }
+    if !trailing.is_empty() { keys.push(trailing) }
+    if keys.is_empty() && modifiers.is_empty() { fail std.Malformed { at: 0 } }
+    let parts: Vec<str> = []
+    for name in MODIFIERS {
+        if modifiers.contains(name) { parts.push(name.clone()) }
+    }
+    parts.append_move(move keys)
+    std.text.join(parts, "+")
+}
+
+priv fn modifier_name(token: str) -> Option<str> {
+    match token {
+        "mod" => .Some("mod"),
+        "ctrl" | "control" => .Some("ctrl"),
+        "alt" | "opt" | "option" => .Some("alt"),
+        "shift" => .Some("shift"),
+        "meta" | "cmd" | "command" | "super" => .Some("meta"),
+        _ => .None,
+    }
+}
+
+priv fn key_name(token: str) -> str {
+    match token {
+        "esc" => "escape",
+        "space" => " ",
+        _ => token.clone(),
+    }
+}
