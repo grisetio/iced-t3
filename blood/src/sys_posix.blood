@@ -13,7 +13,10 @@ const SQLITE_READONLY: i32 = 8
 const SQLITE_CANTOPEN: i32 = 14
 const SQLITE_OPEN_READONLY: i32 = 1
 const SQLITE_OPEN_READWRITE: i32 = 2
-const LOCK_FILE: str = ".iced-t3.lock"
+const DATABASE: str = "server database"
+const WAL_VERSION_BYTE: u64 = 19
+const WAL_WRITE_LOCK: u64 = 120
+pub const LOCK_FILE: str = ".iced-t3.lock"
 
 pub extern service Sqlite {
     fn open_v2(path: std.ffi.CStr, mut db: DbHandle, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
@@ -52,9 +55,24 @@ pub enum LockState {
     Indeterminate
 }
 
+@derive(Copy, Eq)
+pub enum Availability {
+    Absent
+    Free
+    Busy
+}
+
 pub struct FileState {
     pub exists: bool
     pub digest: Option<str>
+}
+
+pub fn Availability.name(state: Availability) -> str {
+    match state {
+        .Absent => "absent",
+        .Free => "free",
+        .Busy => "busy",
+    }
 }
 
 pub fn sha256_hex(data: [u8]) -> str {
@@ -244,14 +262,20 @@ pub fn lock_profile(root: std.os.DirFd) -> ProfileLock needs { std.os.Libc } fai
     ProfileLock { file: fd }
 }
 
+pub fn probe_profile_lock(root: std.os.DirFd) -> Availability needs { std.os.Libc } fails { errors.Error } {
+    let .Some(fd) = open_entry(root, LOCK_FILE, std.os.O_RDONLY, LOCK_FILE, false)? else { return .Absent }
+    defer std.os.close_quiet(move fd)
+    check_single_link(fd)?
+    try_lock(fd, .SharedNonBlocking, LOCK_FILE)?
+}
+
 pub fn unlock_profile(move lock: ProfileLock) needs { std.os.Libc } {
     let ProfileLock { file } = lock
     std.os.close_quiet(move file)
 }
 
 pub fn lock_database(path: str, timeout_ms: i32) -> Option<DbGuard> needs { std.os.Libc, Sqlite } fails { errors.Error } {
-    let clean: str = clean_path(path)
-    let name: str = if clean.starts_with("/") { clean } else { "./$clean" }
+    let name: str = database_name(path)
     let .Some(identity) = database_inode(name)? else { return .None }
     let addr: u64 = open_database(name, SQLITE_OPEN_READWRITE, timeout_ms)?
     let code: i32 = Sqlite.exec(addr, c"BEGIN EXCLUSIVE", 0, 0, 0)
@@ -272,6 +296,18 @@ pub fn lock_database(path: str, timeout_ms: i32) -> Option<DbGuard> needs { std.
     let .Some(current) = database_inode(name)? else { fail errors.security("server database was replaced while locking") }
     if current != identity { fail errors.security("server database was replaced while locking") }
     .Some(guard)
+}
+
+pub fn probe_database(path: str) -> Availability needs { std.os.Libc, Sqlite } fails { errors.Error } {
+    let name: str = database_name(path)
+    let .Some(wal) = uses_wal(name)? else { return .Absent }
+    if wal { return probe_wal_writer("$name-shm")? }
+    let addr: u64 = open_database(name, SQLITE_OPEN_READONLY, 0)?
+    defer close_database(addr)
+    let code: i32 = Sqlite.exec(addr, c"SELECT name FROM sqlite_schema LIMIT 1", 0, 0, 0)
+    if code == SQLITE_BUSY || code == SQLITE_LOCKED { return .Busy }
+    if code != 0 { fail errors.lock("cannot read the T3 server database (SQLite code ${Sqlite.extended_errcode(addr)})") }
+    .Free
 }
 
 pub fn unlock_database(move guard: DbGuard) needs { Sqlite } {
@@ -449,14 +485,42 @@ priv fn read_all(fd: std.os.Fd, label: str, limit: u64) -> Vec<u8> needs { std.o
     data.into_vec()
 }
 
+priv fn try_lock(fd: std.os.Fd, mode: std.os.FlockMode, label: str) -> Availability needs { std.os.Libc } fails { errors.Error } {
+    try {
+        std.os.flock(fd, mode)?
+        .Free
+    } catch { std.os.Errno { code } => {
+        if code != std.os.EAGAIN { fail refusal(code, label) }
+        .Busy
+    } }
+}
+
+priv fn database_name(path: str) -> str {
+    let clean: str = clean_path(path)
+    if clean.starts_with("/") { clean } else { "./$clean" }
+}
+
+priv fn uses_wal(name: str) -> Option<bool> needs { std.os.Libc } fails { errors.Error } {
+    let .Some(fd) = open_path(name, DATABASE, false)? else { return .None }
+    defer std.os.close_quiet(move fd)
+    let header: Vec<u8> = read_all(fd, DATABASE, WAL_VERSION_BYTE + 1)?
+    .Some(header.len() > WAL_VERSION_BYTE && header[WAL_VERSION_BYTE] == 2)
+}
+
+priv fn probe_wal_writer(index: str) -> Availability needs { std.os.Libc } fails { errors.Error } {
+    let .Some(fd) = open_path(index, DATABASE, false)? else { return .Free }
+    defer std.os.close_quiet(move fd)
+    try_lock(fd, .RangeTestExclusive { start: WAL_WRITE_LOCK, len: 1 }, DATABASE)?
+}
+
 priv fn database_inode(path: str) -> Option<Inode> needs { std.os.Libc } fails { errors.Error } {
     let st: std.sys.CStat = std.os.lstat_bytes(path) catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { return .None }
-            fail refusal(code, "server database")
+            fail refusal(code, DATABASE)
         }
     }
-    if !is_type(st, TYPE_REGULAR) { fail errors.security("server database: expected a regular file") }
+    if !is_type(st, TYPE_REGULAR) { fail errors.security("$DATABASE: expected a regular file") }
     .Some(inode_of(st))
 }
 
@@ -464,7 +528,7 @@ priv fn open_database(path: str, flags: i32, timeout_ms: i32) -> u64 needs { Sql
     let handle: DbHandle = DbHandle { addr: 0 }
     let code: i32 = provide { std.mem.Arena } {
         try { Sqlite.open_v2(std.ffi.CStr.from_str(path)?, mut handle, flags, 0) } catch {
-            std.Malformed { .. } => fail errors.security("server database: unsafe path"),
+            std.Malformed { .. } => fail errors.security("$DATABASE: unsafe path"),
         }
     }
     if code == 0 { code = Sqlite.busy_timeout(handle.addr, timeout_ms) }

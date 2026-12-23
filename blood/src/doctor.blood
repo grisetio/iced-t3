@@ -4,6 +4,7 @@ const SERVER: str = "serverSettings"
 const CLIENT: str = "clientSettings"
 const DESKTOP: str = "desktopSettings"
 const SYNC: str = "serverClientSettingsSync"
+const LOCK_ERROR: str = "error"
 
 pub struct Request {
     pub config: inputs.Config
@@ -13,10 +14,10 @@ pub struct Request {
     pub now_ms: i64
 }
 
-struct Finding {
-    level: str
-    id: str
-    message: str
+pub struct Finding {
+    pub level: str
+    pub id: str
+    pub message: str
 }
 
 struct Lock {
@@ -30,12 +31,16 @@ struct Shadow {
     shadow: str
 }
 
-struct Audit {
-    findings: Vec<Finding>
+pub struct Audit {
+    pub findings: Vec<Finding>
     found: inputs.Inputs
     sync: str
     locks: Vec<Lock>
+    profile_lock: str
+    owner_lock: Option<str>
+    ledger_version: Option<i64>
     deferred: Vec<str>
+    pending_exit: bool
     recovery: bool
     shadows: Vec<Shadow>
     migrations: Vec<reconcile.Event>
@@ -43,13 +48,29 @@ struct Audit {
     preserved: u64
 }
 
-pub fn run(request: Request) -> reconcile_cli.Outcome needs { std.sys.Fs, std.os.Libc, sys_posix.Proc } {
+pub fn run(request: Request) -> reconcile_cli.Outcome needs { std.sys.Fs, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc } {
+    let audit: Audit = examine(request)
+    reconcile_cli.Outcome {
+        code: if audit.is_healthy() { errors.EXIT_OK } else { errors.exit_code(.General) },
+        out: if request.json { json.readable(encode(request, audit)) } else { describe(audit) },
+        err: "",
+        command: [],
+    }
+}
+
+pub fn Audit.is_healthy(audit: Audit) -> bool { !std.slice.any(audit.findings, { finding => finding.level == "error" }) }
+
+pub fn examine(request: Request) -> Audit needs { std.sys.Fs, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc } {
     let audit: Audit = Audit {
         findings: [],
         found: inputs.Inputs { declared: .None, defaults: .None, runtime: .None },
         sync: "unknown",
         locks: [],
+        profile_lock: sys_posix.Availability.Absent.name(),
+        owner_lock: .None,
+        ledger_version: .None,
         deferred: [],
+        pending_exit: false,
         recovery: false,
         shadows: [],
         migrations: [],
@@ -65,19 +86,34 @@ pub fn run(request: Request) -> reconcile_cli.Outcome needs { std.sys.Fs, std.os
         audit_consumers(request, held, mut audit)
         audit_locks(held, mut audit)
     }
+    if request.config.server_owner_db is .Some(path) {
+        audit.owner_lock = .Some(report_lock(mut audit, "server-owner-db", path, "apply, adopt and exec fail until it is released", try sys_posix.probe_database(path)))
+    }
     try { audit_profile(request, mut audit)? } catch { errors.Error { kind, detail } => {
         note(mut audit, "error", "profile", if kind is .General | .Conflict | .Security { detail } else { errors.message(errors.Error { kind, detail }) })
     } }
-    let healthy: bool = !std.slice.any(audit.findings, { finding => finding.level == "error" })
-    reconcile_cli.Outcome {
-        code: if healthy { errors.EXIT_OK } else { errors.exit_code(.General) },
-        out: if request.json { json.readable(encode(request, audit, healthy)) } else { describe(audit) },
-        err: "",
-        command: [],
-    }
+    audit
 }
 
 priv fn note(mut audit: Audit, level: str, id: str, message: str) { audit.findings.push(Finding { level: level.clone(), id: id.clone(), message: message.clone() }) }
+
+priv fn report_lock(mut audit: Audit, id: str, place: str, advice: str, move probed: Result<sys_posix.Availability, errors.Error>) -> str {
+    match move probed {
+        .Ok(state) => {
+            let message: str = match state {
+                .Absent => "$place does not exist, so nothing holds it",
+                .Free => "$place is free",
+                .Busy => "$place is held by another process; $advice",
+            }
+            note(mut audit, if state is .Busy { "warning" } else { "ok" }, id, message)
+            state.name()
+        }
+        .Err(error) => {
+            note(mut audit, "error", id, error.detail)
+            LOCK_ERROR
+        }
+    }
+}
 
 priv fn audit_runtime(request: Request, mut audit: Audit) {
     let .Some(catalog) = request.catalog else {
@@ -170,16 +206,27 @@ priv fn audit_profile(request: Request, mut audit: Audit) needs { std.sys.Fs, st
         note(mut audit, "warning", "profile", "no profile directory; pass --state-dir")
         return
     }
+    audit.profile_lock = LOCK_ERROR
     let .Some(root) = sys_posix.open_state_dir(state_dir, false)? else {
+        audit.profile_lock = sys_posix.Availability.Absent.name()
         note(mut audit, "note", "profile", "$state_dir does not exist yet; the next activation creates it")
         return
     }
     defer std.os.DirFd.close_quiet(move root)
+    audit.profile_lock = report_lock(mut audit, "profile-lock", "$state_dir/${sys_posix.LOCK_FILE}", "the next run waits for it", try sys_posix.probe_profile_lock(root))
     let recorded: Option<ledger.Ledger> = .None
     if sys_posix.read_file(root, ledger.FILE)? is .Some(data) {
-        let state: ledger.Ledger = ledger.decode(json.parse(data, ledger.FILE)?)?
+        let document: json.Value = json.parse(data, ledger.FILE)?
+        let state: ledger.Ledger = ledger.decode(document)?
+        if json.get(document, "schemaVersion") is .Some(schema) && schema is .Int(version) {
+            audit.ledger_version = .Some(version)
+            note(mut audit, "ok", "ledger", "the profile ledger uses schema version $version")
+        }
         audit.deferred = state.deferred.clone()
+        audit.pending_exit = !state.deferred.is_empty()
         recorded = .Some(state)
+    } else {
+        note(mut audit, "note", "ledger", "the profile has no ledger yet; the next activation creates it")
     }
     for target in audit.deferred.clone() { note(mut audit, "warning", "deferred", "$target has changes waiting for T3 Code Desktop to exit") }
     audit.recovery = commit.has_journal(root)?
@@ -192,11 +239,13 @@ priv fn audit_profile(request: Request, mut audit: Audit) needs { std.sys.Fs, st
     let report: runner.Report = runner.preview(runner.Request {
         state_dir: state_dir.clone(),
         manifest: path.clone(),
-        database: .None,
+        database: request.config.server_owner_db.clone(),
         operations: [],
         all: false,
         now_ms: request.now_ms,
     })?
+    audit.pending_exit = report.pending_exit
+    if report.pending_exit { note(mut audit, "warning", "pending-desktop-exit", "the next run defers Desktop changes until T3 Code Desktop exits") }
     for event in report.events {
         if event.kind == "migration" && !(event.action is .Unchanged) { audit.migrations.push(event.clone()) }
         if event.action is .PreservedUserEdit { audit.preserved += 1 }
@@ -228,7 +277,7 @@ priv fn audit_backgrounds(root: std.os.DirFd, declared: inputs.Declared, recorde
     }
 }
 
-priv fn encode(request: Request, audit: Audit, healthy: bool) -> json.Value {
+pub fn encode(request: Request, audit: Audit) -> json.Value {
     let runtime: json.Value = if audit.found.runtime is .Some(version) { json.text(version) } else { .Null }
     let catalog: json.Value = if request.catalog is .Some(known) { json.text(known.runtime) } else { .Null }
     let matches: json.Value = if runtime is .Null || catalog is .Null { .Null } else { .Bool(json.equal(runtime, catalog)) }
@@ -257,14 +306,23 @@ priv fn encode(request: Request, audit: Audit, healthy: bool) -> json.Value {
             json.field("message", json.text(item.message)),
         ]))
     }
+    let owner: json.Value = .Null
+    if request.config.server_owner_db is .Some(path) && audit.owner_lock is .Some(state) {
+        owner = .Object([json.field("path", json.text(path)), json.field("state", json.text(state))])
+    }
     .Object([
-        json.field("ok", .Bool(healthy)),
+        json.field("ok", .Bool(audit.is_healthy())),
+        json.field("stateDir", if request.config.state_dir is .Some(dir) { json.text(dir) } else { json.Value.Null }),
         json.field("runtimeVersion", runtime),
         json.field("catalogVersion", catalog),
         json.field("catalogMatchesRuntime", matches),
         json.field("capabilities", .Object([json.field(SYNC, json.text(audit.sync))])),
         json.field("desktopLocks", .List([json.Value.Object([json.field("path", json.text(lock.path)), json.field("state", json.text(lock.state))]) for lock in audit.locks])),
+        json.field("profileLock", json.text(audit.profile_lock)),
+        json.field("serverOwnerDb", owner),
+        json.field("ledgerSchemaVersion", if audit.ledger_version is .Some(version) { json.Value.Int(version) } else { json.Value.Null }),
         json.field("deferredTargets", json.texts(audit.deferred)),
+        json.field("pendingDesktopExit", .Bool(audit.pending_exit)),
         json.field("pendingRecovery", .Bool(audit.recovery)),
         json.field("backgroundShadows", .List(shadows)),
         json.field("pendingMigrations", .List(migrations)),

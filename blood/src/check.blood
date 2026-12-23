@@ -17,7 +17,9 @@ pub struct Request {
     pub codec: Option<str>
     pub catalog: Option<facts.Facts>
     pub rules: secrets.Rules
+    pub config: inputs.Config
     pub json: bool
+    pub now_ms: i64
 }
 
 struct Report {
@@ -25,6 +27,7 @@ struct Report {
     problems: Vec<str>
     notes: Vec<str>
     leaked: bool
+    health: Option<doctor.Audit>
 }
 
 struct Tools {
@@ -32,11 +35,18 @@ struct Tools {
     script: str
 }
 
-pub fn run(request: Request) -> reconcile_cli.Outcome needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
-    let tools: Option<Tools> = find_tools(request.codec)
+pub fn run(request: Request) -> reconcile_cli.Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+} fails { errors.Error } {
+    let tools: Option<Tools> = find_tools(request.codec)?
     let reports: Vec<Report> = []
     for file in request.files {
-        let report: Report = Report { file: file.clone(), problems: [], notes: [], leaked: false }
+        let report: Report = Report { file: file.clone(), problems: [], notes: [], leaked: false, health: .None }
         try { inspect(request, tools, mut report)? } catch { errors.Error { kind, detail } => {
             report.leaked = kind is .Security
             for line in detail.split("\n") { report.problems.push(line.clone()) }
@@ -50,11 +60,21 @@ pub fn run(request: Request) -> reconcile_cli.Outcome needs { std.sys.Env, std.s
     reconcile_cli.Outcome { code, out: if request.json { json.readable(encode(request, tools, reports, code == 0)) } else { describe(reports) }, err: "", command: [] }
 }
 
-priv fn find_tools(given: Option<str>) -> Option<Tools> needs { std.sys.Env, std.sys.Fs } {
+priv fn find_tools(given: Option<str>) -> Option<Tools> needs { std.sys.Env, std.sys.Fs } fails { errors.Error } {
     let .Some(script) = given else { return .None }
-    let .Some(node) = codec.find_runtime() else { return .None }
-    if process.follow(script) is .None { return .None }
+    if !(process.follow(script) is .Some(stat) && stat.kind is .File) { fail errors.general("cannot find the settings codec at $script (from --codec or ICED_T3_CODEC)") }
+    let .Some(node) = codec.find_runtime() else { fail errors.general("--codec (or ICED_T3_CODEC) needs node on PATH") }
     .Some(Tools { node, script: script.clone() })
+}
+
+priv fn profile_of(request: Request) -> doctor.Request {
+    doctor.Request {
+        config: request.config.clone(),
+        catalog: request.catalog.clone(),
+        rules: request.rules.clone(),
+        json: request.json,
+        now_ms: request.now_ms,
+    }
 }
 
 priv fn inspect(request: Request, tools: Option<Tools>, mut report: Report) needs {
@@ -62,6 +82,8 @@ priv fn inspect(request: Request, tools: Option<Tools>, mut report: Report) need
     std.sys.Fs,
     std.os.Libc,
     std.sys.Process,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
 } fails { errors.Error } {
     let path: str = report.file.path.clone()
     let document: json.Value = json.parse(sys_posix.read_external(path, MAX_BYTES)?, path)?
@@ -78,12 +100,19 @@ priv fn inspect_manifest(request: Request, tools: Option<Tools>, document: json.
     std.sys.Fs,
     std.os.Libc,
     std.sys.Process,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
 } fails { errors.Error } {
     let found: oracle.Examined = oracle.examine(document, request.catalog, request.rules, oracle.Depth { static_types: false, must_exist: true })?
     let runtime: Option<str> = freeze.text_of(document, "runtimeVersion")
     if json.has(document, "defaults") && runtime is .Some(_) {
         let _ = manifest.load(document, [])?
         report_unknown_roots(document, found.ops, mut report)
+        let audit: doctor.Audit = doctor.examine(profile_of(request))
+        for finding in audit.findings {
+            if finding.level == "error" { report.problems.push("${finding.id}: ${finding.message}") }
+        }
+        report.health = .Some(audit)
     } else {
         report.notes.push("raw manifest: t3-oracle must still check server settings against the selected runtime")
     }
@@ -178,7 +207,9 @@ priv fn inspect_settings(request: Request, tools: Option<Tools>, target: str, do
 
 priv fn encode(request: Request, tools: Option<Tools>, reports: Vec<Report>, ok: bool) -> json.Value {
     let checks: Vec<json.Value> = []
+    let health: json.Value = .Null
     for report in reports {
+        if report.health is .Some(audit) { health = doctor.encode(profile_of(request), audit) }
         checks.push(.Object([
             json.field("kind", json.text(report.file.kind)),
             json.field("path", json.text(report.file.path)),
@@ -192,6 +223,7 @@ priv fn encode(request: Request, tools: Option<Tools>, reports: Vec<Report>, ok:
         json.field("catalogVersion", if request.catalog is .Some(catalog) { json.text(catalog.runtime) } else { json.Value.Null }),
         json.field("codec", .Bool(tools is .Some(_))),
         json.field("checks", .List(checks)),
+        json.field("health", health),
     ])
 }
 
@@ -201,6 +233,10 @@ priv fn describe(reports: Vec<Report>) -> str {
         out.push("${if report.problems.is_empty() { "ok" } else { "failed" }} ${report.file.kind} ${report.file.path}\n")
         for problem in report.problems { out.push("  problem: $problem\n") }
         for note in report.notes { out.push("  note: $note\n") }
+        let .Some(audit) = report.health else { continue }
+        for finding in audit.findings {
+            if finding.level != "error" { out.push("  ${finding.level} ${finding.id}: ${finding.message}\n") }
+        }
     }
     out
 }

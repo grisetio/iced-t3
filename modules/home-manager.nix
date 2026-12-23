@@ -140,7 +140,11 @@ let
     export ICED_T3_MANIFEST=${lib.escapeShellArg "${compiledManifest}"}
     export ICED_T3_INTROSPECTION=${lib.escapeShellArg "${resolvedIntrospection}"}
     export ICED_T3_RECONCILER=${lib.escapeShellArg "${cliReconciler}"}
-    exec ${lib.escapeShellArg "${cliPackage}/bin/iced-t3"} "$@"
+    ${
+      lib.optionalString (server.serverOwnerDb != null) ''
+        export ICED_T3_SERVER_OWNER_DB=${lib.escapeShellArg server.serverOwnerDb}
+      ''
+    }exec ${lib.escapeShellArg "${cliPackage}/bin/iced-t3"} "$@"
   '';
 
   serverEnvironment =

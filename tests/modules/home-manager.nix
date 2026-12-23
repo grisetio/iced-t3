@@ -1161,6 +1161,16 @@ let
   gifBg = ../fixtures/theme-bg.gif;
   cssFileFixture = ../fixtures/theme-extra.css;
 
+  ownerDbCfg = t3With {
+    reconcilerPackage = stub;
+    desktop.enable = true;
+    clientSettings.default.timestampFormat = "24-hour";
+    server = {
+      enable = true;
+      serverOwnerDb = "/var/lib/t3/owner.db";
+    };
+  };
+
   v2Checks =
     let
       serverOnlyClient = t3With {
@@ -1300,16 +1310,6 @@ let
         reconcilerPackage = stub;
         desktop.enable = true;
         clientSettings.enforce.timestampFormat = "24-hour";
-      };
-
-      ownerDbCfg = t3With {
-        reconcilerPackage = stub;
-        desktop.enable = true;
-        clientSettings.default.timestampFormat = "24-hour";
-        server = {
-          enable = true;
-          serverOwnerDb = "/var/lib/t3/owner.db";
-        };
       };
 
       stockRuntime = self.packages.${pkgs.stdenv.hostPlatform.system}.t3-runtime;
@@ -1547,6 +1547,10 @@ in
         real = fixture cliReal;
         recording = fixture cliRecording;
       };
+    ownerDb = {
+      cli = "${findPackage ownerDbCfg "iced-t3"}/bin/iced-t3";
+      serverOwnerDb = ownerDbCfg.programs.t3.serverSpec.serverOwnerDb;
+    };
     scannerFailures = [
       {
         name = "sensitiveProviderInstances";

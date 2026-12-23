@@ -269,6 +269,27 @@ test "check validates files without a build" {
     }
 }
 
+test "check fails when a requested codec cannot run" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-codec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        for missing in ["/missing.mjs", base.clone()] {
+            for (line, extra) in [("check --manifest @BASE@/manifest.json --codec $missing --json", ""), ("check --json", missing.clone())] {
+                let refused: reconcile_cli.Outcome = ask_with(base, line, [("ICED_T3_CODEC", extra.clone())])?
+                assert refused.code == 1 && refused.out == ""
+                assert refused.err == "iced-t3: cannot find the settings codec at $missing (from --codec or ICED_T3_CODEC)\n"
+            }
+        }
+        std.os.unlink("$base/bin/node")?
+        let nodeless: reconcile_cli.Outcome = ask(base, "check --codec @BASE@/codec.mjs --json")?
+        assert nodeless.code == 1 && nodeless.out == "" && nodeless.err == "iced-t3: --codec (or ICED_T3_CODEC) needs node on PATH\n"
+        let plain: reconcile_cli.Outcome = ask(base, "check --json")?
+        assert plain.code == 0 && plain.err == "" && sandbox.at(sandbox.parsed(plain.out), "codec") == "false"
+    }
+}
+
 test "doctor reports the lock, reach, shadows and pending work without writing" {
     provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
         let tmp = std.r#test.TempDir.with_prefix("t3-doctor")?
@@ -304,6 +325,113 @@ test "doctor reports the lock, reach, shadows and pending work without writing" 
         assert drifted.out.contains("warning catalog: the manifest was compiled for T3 9.8.7 but the settings catalog describes T3 9.9.0")
         assert ask_with(base, "doctor", [("ICED_T3_MANIFEST", ""), ("ICED_T3_FACTS", "")])?.out.contains("warning inputs: no compiled manifest was read")
         assert ask(base, "doctor --manifest @BASE@/missing.json")?.code == 1
+    }
+}
+
+priv fn ask_while_locked(base: str, line: str) -> reconcile_cli.Outcome needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.Malformed, errors.Error } {
+    let .Some(root) = sys_posix.open_state_dir("$base/state", false)? else { fail errors.general("no profile") }
+    defer std.os.DirFd.close_quiet(move root)
+    let lock: sys_posix.ProfileLock = sys_posix.lock_profile(root)?
+    defer sys_posix.unlock_profile(move lock)
+    let .Some(guard) = sys_posix.lock_database("$base/owner.sqlite", 0)? else { fail errors.general("no database") }
+    defer sys_posix.unlock_database(move guard)
+    ask_with(base, line, [("ICED_T3_SERVER_OWNER_DB", "$base/owner.sqlite")])?
+}
+
+test "doctor reports the ledger version, the profile lock and the server owner database" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-locks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let owned: [(str, str); 1] = [("ICED_T3_SERVER_OWNER_DB", "$base/owner.sqlite")]
+        let idle: json.Value = sandbox.parsed(ask(base, "doctor --json")?.out)
+        assert sandbox.at(idle, "ledgerSchemaVersion") == "2" && sandbox.at(idle, "profileLock") == "\"free\"" && sandbox.at(idle, "serverOwnerDb") == "null"
+        assert sandbox.at(idle, "stateDir") == json.canonical(json.text("$base/state")) && sandbox.at(idle, "pendingDesktopExit") == "false"
+        let missing: json.Value = sandbox.parsed(ask_with(base, "doctor --json", owned)?.out)
+        assert json.canonical(missing) != "null" && sandbox.at(missing, "serverOwnerDb/state") == "\"absent\"" && sandbox.text_of("$base/owner.sqlite") == "absent"
+        sandbox.put("$base/owner.sqlite", "")?
+        assert sandbox.at(sandbox.parsed(ask(base, "doctor --json --server-owner-db @BASE@/owner.sqlite")?.out), "serverOwnerDb") == "{\"path\":\"$base/owner.sqlite\",\"state\":\"free\"}"
+        let held: reconcile_cli.Outcome = ask_while_locked(base, "doctor --json")?
+        assert held.code == 0
+        let busy: json.Value = sandbox.parsed(held.out)
+        assert sandbox.at(busy, "ok") == "true" && sandbox.at(busy, "profileLock") == "\"busy\"" && sandbox.at(busy, "serverOwnerDb/state") == "\"busy\""
+        let shown: str = ask_while_locked(base, "doctor")?.out
+        for line in [
+            "warning profile-lock: $base/state/.iced-t3.lock is held by another process; the next run waits for it",
+            "warning server-owner-db: $base/owner.sqlite is held by another process; apply, adopt and exec fail until it is released",
+            "ok ledger: the profile ledger uses schema version 2",
+        ] { assert sandbox.mention(shown, line) == line }
+        assert sandbox.compile(base, [sandbox.op(SERVER, "autoArchive", "enforce", "atomic", "true")], "")? == "" && ask(base, "apply")?.code == 0
+        assert sandbox.at(sandbox.parsed(ask(base, "doctor --json")?.out), "ledgerSchemaVersion") == "1"
+        let fresh: json.Value = sandbox.parsed(ask(base, "doctor --json --state-dir @BASE@/new")?.out)
+        assert sandbox.at(fresh, "ok") == "true" && sandbox.at(fresh, "ledgerSchemaVersion") == "null" && sandbox.at(fresh, "profileLock") == "\"absent\""
+        std.os.unlink("$base/state/.iced-t3.lock")?
+        std.sys.Fs.symlink("$base/owner.sqlite", "$base/state/.iced-t3.lock")?
+        std.sys.Fs.symlink("$base/owner.sqlite", "$base/link.sqlite")?
+        let unsafe: reconcile_cli.Outcome = ask(base, "doctor --json --server-owner-db @BASE@/link.sqlite")?
+        let report: json.Value = sandbox.parsed(unsafe.out)
+        assert unsafe.code == 1 && sandbox.at(report, "ok") == "false"
+        assert sandbox.at(report, "profileLock") == "\"error\"" && sandbox.at(report, "serverOwnerDb/state") == "\"error\"" && sandbox.at(report, "ledgerSchemaVersion") == "1"
+        assert unsafe.out.contains(".iced-t3.lock: symlink or unexpected file type") && unsafe.out.contains("server database: symlink or unexpected file type")
+    }
+}
+
+test "check includes the live profile health" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-health")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        sandbox.put("$base/owner.sqlite", "")?
+        let line: str = "check --manifest @BASE@/manifest.json --state-dir @BASE@/state"
+        let bare: [(str, str); 2] = [("ICED_T3_MANIFEST", ""), ("ICED_T3_STATE_DIR", "")]
+        let good: reconcile_cli.Outcome = ask_with(base, "$line --json", bare)?
+        let health: json.Value = sandbox.parsed(good.out)
+        assert good.code == 0 && sandbox.at(health, "ok") == "true" && sandbox.at(health, "health/ok") == "true"
+        assert sandbox.at(health, "health/capabilities/serverClientSettingsSync") == "\"unsupported\"" && sandbox.at(health, "health/ledgerSchemaVersion") == "2"
+        assert sandbox.at(health, "health/profileLock") == "\"free\"" && sandbox.at(health, "health/pendingRecovery") == "false"
+        let alone: reconcile_cli.Outcome = ask_with(base, "check --manifest @BASE@/manifest.json", bare)?
+        assert alone.code == 0 && alone.out.contains("pingdotgg/t3code#58867") && alone.out.contains("warning profile: no profile directory; pass --state-dir")
+        assert sandbox.at(sandbox.parsed(ask_with(base, "check --manifest @BASE@/manifest.json --json", bare)?.out), "health/stateDir") == "null"
+        let held: reconcile_cli.Outcome = ask_while_locked(base, line)?
+        assert held.code == 0 && held.out.starts_with("ok manifest ")
+        for wanted in ["  warning profile-lock: $base/state/.iced-t3.lock is held", "  warning server-owner-db: $base/owner.sqlite is held", "  ok client-settings-sync: this runtime does not sync"] {
+            assert sandbox.mention(held.out, wanted) == wanted
+        }
+        assert sandbox.at(sandbox.parsed(ask_while_locked(base, "$line --json")?.out), "health/serverOwnerDb/state") == "\"busy\""
+        std.sys.Fs.symlink("elsewhere-1", "$base/SingletonLock")?
+        let image: str = sandbox.image(base, "sea.png", sandbox.png("x"))?
+        assert sandbox.compile(base, [sandbox.op(CLIENT, "diffLayout", "default", "atomic", "\"stacked\"")], sandbox.theme(base, "sea", sandbox.SEA, image)?)? == ""
+        let early: json.Value = sandbox.parsed(ask(base, "check --json")?.out)
+        assert sandbox.at(early, "ok") == "true" && sandbox.at(early, "health/pendingDesktopExit") == "true" && sandbox.at(early, "health/deferredTargets") == "[]"
+        assert ask(base, "apply")?.code == 0
+        let waiting: reconcile_cli.Outcome = ask(base, "check --json")?
+        let report: json.Value = sandbox.parsed(waiting.out)
+        assert waiting.code == 0 && sandbox.at(report, "health/desktopLocks/0/state") == "\"indeterminate\""
+        assert sandbox.at(report, "health/deferredTargets") == r#"["clientSettings"]"# && sandbox.at(report, "health/pendingDesktopExit") == "true"
+        let told: str = ask(base, "check")?.out
+        for wanted in ["  warning deferred: clientSettings has changes waiting", "  warning pending-desktop-exit: the next run defers Desktop changes"] { assert sandbox.mention(told, wanted) == wanted }
+        sandbox.put("$base/state/themes/sea.webp", "RIFF")?
+        let shadowed: reconcile_cli.Outcome = ask(base, "check --json")?
+        let sick: json.Value = sandbox.parsed(shadowed.out)
+        assert shadowed.code == 7 && sandbox.at(sick, "ok") == "false" && sandbox.at(sick, "checks/0/ok") == "false" && sandbox.at(sick, "health/ok") == "false"
+        assert sandbox.at(sick, "health/backgroundShadows") == r#"[{"managed":"png","shadowedBy":"webp","theme":"sea"}]"#
+        assert ask(base, "check")?.out.contains("  problem: background-shadow: themes/sea.webp is not managed by iced-t3")
+        assert ask(base, "check --manifest @BASE@/raw.json --json")?.out.contains("\"health\": null")
+        std.os.unlink("$base/state/themes/sea.webp")?
+        std.os.unlink("$base/state/.iced-t3.lock")?
+        std.sys.Fs.symlink("$base/owner.sqlite", "$base/state/.iced-t3.lock")?
+        let linked: reconcile_cli.Outcome = ask(base, "check")?
+        assert linked.code == 7 && linked.out.contains("  problem: profile-lock: .iced-t3.lock: symlink or unexpected file type")
     }
 }
 
@@ -362,6 +490,16 @@ test "an external reconciler receives the whole command line" {
         assert std.text.join(argv, " ") == "$base/bin/other diff --state-dir $base/state --manifest $base/manifest.json --json"
         assert !ask_with(base, "diff", [("ICED_T3_RECONCILER", "$base/bin/other")])?.command.is_empty()
         assert ask(base, "diff --reconciler @BASE@/bin/none")?.err == "iced-t3: cannot run the configured reconciler\n"
+        let owned: [(str, str); 2] = [("ICED_T3_RECONCILER", "$base/bin/other"), ("ICED_T3_SERVER_OWNER_DB", "$base/owner.sqlite")]
+        for command in ["apply", "adopt --all", "exec -- run --server-owner-db x", "diff"] {
+            let sent: Vec<str> = [word.to_str() ?? "" for word in ask_with(base, command, owned)?.command]
+            let words: str = std.text.join(sent, " ")
+            let given: str = if command == "diff" { "" } else { " --server-owner-db $base/owner.sqlite" }
+            let tail: str = (std.text.strip_prefix(command, command.split(" ")[0]) ?? "").clone()
+            assert words == "$base/bin/other ${command.split(" ")[0]} --state-dir $base/state --manifest $base/manifest.json$given$tail"
+        }
+        let flagged: Vec<str> = [word.to_str() ?? "" for word in ask_with(base, "apply --verbose --server-owner-db @BASE@/flag.sqlite", owned)?.command]
+        assert std.text.join(flagged, " ").ends_with("--server-owner-db $base/flag.sqlite --verbose")
         let own: str = std.sys.Fs.resolve("/proc/self/exe") catch { std.sys.IoError { .. } => return }
         assert ask(base, "diff --check --reconciler $own")?.command.is_empty()
     }

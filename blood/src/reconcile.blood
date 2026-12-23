@@ -148,6 +148,19 @@ pub fn select(declared: manifest.Manifest, requested: Vec<str>, all: bool) -> Se
     selection
 }
 
+pub fn Selection.is_deferred(selection: Selection, events: Vec<Event>) -> bool {
+    for event in events {
+        if !(event.action is .Deferred) { continue }
+        let chosen: bool = match event.kind {
+            "unit" => selection.operations.contains(event.id),
+            "theme" => selection.themes.contains(event.id),
+            _ => false,
+        }
+        if chosen { return true }
+    }
+    false
+}
+
 pub fn is_locked(locks: Vec<str>) -> bool needs { std.os.Libc, sys_posix.Proc } {
     for path in locks {
         if sys_posix.inspect_lock(path) is .Active | .Indeterminate { return true }
@@ -223,15 +236,18 @@ priv fn assemble(state: State, declared: manifest.Manifest, recorded: json.Value
     let _ = ledger.decode(document)?
     let data: Vec<u8> = []
     data.push_str(json.pretty(document))
+    let paths: Vec<str> = [change.path.clone() for change in replacements]
+    for change in removals { paths.push(change.path.clone()) }
     let locks: Vec<commit.LockSet> = []
-    for target in declared.targets {
-        if target.defer_locks.is_empty() { continue }
-        for change in replacements {
-            if manifest.contains(target, change.path) { locks.push(commit.LockSet { path: change.path.clone(), locks: target.defer_locks.clone() }) }
+    for path in paths {
+        let found: Vec<str> = []
+        for target in declared.targets {
+            if manifest.contains(target, path) { add_locks(target.defer_locks, mut found) }
         }
-        for change in removals {
-            if manifest.contains(target, change.path) { locks.push(commit.LockSet { path: change.path.clone(), locks: target.defer_locks.clone() }) }
+        for target in state.previous.targets {
+            if manifest.contains(target, path) { add_locks(target.defer_locks, mut found) }
         }
+        if !found.is_empty() { locks.push(commit.LockSet { path: path.clone(), locks: found }) }
     }
     Plan {
         events: state.events.clone(),
@@ -240,11 +256,17 @@ priv fn assemble(state: State, declared: manifest.Manifest, recorded: json.Value
             replacements,
             removals,
             ledger: commit.Replacement { role: .Ledger, path: ledger.FILE, data, mode: ledger.FILE_MODE, dir_mode: 0o700, before: before.clone() },
-            version: ledger.version(state.next),
+            version: if locks.is_empty() { ledger.version(state.next) } else { 2 },
             locks,
         },
         directories: sorted_unique(state.directories),
         pending_exit: !state.next.deferred.is_empty(),
+    }
+}
+
+priv fn add_locks(more: Vec<str>, mut locks: Vec<str>) {
+    for lock in more {
+        if !locks.contains(lock) { locks.push(lock.clone()) }
     }
 }
 
@@ -296,7 +318,8 @@ priv fn find_locked(declared: manifest.Manifest, mut state: State) needs { std.o
     }
     let old: Vec<str> = []
     for target in state.previous.targets {
-        if !state.locked.contains(target.id) && is_locked(target.defer_locks) { old.push(target.id.clone()) }
+        let relevant: bool = manifest.find_target(declared.targets, target.id) is .Some(_) || state.previous.owns(target.id)
+        if relevant && !state.locked.contains(target.id) && is_locked(target.defer_locks) { old.push(target.id.clone()) }
     }
     for id in old { state.locked.push(id.clone()) }
 }
@@ -888,9 +911,10 @@ priv fn apply_operation(op: manifest.Operation, selection: Selection, mut state:
             push_unit(op.id, op.target, "", unit.path, op.mode, op.strategy, .Deferred, mut state)
             continue
         }
-        try { apply_unit(op, unit, selection, mut state)? } catch {
-            errors.Error { kind, detail } => state.tolerate(op.target, errors.Error { kind, detail })?,
-        }
+        try { apply_unit(op, unit, selection, mut state)? } catch { errors.Error { kind, detail } => {
+            state.tolerate(op.target, errors.Error { kind, detail })?
+            push_unit(op.id, op.target, "", unit.path, op.mode, op.strategy, .Deferred, mut state)
+        } }
     }
 }
 
@@ -1298,7 +1322,10 @@ priv fn push_target(declared: manifest.Manifest, id: str, mut state: State) {
 priv fn restore(declared: manifest.Manifest, id: str, themes: bool, mut state: State) {
     state.next.targets.retain { target => target.id != id }
     for target in state.previous.targets {
-        if target.id == id { state.next.targets.push(target.clone()) }
+        if target.id != id { continue }
+        let kept: manifest.Target = target.clone()
+        if manifest.find_target(declared.targets, id) is .Some(current) { add_locks(current.defer_locks, mut kept.defer_locks) }
+        state.next.targets.push(kept)
     }
     state.next.units.retain { unit => unit.target != id }
     for unit in state.previous.units {

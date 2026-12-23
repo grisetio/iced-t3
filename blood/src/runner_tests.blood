@@ -166,7 +166,7 @@ test "unset forms count as absent on first management only" {
         assert run_with(base, parts, NOON)? == "clock:applied"
         assert doc(file) == r#"{"clock":"24-hour","z":0}"#
         assert !ledger_field(base, "units").contains("locale")
-        assert ledger_field(base, "schemaVersion") == "1"
+        assert ledger_field(base, "schemaVersion") == "2"
         put(file, r#"{"clock": "locale", "z": 0}"#)?
         assert run_with(base, parts, NOON)? == "clock:preserved-user-edit clean"
         assert doc(file) == r#"{"clock":"locale","z":0}"#
@@ -210,7 +210,7 @@ test "the dense default migration reconsiders tracked built-in values once" {
         let old: str = "${atomic("client", "clock", "\"24-hour\"", "")}, ${atomic("client", "wrap", "true", "")}"
         put(file, r#"{"clock": "locale", "wrap": "mine"}"#)?
         assert run_with(base, Parts { operations: old }, NOON)? == "clock:preserved-user-edit wrap:preserved-user-edit"
-        assert ledger_field(base, "schemaVersion") == "1"
+        assert ledger_field(base, "schemaVersion") == "2"
         let unset: str = "${atomic("client", "clock", "\"24-hour\"", r#", "unsetForms": ["locale"]"#)}, ${atomic("client", "wrap", "true", r#", "unsetForms": [false]"#)}"
         assert run_with(base, Parts { operations: unset.clone() }, NOON)? == "clock:preserved-user-edit wrap:preserved-user-edit clean"
         let limited: str = DENSE_MIGRATION.replace(r#"{"target": "client"}"#, r#"{"target": "client", "paths": [["wrap"]]}"#)
@@ -247,7 +247,7 @@ test "number forms match by value while member identities stay exact" {
         put(file, r#"{"n": 2.0, "list": [2.0]}"#)?
         let members: str = r#"{"id": "list", "target": "server", "path": ["list"], "mode": "default", "strategy": "setMembers", "value": [2], "expectedPersistedForms": [[2]], "retire": "removeOwnedMembers"}"#
         assert run_with(base, Parts { operations: "${atomic("server", "n", "2", "")}, $members" }, NOON)? == "n:unchanged list:applied"
-        assert doc(file) == r#"{"list":[2.0,2],"n":2.0}"#
+        assert doc(file) == r#"{"list":[2.0,2],"n":2.0}"# && ledger_field(base, "schemaVersion") == "1"
         assert run_with(base, Parts {}, NOON)? == "list:retired n:retired"
         assert doc(file) == r#"{"list":[2.0]}"#
     }

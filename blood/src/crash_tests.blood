@@ -20,6 +20,11 @@ priv fn crash_at(name: str, base: str, parts: Parts) -> str needs {
     provide { commit.Checkpoint.At(name.clone()) } { run_with(base, parts, NOON)? }
 }
 
+priv fn journal_field(base: str, key: str) -> str needs { std.sys.Fs } {
+    let document: json.Value = json.parse(text_of("$base/state/${commit.JOURNAL}"), "journal") catch { errors.Error { .. } => .Null }
+    if json.get(document, key) is .Some(value) { json.canonical(value) } else { "missing" }
+}
+
 priv fn before_parts(base: str) -> Parts needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let sea: str = theme(base, "sea", "{}", image(base, "png", "PNG")?, "default")?
     let old: str = theme(base, "old", r#"{"old":1}"#, "", "default")?
@@ -202,23 +207,40 @@ test "a commit that touches desktop files resumes only after the desktop exits" 
             Parts { operations: "${atomic("server", "a", "1", r#", "stampPath": ["aAt"]"#)}, ${atomic("client", "b", "1", "")}" },
         ] {
             let base: str = "${tmp.path()}/${parts.operations.len()}"
-            let version: str = if parts.operations.contains("stampPath") { "2" } else { "1" }
             assert crash_at("after_replace:settings.json", base, parts)? == "crash after_replace:settings.json"
-            assert text_of("$base/state/${commit.JOURNAL}").contains(r#""schemaVersion": @V@"#.replace("@V@", version))
+            assert journal_field(base, "schemaVersion") == "2"
             let halted: str = snapshot(base)
             for holder in [live_holder()?, "elsewhere-1"] {
                 hold(base, holder)?
                 assert run_with(base, parts, NOON)? == "client:deferred pending-recovery pending-exit clean"
-                if version == "2" {
-                    let moved: Parts = Parts { targets: TARGETS.replace("@BASE@/Lock", "@BASE@/Other"), ..parts.clone() }
-                    assert run_with(base, moved, NOON)? == "client:deferred pending-recovery pending-exit clean"
-                }
+                let moved: Parts = Parts { targets: TARGETS.replace("@BASE@/Lock", "@BASE@/Other"), ..parts.clone() }
+                assert run_with(base, moved, NOON)? == "client:deferred pending-recovery pending-exit clean"
                 assert snapshot(base) == halted
             }
             release(base)?
             assert run_with(base, parts, NOON)? == "a:unchanged b:unchanged recovered clean"
             assert doc("$base/state/client.json") == r#"{"b":1}"#
         }
+    }
+}
+
+test "an interrupted retirement keeps the desktop locks its final ledger drops" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-dropping")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let dropped: Parts = Parts { operations: atomic("server", "a", "2", ""), targets: SERVER_ONLY }
+        assert run_with(base, Parts { operations: "${atomic("server", "a", "1", "")}, ${atomic("client", "b", "1", "")}" }, NOON)? == "a:applied b:applied"
+        assert crash_at("after_journal_write", base, dropped)? == "crash after_journal_write"
+        assert journal_field(base, "schemaVersion") == "2" && journal_field(base, "deferLocks") == "{\"client.json\":[\"$base/Lock\"]}"
+        hold(base, "elsewhere-1")?
+        assert run_with(base, dropped, NOON)? == "client:deferred pending-recovery pending-exit clean"
+        assert doc("$base/state/client.json") == r#"{"b":1}"#
+        release(base)?
+        assert run_with(base, dropped, NOON)? == "a:unchanged recovered clean"
+        assert doc("$base/state/client.json") == "{}" && ledger_field(base, "schemaVersion") == "1"
+        assert crash_at("after_journal_write", base, Parts { operations: atomic("server", "a", "3", ""), targets: SERVER_ONLY })? == "crash after_journal_write"
+        assert journal_field(base, "schemaVersion") == "1"
     }
 }
 

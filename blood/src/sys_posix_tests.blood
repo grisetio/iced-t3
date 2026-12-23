@@ -169,6 +169,47 @@ test "the profile lock refuses links and excludes a second holder" {
     }
 }
 
+priv fn profile_state(root: std.os.DirFd) -> str needs { std.os.Libc } {
+    try { probe_profile_lock(root)?.name() } catch { errors.Error { kind, .. } => "${errors.exit_code(kind)}" }
+}
+
+priv fn profile_state_while_held(root: std.os.DirFd) -> str needs { std.os.Libc } fails { errors.Error } {
+    let held: ProfileLock = lock_profile(root)?
+    defer unlock_profile(move held)
+    profile_state(root)
+}
+
+test "probing the profile lock reports its holder and never creates or repairs it" {
+    provide { std.sys.Host, std.os.Libc, TestSys } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-probe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/.iced-t3.lock"
+        let .Some(root) = open_state_dir(base, false)? else { return }
+        defer std.os.DirFd.close_quiet(move root)
+        assert profile_state(root) == "absent" && list_names(root, "")?.is_empty()
+        assert profile_state_while_held(root)? == "busy" && profile_state(root) == "free"
+        let other: std.os.Fd = std.os.open(file, std.os.O_RDWR, 0)?
+        defer std.os.close_quiet(move other)
+        std.os.fchmod(other.borrow().raw_fd(), 0o640)?
+        assert profile_state(root) == "free" && mode_of(file)? == 0o640
+        std.os.link(file, "$base/hard")?
+        assert profile_state(root) == "6"
+        std.os.unlink(file)?
+        std.os.symlink("hard", file)?
+        assert profile_state(root) == "6"
+        std.os.unlink(file)?
+        std.os.symlink("missing", file)?
+        assert profile_state(root) == "6"
+        std.os.unlink(file)?
+        std.os.mkdir_all(file)?
+        assert profile_state(root) == "6"
+        std.os.rmdir(file)?
+        make_pipe(file)?
+        assert profile_state(root) == "6"
+    }
+}
+
 priv fn database_result(path: str) -> str needs { std.os.Libc, Sqlite } {
     match move (try lock_database(path, 50)) {
         .Err(e) => "${errors.exit_code(e.kind)}",
@@ -217,6 +258,47 @@ test "the database guard blocks writers, reports busy databases and never create
         std.os.symlink("state.sqlite", "$base/link")?
         assert database_result("$base/link") == "6"
         assert database_result(base) == "6"
+    }
+}
+
+priv fn database_state(path: str) -> str needs { std.os.Libc, Sqlite } {
+    try { probe_database(path)?.name() } catch { errors.Error { kind, .. } => "${errors.exit_code(kind)}" }
+}
+
+priv fn database_state_while_held(db: str) -> str needs { std.os.Libc, Sqlite } fails { errors.Error } {
+    let .Some(guard) = lock_database(db, 0)? else { return "no guard" }
+    defer unlock_database(move guard)
+    database_state(db)
+}
+
+test "probing the database reports its holder and leaves no trace" {
+    provide { std.sys.Host, std.os.Libc, Sqlite, TestSys } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-dbprobe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let .Some(root) = open_state_dir(base, false)? else { return }
+        defer std.os.DirFd.close_quiet(move root)
+        assert database_state("$base/none.sqlite") == "absent" && list_names(root, "")?.is_empty()
+        write("$base/empty.sqlite", "")?
+        assert run_sql("$base/plain.sqlite", "CREATE TABLE t(x);")? == 0
+        assert run_sql("$base/wal.sqlite", "PRAGMA journal_mode=WAL; CREATE TABLE t(x);")? == 0
+        let names: str = std.text.join(list_names(root, "")?, " ")
+        assert names == "empty.sqlite plain.sqlite wal.sqlite"
+        for name in ["empty", "plain", "wal"] {
+            let db: str = "$base/$name.sqlite"
+            let before: str = sha256_hex(read_external(db, 65536)?)
+            assert "$name ${database_state(db)}" == "$name free"
+            assert std.text.join(list_names(root, "")?, " ") == names
+            assert "$name ${database_state_while_held(db)?}" == "$name busy"
+            assert "$name ${database_state(db)}" == "$name free"
+            assert sha256_hex(read_external(db, 65536)?) == before
+        }
+        write("$base/garbage", "not a database, just some text that is long enough to be read as a header")?
+        assert database_state("$base/garbage") == "3"
+        std.os.symlink("plain.sqlite", "$base/link")?
+        std.os.symlink("missing", "$base/dangling")?
+        make_pipe("$base/pipe")?
+        for bad in ["$base/link", "$base/dangling", "$base/pipe", base.clone()] { assert "$bad ${database_state(bad)}" == "$bad 6" }
     }
 }
 

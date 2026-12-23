@@ -312,6 +312,14 @@ def check_cli_wrapper(label, fixture):
     )
 
 
+owner_db_exports, _ = cli_wrapper(plan["ownerDb"]["cli"])
+check(
+    "v2: iced-t3 wrapper exports ICED_T3_SERVER_OWNER_DB when serverOwnerDb is set",
+    owner_db_exports.get("ICED_T3_SERVER_OWNER_DB") == plan["ownerDb"]["serverOwnerDb"],
+    json.dumps(owner_db_exports),
+)
+
+
 def run_cli(fixture, args, scratch, **extra_env):
     env = {"HOME": scratch, "PATH": "/usr/bin:/bin", "NO_COLOR": "1", **extra_env}
     res = subprocess.run([fixture["cli"], *args], text=True, capture_output=True, env=env, cwd=scratch)

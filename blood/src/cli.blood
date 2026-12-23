@@ -17,16 +17,19 @@ commands:
       exports theme files and backgrounds.
   diff [--json] [--check]
       Show what the next activation would change (runs the reconciler).
-  adopt (--operation-id ID ... | --all) [--server-owner-db PATH] [--verbose]
-      Overwrite diverged default declarations with the Nix value.
-  apply [--server-owner-db PATH] [--verbose]
+  adopt (--operation-id ID ... | --all) [--verbose]
+      Overwrite diverged default declarations with the Nix value. Exits 8 when
+      T3 Code Desktop blocks a selected one; run it again after Desktop exits.
+  apply [--verbose]
       Write the declared settings to the profile.
-  exec [--server-owner-db PATH] [--verbose] -- COMMAND [ARG ...]
+  exec [--verbose] -- COMMAND [ARG ...]
       Apply, then run a command.
   check [--theme FILE] [--client FILE] [--desktop FILE] [--codec FILE] [--json]
-      Validate a manifest, theme or settings file without a Nix build.
+      Validate a manifest, theme or settings file without a Nix build. A
+      compiled manifest is also checked against the live profile. --codec
+      needs node on PATH.
   doctor [--json]
-      Report runtime, Desktop lock, recovery, theme and migration state.
+      Report runtime, lock, ledger, recovery, theme and migration state.
 
 global options (before or after the command):
   --state-dir DIR        T3 profile directory (ICED_T3_STATE_DIR)
@@ -36,6 +39,8 @@ global options (before or after the command):
   --facts FILE           settings catalog (ICED_T3_FACTS)
   --secret-rules FILE    secret rules (ICED_T3_SECRET_RULES)
   --reconciler PATH      t3-reconcile executable (ICED_T3_RECONCILER)
+  --server-owner-db PATH T3 server ownership database, locked by apply, adopt
+                         and exec (ICED_T3_SERVER_OWNER_DB)
 
 maintenance commands: reconcile, oracle, bump, bump-ci (each accepts --help)
 "##
@@ -85,7 +90,7 @@ priv fn dispatch(args: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outco
     match command {
         "settings" => list_settings(config, rest)?,
         "freeze" => capture(config, rest, now_ms)?,
-        "check" => validate(config, split, rest)?,
+        "check" => validate(config, split, rest, now_ms)?,
         "doctor" => diagnose(config, rest, now_ms)?,
         _ => {
             if !reconcile_cli.is_command(command) { fail errors.usage("unknown command; see $PROGRAM --help") }
@@ -174,11 +179,13 @@ priv fn capture(config: inputs.Config, rest: Vec<std.bytes.Bytes>, now_ms: i64) 
     reconcile_cli.Outcome { code: errors.EXIT_OK, out, err: "${freeze_report.summary(result)}\n", command: [] }
 }
 
-priv fn validate(config: inputs.Config, split: inputs.Split, rest: Vec<std.bytes.Bytes>) -> reconcile_cli.Outcome needs {
+priv fn validate(config: inputs.Config, split: inputs.Split, rest: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
     std.sys.Env,
     std.sys.Fs,
     std.os.Libc,
     std.sys.Process,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
 } fails { errors.Error } {
     let kinds: [(str, str); 3] = [("--theme", "theme"), ("--client", "client"), ("--desktop", "desktop")]
     let parsed: flags.Parsed = parse("check", rest, ["--theme", "--client", "--desktop", "--codec"], ["--json"], 0)?
@@ -197,14 +204,17 @@ priv fn validate(config: inputs.Config, split: inputs.Split, rest: Vec<std.bytes
         codec: oracle.chosen(parsed.value("--codec"), CODEC_VARIABLE),
         catalog: load_catalog(config)?,
         rules: oracle.load_rules(config.rules)?,
+        config: config.clone(),
         json: parsed.has("--json"),
-    })
+        now_ms,
+    })?
 }
 
 priv fn diagnose(config: inputs.Config, rest: Vec<std.bytes.Bytes>, now_ms: i64) -> reconcile_cli.Outcome needs {
     std.sys.Env,
     std.sys.Fs,
     std.os.Libc,
+    sys_posix.Sqlite,
     sys_posix.Proc,
 } fails { errors.Error } {
     let parsed: flags.Parsed = parse("doctor", rest, [], ["--json"], 0)?
@@ -246,6 +256,9 @@ priv fn delegate(command: str, config: inputs.Config, rest: Vec<std.bytes.Bytes>
     let .Some(state_dir) = config.state_dir else { fail missing_profile(command) }
     let .Some(path) = config.manifest else { fail missing_profile(command) }
     for word in ["--state-dir", state_dir.clone(), "--manifest", path.clone()] { argv.push(bytes_of(word)) }
+    if command != "diff" && config.server_owner_db is .Some(database) {
+        for word in ["--server-owner-db", database.clone()] { argv.push(bytes_of(word)) }
+    }
     for word in rest { argv.push(word.clone()) }
     let .Some(reconciler) = config.reconciler else { return reconcile_cli.run(argv, now_ms) }
     let .Some(program) = process.find_program(reconciler) else { fail errors.general("cannot run the configured reconciler") }

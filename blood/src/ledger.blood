@@ -114,6 +114,9 @@ pub fn has_marker(markers: Vec<Marker>, target: str, path: Vec<str>) -> bool {
 
 pub fn version(state: Ledger) -> i64 {
     if !state.deferred.is_empty() { return 2 }
+    for target in state.targets {
+        if !target.defer_locks.is_empty() && state.owns(target.id) { return 2 }
+    }
     for unit in state.units {
         if unit.stamp is .Some(_) { return 2 }
     }
@@ -204,6 +207,13 @@ pub fn merge_targets(previous: Ledger, declared: manifest.Manifest, reserved: Ve
     }
     shape.distinct_paths(paths)?
     merged
+}
+
+pub fn Ledger.owns(state: Ledger, id: str) -> bool {
+    for unit in state.units {
+        if unit.target == id { return true }
+    }
+    (state.theme_target is .Some(theme) && theme.id == id && !state.themes.is_empty()) || is_seeded_target(state, id)
 }
 
 pub fn unit_value(unit: Unit) -> json.Value { encode_unit(unit) }

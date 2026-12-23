@@ -245,9 +245,9 @@ By default, Home Manager installs the native `iced-t3` binary along with compati
 - **`iced-t3 doctor [--json]`**: Inspect lock state (`SingletonLock`, `.iced-t3.lock`, `serverOwnerDb`), pending commit journals, ledger schema version, and runtime capability status.
 - **`iced-t3 freeze [--target server|desktop|client|keybindings|themes|all] [--mode default|enforce] [--format nix|json] [--output-dir DIR] [--include-managed]`**: Read profile files on disk, scrub credentials, tokens, bookkeeping, and ephemeral keys, and emit ready-to-paste Nix attrsets. Pass `--target themes --output-dir <dir>` to export custom theme JSON, CSS, and background assets.
 - **`iced-t3 diff [--json] [--check]`**: Compare the compiled manifest against the profile files and ledger on disk without modifying them. `--check` exits `8` when changes, deferrals, or conflicts are pending.
-- **`iced-t3 adopt (--operation-id <id> ... | --all) [--server-owner-db <path>] [--verbose]`**: Apply Nix declarations back onto disk over diverged UI edits. `--operation-id` accepts both operation IDs and `theme:<id>` values. `--all` never overwrites `seedOnce` values.
+- **`iced-t3 adopt (--operation-id <id> ... | --all) [--verbose]`**: Apply Nix declarations back onto disk over diverged UI edits. `--operation-id` accepts both operation IDs and `theme:<id>` values. `--all` never overwrites `seedOnce` values. Exits `8` with retry guidance when a selected override is deferred while T3 Desktop is running or blocked by pending recovery.
 
-Keep `freeze` and `adopt` distinct: `freeze` captures live edits from disk into Nix, while `adopt` overwrites diverged edits on disk with what Nix declares.
+Global options (`--state-dir`, `--manifest`, `--introspection`, `--facts`, `--secret-rules`, `--reconciler`, `--server-owner-db`) work before or after any `iced-t3` subcommand. Home Manager exports `ICED_T3_SERVER_OWNER_DB` automatically when `programs.t3.server.serverOwnerDb` is set. Keep `freeze` and `adopt` distinct: `freeze` captures live edits from disk into Nix, while `adopt` overwrites diverged edits on disk with what Nix declares.
 
 ### Ownership modes
 

@@ -1,6 +1,7 @@
 namespace runner
 
 const LOCK_GONE: str = "gone"
+const SERVER_ONLY: str = r#"{"server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"}}"#
 
 priv fn hold(base: str, holder: str) needs { std.os.Libc } fails { std.os.Errno } {
     release(base)?
@@ -46,7 +47,7 @@ test "a running desktop defers its own files and nothing else" {
             release(base)?
             assert apply_as(request(base)) == "a:unchanged b:applied"
             assert doc(file) == r#"{"b":2}"#
-            assert ledger_field(base, "schemaVersion") == "1" && defer_locks(base) == "missing"
+            assert ledger_field(base, "schemaVersion") == "2" && defer_locks(base) == "[]"
             hold(base, holder)?
             assert apply_as(request(base)) == "a:unchanged b:unchanged clean"
             std.os.unlink("$base/state/settings.json")?
@@ -74,7 +75,7 @@ test "owned desktop units survive edits, retirement and a restart while deferred
         release(base)?
         assert run_with(base, Parts { operations: changed }, NOON)? == "b:preserved-user-edit a:applied"
         assert doc(file) == r#"{"a":3,"b":9}"#
-        assert ledger_field(base, "schemaVersion") == "1"
+        assert ledger_field(base, "schemaVersion") == "2"
     }
 }
 
@@ -84,16 +85,54 @@ test "a target dropped from the manifest still waits for the desktop" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base: str = tmp.path()
         let file: str = "$base/state/client.json"
-        let ops: str = "${atomic("client", "a", "1", "")}, ${atomic("server", "r", "[1]", r#", "stampPath": ["rAt"]"#)}"
-        let rest: str = r#"{"server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"}}"#
+        let ops: str = "${atomic("client", "a", "1", "")}, ${atomic("server", "r", "[1]", "")}"
         assert run_with(base, Parts { operations: ops }, NOON)? == "a:applied r:applied"
+        assert ledger_field(base, "schemaVersion") == "2" && ledger_field(base, "targets").contains("\"deferLocks\":[\"$base/Lock\"]")
+        let dropped: Parts = Parts { operations: atomic("server", "r", "[1]", ""), targets: SERVER_ONLY }
         hold(base, "elsewhere-1")?
-        let dropped: Parts = Parts { operations: atomic("server", "r", "[1]", r#", "stampPath": ["rAt"]"#), targets: rest }
         assert run_with(base, dropped, NOON)? == "a:deferred r:unchanged pending-exit"
         assert doc(file) == r#"{"a":1}"#
         release(base)?
         assert run_with(base, dropped, NOON)? == "a:retired r:unchanged"
-        assert doc(file) == "{}"
+        assert doc(file) == "{}" && ledger_field(base, "schemaVersion") == "1"
+    }
+}
+
+test "seeded settings and themes keep the desktop locks of a dropped target" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-historical")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let seed: str = atomic("client", "s", "1", "").replace(r#""default""#, r#""seedOnce""#).replace("removeKey", "none")
+        let locked: str = TARGETS.replace(r#""format": "theme-files","#, r#""format": "theme-files", "deferLocks": ["@BASE@/Lock"],"#)
+        assert run_with(base, Parts { operations: seed }, NOON)? == "s:applied"
+        assert run_with(base, Parts { targets: SERVER_ONLY }, NOON)? == ""
+        assert ledger_field(base, "schemaVersion") == "2" && ledger_field(base, "targets").contains("deferLocks")
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        assert run_with(base, Parts { themes: theme(base, "sea", "{}", "", "default")?, targets: locked }, NOON)? == "sea:applied"
+        assert ledger_field(base, "schemaVersion") == "2"
+        hold(base, "elsewhere-1")?
+        assert run_with(base, Parts { targets: SERVER_ONLY }, NOON)? == "sea:deferred pending-exit"
+        assert text_of("$base/state/themes/sea.json") == "{}"
+        release(base)?
+        assert run_with(base, Parts { targets: SERVER_ONLY }, NOON)? == "sea:retired"
+        assert ledger_field(base, "schemaVersion") == "1"
+    }
+}
+
+test "an older ledger learns the desktop locks even while the desktop runs" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-learn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let op: str = atomic("client", "a", "1", "")
+        assert run_v1(base, op, NOON)? == "a:applied"
+        assert ledger_field(base, "schemaVersion") == "1"
+        hold(base, "elsewhere-1")?
+        assert run_with(base, Parts { operations: op }, NOON)? == "a:unchanged"
+        assert ledger_field(base, "schemaVersion") == "2" && defer_locks(base) == "[]"
+        assert run_with(base, Parts { targets: SERVER_ONLY }, NOON)? == "a:deferred pending-exit"
+        assert doc("$base/state/client.json") == r#"{"a":1}"#
     }
 }
 

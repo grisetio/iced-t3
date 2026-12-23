@@ -3,13 +3,14 @@ namespace inputs
 const MAX_BYTES: u64 = 67_108_864
 const CLIENT: str = "clientSettings"
 const LEGACY_WRAPPER: str = "settings"
-const FLAGS: [(str, str); 6] = [
+const FLAGS: [(str, str); 7] = [
     ("--state-dir", "ICED_T3_STATE_DIR"),
     ("--manifest", "ICED_T3_MANIFEST"),
     ("--introspection", "ICED_T3_INTROSPECTION"),
     ("--reconciler", "ICED_T3_RECONCILER"),
     ("--facts", "ICED_T3_FACTS"),
     ("--secret-rules", "ICED_T3_SECRET_RULES"),
+    ("--server-owner-db", "ICED_T3_SERVER_OWNER_DB"),
 ]
 const STANDARD_FILES: [(str, str); 5] = [
     ("serverSettings", "settings.json"),
@@ -31,6 +32,7 @@ pub struct Config {
     pub reconciler: Option<str>
     pub facts: Option<str>
     pub rules: Option<str>
+    pub server_owner_db: Option<str>
 }
 
 pub struct Declared {
@@ -88,6 +90,7 @@ pub fn resolve(choices: Vec<flags.Choice>) -> Config needs { std.sys.Env } {
         reconciler: picked[3].clone(),
         facts: picked[4].clone(),
         rules: picked[5].clone(),
+        server_owner_db: picked[6].clone(),
     }
 }
 

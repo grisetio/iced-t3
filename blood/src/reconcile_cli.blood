@@ -4,6 +4,7 @@ const PROGRAM: str = "t3-reconcile"
 const COMMANDS: [str; 4] = ["apply", "diff", "adopt", "exec"]
 const ACTIONS: [reconcile.Action; 5] = [.Applied, .PreservedUserEdit, .Retired, .Migrated, .Unchanged]
 const DEFERRED_NOTICE: str = "Desktop changes are deferred until T3 Code Desktop exits.\n"
+const RETRY_NOTICE: str = "$PROGRAM: T3 Code Desktop still holds its lock, so adopt did not overwrite every selected declaration, and later apply runs will not do it. Run the same adopt command again after T3 Code Desktop exits.\n"
 
 pub struct Outcome {
     pub code: u8
@@ -108,7 +109,7 @@ priv fn help(command: str) -> str {
     match command {
         "apply" => "usage: $PROGRAM apply [-h] $required $locked\n",
         "diff" => "usage: $PROGRAM diff [-h] $required [--json] [--check]\n\n--check exits ${errors.EXIT_PENDING} when changes, deferrals or conflicts are pending.\n",
-        "adopt" => "usage: $PROGRAM adopt [-h] $required $locked (--operation-id OPERATION_ID | --all)\n",
+        "adopt" => "usage: $PROGRAM adopt [-h] $required $locked (--operation-id OPERATION_ID | --all)\n\nExits ${errors.EXIT_PENDING} when T3 Code Desktop blocks a selected declaration; run it again after Desktop exits.\n",
         "exec" => "usage: $PROGRAM exec [-h] $required $locked\n\nAppend -- <command> [args ...] to run the command after applying.\n",
         _ => "usage: $PROGRAM [-h] {apply,diff,adopt,exec} ...\n",
     }
@@ -212,7 +213,15 @@ priv fn dispatch(args: Vec<std.bytes.Bytes>, now_ms: i64) -> Outcome needs {
     }
     if command == "diff" { return compare(request, options)? }
     let report: runner.Report = runner.apply(request)?
-    if command != "exec" { return Outcome { code: errors.EXIT_OK, out: describe(report, options.verbose), err: "", command: [] } }
+    if command != "exec" {
+        let blocked: bool = command == "adopt" && (report.unadopted || report.pending_recovery)
+        return Outcome {
+            code: if blocked { errors.EXIT_PENDING } else { errors.EXIT_OK },
+            out: describe(report, options.verbose),
+            err: if blocked { RETRY_NOTICE } else { "" },
+            command: [],
+        }
+    }
     if report.pending_recovery { fail errors.recovery("a pending commit waits for T3 Code Desktop to exit") }
     let err: str = ""
     if options.verbose { err = describe(report, true) } else if report.pending_exit { err = DEFERRED_NOTICE }

@@ -18,6 +18,7 @@ pub struct Report {
     pub pending_recovery: bool
     pub recovered: bool
     pub pending_exit: bool
+    pub unadopted: bool = false
 }
 
 struct Input {
@@ -101,7 +102,14 @@ priv fn apply_locked(root: std.os.DirFd, input: Input, now_ms: i64) -> Report ne
     let planned: reconcile.Plan = reconcile.plan(.Some(root), input.declared, input.selection, input.reserved, now_ms)?
     commit.clean_orphans(root, planned.directories)?
     if planned.changed { commit.publish(root, planned.batch)? }
-    Report { events: planned.events, changed: planned.changed, pending_recovery: false, recovered, pending_exit: planned.pending_exit }
+    Report {
+        unadopted: input.selection.is_deferred(planned.events),
+        events: planned.events,
+        changed: planned.changed,
+        pending_recovery: false,
+        recovered,
+        pending_exit: planned.pending_exit,
+    }
 }
 
 priv fn known_targets(root: std.os.DirFd, declared: manifest.Manifest) -> Vec<manifest.Target> needs { std.os.Libc } {

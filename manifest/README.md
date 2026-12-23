@@ -276,7 +276,7 @@ If configured, pass `--server-owner-db` to activation, apply, adopt and exec. Ho
 
 ### Ledger state schema (`<stateDir>/.iced-t3-ledger.json`, mode `0600`)
 
-Manifest and ledger versions are independent. Read both generations of ledgers and journals. Emit a v1 ledger and journal with only v1 target fields if all active, historical and deferred state fits. Otherwise emit v2, including for companion stamps, background ownership or retained deferred work. Older reconcilers must reject v2 rather than lose that state. This is a v1 example:
+Manifest and ledger versions are independent. Read both generations of ledgers and journals. Emit a v1 ledger and journal with only v1 target fields if all active, historical and deferred state fits. Otherwise emit v2, including for Desktop lock metadata (`deferLocks`) on targets with owned state, companion stamps, background ownership, or retained deferred work. Commit journals emit v2 whenever any staged replacement or removal touches a target with `deferLocks`, independently of the resulting ledger version. Older reconcilers must reject v2 rather than lose that state. This is a v1 example:
 
 ```json
 {
