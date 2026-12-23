@@ -7,6 +7,10 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    blood-nix = {
+      url = "github:grisetio/blood-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -14,6 +18,7 @@
       self,
       nixpkgs,
       home-manager,
+      blood-nix,
     }:
     let
       supportedSystems = [
@@ -33,7 +38,6 @@
         );
 
       runtimeLib = import ./lib/runtime.nix;
-      bloodLib = import ./lib/blood.nix;
       secrets = import ./modules/shared/secrets.nix { inherit (nixpkgs) lib; };
       oracleLib = import ./lib/oracle.nix {
         inherit runtimeLib;
@@ -84,7 +88,6 @@
           withCustomClient
           checkRuntimeFeatures
           ;
-        inherit (bloodLib) mkBloodToolchain mkBloodPackage;
         inherit (secrets) secretRules;
         upstreamFacts = builtins.fromJSON (builtins.readFile ./releases/upstream.facts.json);
         featureMarkers = runtimeLib.defaultFeatureMarkers;
@@ -103,15 +106,16 @@
       darwinModules = modulesFor ./modules/darwin.nix;
 
       packages = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, system }:
         import ./lib/packages.nix {
           inherit
             pkgs
             runtimeLib
-            bloodLib
             supportedSystems
             skillDir
             ;
+          bloodToolchain = blood-nix.packages.${system}.blood;
+          inherit (blood-nix.lib.${system}) buildBloodPackage;
         }
       );
 

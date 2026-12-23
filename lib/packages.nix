@@ -1,27 +1,32 @@
 {
   pkgs,
   runtimeLib,
-  bloodLib,
+  bloodToolchain,
+  buildBloodPackage,
   supportedSystems,
   skillDir,
 }:
 let
   inherit (pkgs) lib;
-  bloodToolchain = bloodLib.mkBloodToolchain { inherit pkgs; };
   source = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.maybeMissing ../blood;
+    fileset = lib.fileset.unions [
+      ../blood
+      ../data/secret-rules.json
+      ../tests/fixtures/secret-corpus.json
+    ];
   };
-  bloodSource = "${source}/blood";
-  iced-t3-bin = bloodLib.mkBloodPackage {
-    inherit pkgs bloodToolchain;
+  iced-t3-bin = buildBloodPackage {
     pname = "iced-t3";
     version = "0.2.0";
-    src = bloodSource;
+    src = source;
+    sourceRoot = "source/blood";
     entry = "iced_t3.main";
     binName = "iced-t3";
-    extraBuildInputs = [ pkgs.sqlite ];
-    extraLinkFlags = [ "-lsqlite3" ];
+    doCheck = true;
+    doLint = true;
+    buildInputs = [ pkgs.sqlite ];
+    env.BLOOD_CPU = "generic";
   };
 
   command =
