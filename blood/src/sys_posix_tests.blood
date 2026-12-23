@@ -271,6 +271,13 @@ priv fn database_state_while_held(db: str) -> str needs { std.os.Libc, Sqlite } 
     database_state(db)
 }
 
+priv fn database_state_while_immediate(db: str) -> str needs { std.os.Libc, Sqlite } fails { errors.Error } {
+    let writer: u64 = open_database(db, SQLITE_OPEN_READWRITE, 0)?
+    defer close_database(writer)
+    assert Sqlite.exec(writer, c"BEGIN IMMEDIATE", 0, 0, 0) == 0
+    database_state(db)
+}
+
 test "probing the database reports its holder and leaves no trace" {
     provide { std.sys.Host, std.os.Libc, Sqlite, TestSys } {
         let tmp = std.r#test.TempDir.with_prefix("t3-dbprobe")?
@@ -290,6 +297,7 @@ test "probing the database reports its holder and leaves no trace" {
             assert "$name ${database_state(db)}" == "$name free"
             assert std.text.join(list_names(root, "")?, " ") == names
             assert "$name ${database_state_while_held(db)?}" == "$name busy"
+            assert "$name ${database_state_while_immediate(db)?}" == "$name busy"
             assert "$name ${database_state(db)}" == "$name free"
             assert sha256_hex(read_external(db, 65536)?) == before
         }

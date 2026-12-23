@@ -16,6 +16,8 @@ const SQLITE_OPEN_READWRITE: i32 = 2
 const DATABASE: str = "server database"
 const WAL_VERSION_BYTE: u64 = 19
 const WAL_WRITE_LOCK: u64 = 120
+const SQLITE_LOCK_START: u64 = 0x40000000
+const SQLITE_LOCK_LEN: u64 = 512
 pub const LOCK_FILE: str = ".iced-t3.lock"
 
 pub extern service Sqlite {
@@ -300,7 +302,16 @@ pub fn lock_database(path: str, timeout_ms: i32) -> Option<DbGuard> needs { std.
 
 pub fn probe_database(path: str) -> Availability needs { std.os.Libc, Sqlite } fails { errors.Error } {
     let name: str = database_name(path)
-    let .Some(wal) = uses_wal(name)? else { return .Absent }
+    let wal: bool = {
+        let .Some(fd) = open_path(name, DATABASE, false)? else { return .Absent }
+        defer std.os.close_quiet(move fd)
+        let header: Vec<u8> = read_all(fd, DATABASE, WAL_VERSION_BYTE + 1)?
+        let is_wal: bool = header.len() > WAL_VERSION_BYTE && header[WAL_VERSION_BYTE] == 2
+        if !is_wal && try_lock(fd, .RangeTestExclusive { start: SQLITE_LOCK_START, len: SQLITE_LOCK_LEN }, DATABASE)? is .Busy {
+            return .Busy
+        }
+        is_wal
+    }
     if wal { return probe_wal_writer("$name-shm")? }
     let addr: u64 = open_database(name, SQLITE_OPEN_READONLY, 0)?
     defer close_database(addr)
@@ -498,13 +509,6 @@ priv fn try_lock(fd: std.os.Fd, mode: std.os.FlockMode, label: str) -> Availabil
 priv fn database_name(path: str) -> str {
     let clean: str = clean_path(path)
     if clean.starts_with("/") { clean } else { "./$clean" }
-}
-
-priv fn uses_wal(name: str) -> Option<bool> needs { std.os.Libc } fails { errors.Error } {
-    let .Some(fd) = open_path(name, DATABASE, false)? else { return .None }
-    defer std.os.close_quiet(move fd)
-    let header: Vec<u8> = read_all(fd, DATABASE, WAL_VERSION_BYTE + 1)?
-    .Some(header.len() > WAL_VERSION_BYTE && header[WAL_VERSION_BYTE] == 2)
 }
 
 priv fn probe_wal_writer(index: str) -> Availability needs { std.os.Libc } fails { errors.Error } {
