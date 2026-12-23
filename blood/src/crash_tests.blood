@@ -53,12 +53,15 @@ priv fn prepare(base: str) -> str needs {
     done
 }
 
-const PHASES: [str; 10] = [
+const EARLY_PHASES: [str; 5] = [
     "after_journal_write",
     "after_replace:settings.json",
     "after_replace:client.json",
     "after_replace:themes/sea.json",
     "after_replace:themes/sea.webp",
+]
+
+const LATE_PHASES: [str; 5] = [
     "after_remove:themes/old.json",
     "after_remove:themes/sea.png",
     "after_targets_before_ledger",
@@ -66,35 +69,80 @@ const PHASES: [str; 10] = [
     "after_post_ledger_remove:seeds.json",
 ]
 
-test "an interruption at any phase ends in the uninterrupted state" {
+const UNSETTLED_EARLY: [str; 4] = [
+    "after_journal_write",
+    "after_replace:settings.json",
+    "after_replace:client.json",
+    "after_replace:themes/sea.json",
+]
+
+const UNSETTLED_LATE: [str; 4] = [
+    "after_replace:themes/sea.webp",
+    "after_remove:themes/old.json",
+    "after_remove:themes/sea.png",
+    "after_targets_before_ledger",
+]
+
+const VICTIMS: [str; 7] = [
+    "settings.json",
+    "client.json",
+    "themes/sea.json",
+    "themes/sea.webp",
+    "themes/sea.png",
+    "themes/old.json",
+    ledger.FILE,
+]
+
+priv fn check_interruptions(base: str, phases: [str], check_early_stage: bool) needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.os.Libc,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.os.Errno, std.sys.IoError } {
+    let plain: str = "$base/plain"
+    assert prepare(plain)? == "a:applied b:applied sea:applied old:applied"
+    let start: str = snapshot(plain)
+    assert run_with(plain, after_parts(plain)?, NOON)? == "import-seeds:migrated a:applied b:applied old:retired sea:applied"
+    let wanted: str = snapshot(plain)
+    assert files_in("$plain/state") == ".iced-t3-ledger.json .iced-t3.lock client.json settings.json themes"
+    assert files_in("$plain/state/themes") == "sea.json sea.webp"
+    if check_early_stage {
+        let early: str = "$base/early"
+        let _ = prepare(early)?
+        assert crash_at("after_stage_files", early, after_parts(early)?)? == "crash after_stage_files"
+        assert text_of("$early/state/settings.json") == text_of("$plain/state/settings.json").replace("2", "1")
+        assert run_with(early, after_parts(early)?, NOON)?.ends_with("sea:applied")
+        assert snapshot(early) == wanted
+    }
+    let index: u64 = 0
+    for phase in phases {
+        let place: str = "$base/phase$index"
+        index += 1
+        let _ = prepare(place)?
+        assert snapshot(place) == start
+        assert crash_at(phase, place, after_parts(place)?)? == "crash $phase"
+        assert text_of("$place/state/${commit.JOURNAL}") != "absent"
+        assert preview_as(request(place)) == "pending-recovery"
+        assert run_with(place, after_parts(place)?, NOON)?.ends_with("recovered clean")
+        assert snapshot(place) == wanted
+    }
+}
+
+test "an interruption during journal or target replacement ends in the uninterrupted state" {
     provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
         let tmp = std.r#test.TempDir.with_prefix("t3-crash")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let base: str = "${tmp.path()}/plain"
-        assert prepare(base)? == "a:applied b:applied sea:applied old:applied"
-        let start: str = snapshot(base)
-        assert run_with(base, after_parts(base)?, NOON)? == "import-seeds:migrated a:applied b:applied old:retired sea:applied"
-        let wanted: str = snapshot(base)
-        assert files_in("$base/state") == ".iced-t3-ledger.json .iced-t3.lock client.json settings.json themes"
-        assert files_in("$base/state/themes") == "sea.json sea.webp"
-        let early: str = "${tmp.path()}/early"
-        let _ = prepare(early)?
-        assert crash_at("after_stage_files", early, after_parts(early)?)? == "crash after_stage_files"
-        assert text_of("$early/state/settings.json") == text_of("$base/state/settings.json").replace("2", "1")
-        assert run_with(early, after_parts(early)?, NOON)?.ends_with("sea:applied")
-        assert snapshot(early) == wanted
-        let index: u64 = 0
-        for phase in PHASES {
-            let place: str = "${tmp.path()}/phase$index"
-            index += 1
-            let _ = prepare(place)?
-            assert snapshot(place) == start
-            assert crash_at(phase, place, after_parts(place)?)? == "crash $phase"
-            assert text_of("$place/state/${commit.JOURNAL}") != "absent"
-            assert preview_as(request(place)) == "pending-recovery"
-            assert run_with(place, after_parts(place)?, NOON)?.ends_with("recovered clean")
-            assert snapshot(place) == wanted
-        }
+        check_interruptions(tmp.path(), EARLY_PHASES, true)?
+    }
+}
+
+test "an interruption during removal or finalization ends in the uninterrupted state" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-crash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        check_interruptions(tmp.path(), LATE_PHASES, false)?
     }
 }
 
@@ -123,33 +171,94 @@ test "recovery can itself be interrupted and resumed" {
     }
 }
 
-test "an outside edit during an interrupted commit is never overwritten" {
+priv fn check_unsettled_outside_edits(base: str, phases: [str]) needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.os.Libc,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.os.Errno, std.sys.IoError } {
+    let index: u64 = 0
+    for phase in phases {
+        let place: str = "$base/$index"
+        index += 1
+        let _ = prepare(place)?
+        assert crash_at(phase, place, after_parts(place)?)? == "crash $phase"
+        let crashed: str = snapshot(place)
+        for victim in VICTIMS {
+            let file: str = "$place/state/$victim"
+            let original: str = text_of(file)
+            put(file, "outside")?
+            let edited: str = snapshot(place)
+            assert run_with(place, after_parts(place)?, NOON)? == "exit 4"
+            assert snapshot(place) == edited
+            if original == "absent" { std.os.unlink(file)? } else { put(file, original)? }
+            assert snapshot(place) == crashed
+        }
+        assert run_with(place, after_parts(place)?, NOON)?.ends_with("recovered clean")
+    }
+}
+
+priv fn check_settled_outside_edits(base: str, phase: str) needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.os.Libc,
+    sys_posix.Sqlite,
+    sys_posix.Proc,
+    commit.Checkpoint,
+} fails { std.os.Errno, std.sys.IoError } {
+    let index: u64 = 0
+    for victim in VICTIMS {
+        let place: str = "$base/$index"
+        index += 1
+        let _ = prepare(place)?
+        assert crash_at(phase, place, after_parts(place)?)? == "crash $phase"
+        let file: str = "$place/state/$victim"
+        let original: str = text_of(file)
+        put(file, "outside")?
+        let edited: str = snapshot(place)
+        let outcome: str = run_with(place, after_parts(place)?, NOON)?
+        if victim != ledger.FILE {
+            assert !outcome.starts_with("exit 4") && text_of(file) == "outside"
+            continue
+        }
+        assert outcome == "exit 4"
+        assert snapshot(place) == edited
+        if original == "absent" { std.os.unlink(file)? } else { put(file, original)? }
+        assert run_with(place, after_parts(place)?, NOON)?.ends_with("recovered clean")
+    }
+}
+
+test "an outside edit during journal or early replacement is never overwritten" {
     provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
         let tmp = std.r#test.TempDir.with_prefix("t3-third")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let index: u64 = 0
-        for phase in PHASES {
-            for victim in ["settings.json", "client.json", "themes/sea.json", "themes/sea.webp", "themes/sea.png", "themes/old.json", ledger.FILE] {
-                let place: str = "${tmp.path()}/$index"
-                index += 1
-                let _ = prepare(place)?
-                assert crash_at(phase, place, after_parts(place)?)? == "crash $phase"
-                let file: str = "$place/state/$victim"
-                let original: str = text_of(file)
-                put(file, "outside")?
-                let edited: str = snapshot(place)
-                let outcome: str = run_with(place, after_parts(place)?, NOON)?
-                let settled: bool = phase.starts_with("after_ledger") || phase.starts_with("after_post")
-                if settled && victim != ledger.FILE {
-                    assert !outcome.starts_with("exit 4") && text_of(file) == "outside"
-                    continue
-                }
-                assert outcome == "exit 4"
-                assert snapshot(place) == edited
-                if original == "absent" { std.os.unlink(file)? } else { put(file, original)? }
-                assert run_with(place, after_parts(place)?, NOON)?.ends_with("recovered clean")
-            }
-        }
+        check_unsettled_outside_edits(tmp.path(), UNSETTLED_EARLY)?
+    }
+}
+
+test "an outside edit during late replacement or removal is never overwritten" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        check_unsettled_outside_edits(tmp.path(), UNSETTLED_LATE)?
+    }
+}
+
+test "an outside edit after ledger replacement is preserved during recovery" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        check_settled_outside_edits(tmp.path(), "after_ledger_before_journal_unlink")?
+    }
+}
+
+test "an outside edit after post-ledger removal is preserved during recovery" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        check_settled_outside_edits(tmp.path(), "after_post_ledger_remove:seeds.json")?
     }
 }
 
