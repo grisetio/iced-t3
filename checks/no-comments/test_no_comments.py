@@ -207,6 +207,138 @@ class TestRustLexer(unittest.TestCase):
         self.assertEqual(spans[2].text, "// trailing")
 
 
+class TestBloodLexer(unittest.TestCase):
+    def assert_comments(self, src: str, expected: list[tuple[int, str]]) -> None:
+        self.assertEqual([(s.line, s.text) for s in cnc.scan_blood(src)], expected)
+
+    def test_line_and_doc_comments_are_found(self) -> None:
+        self.assert_comments(
+            "namespace app\n"
+            "/// doc comment\n"
+            "pub fn half(n: u64) -> u64 { n / 2 } // trailing\n"
+            "//// four slashes\n"
+            "// at end of file",
+            [
+                (2, "/// doc comment"),
+                (3, "// trailing"),
+                (4, "//// four slashes"),
+                (5, "// at end of file"),
+            ],
+        )
+
+    def test_string_literals_are_not_comments(self) -> None:
+        self.assert_comments(
+            'let url = "https://example.com/* x */"\n'
+            'let quote = "say \\"// no\\" \\\\" // after escapes\n'
+            'let raw = r"C:\\" // after raw backslash\n'
+            'let hashed = r#"a "// no" b"# // after raw hashes\n'
+            'let more = r##"a "# // no"## // after two hashes\n'
+            'let bytes = b"${ // no \\"" // after bytes\n'
+            'let name = c"// no \\"" // after C string\n'
+            'let empty = "" // after empty\n'
+            'let lines = "one\n'
+            '// still text"\n',
+            [
+                (2, "// after escapes"),
+                (3, "// after raw backslash"),
+                (4, "// after raw hashes"),
+                (5, "// after two hashes"),
+                (6, "// after bytes"),
+                (7, "// after C string"),
+                (8, "// after empty"),
+            ],
+        )
+
+    def test_char_literals_do_not_open_strings(self) -> None:
+        self.assert_comments(
+            "let a: u8 = '\"' // double quote\n"
+            "let b: u8 = '\\'' // single quote\n"
+            "let c: u8 = '\\\\' // backslash\n"
+            "let d: u32 = '\\u{2f}' // unicode escape\n"
+            "if x == '/' && y == '/' { z() }\n",
+            [
+                (1, "// double quote"),
+                (2, "// single quote"),
+                (3, "// backslash"),
+                (4, "// unicode escape"),
+            ],
+        )
+
+    def test_interpolation_holes_nest_strings_and_braces(self) -> None:
+        self.assert_comments(
+            'let a = "${f("// no")}// no" // one\n'
+            'let b = "${xs.map { x => "}//${x}" }.join("//")}// no" // two\n'
+            'let c = "$${ // no" // three\n'
+            "let d = \"${'}'}// no\" // four\n"
+            'let e = "${r#"}"//"#}// no" // five\n'
+            'let f = "$name // no" // six\n',
+            [
+                (1, "// one"),
+                (2, "// two"),
+                (3, "// three"),
+                (4, "// four"),
+                (5, "// five"),
+                (6, "// six"),
+            ],
+        )
+
+    def test_block_strings_keep_quotes_and_holes(self) -> None:
+        self.assert_comments(
+            'let sql = """\n'
+            "    // not a comment\n"
+            '    "quoted" and "" and \\""" // no\n'
+            '    6" tall // no\n'
+            '    ${f("""\n'
+            "        // nested text\n"
+            '        """)} // no\n'
+            '    """ // after block\n',
+            [(8, "// after block")],
+        )
+
+    def test_escaped_identifiers_are_not_string_prefixes(self) -> None:
+        self.assert_comments(
+            'let a = r#r"\\" // no" // raw name\n'
+            'let b = r#b"${"//"}" // byte name\n'
+            'let c = var"\\" // no" // suffix r\n',
+            [(1, "// raw name"), (2, "// byte name"), (3, "// suffix r")],
+        )
+
+    def test_comments_blood_refuses_are_still_found(self) -> None:
+        self.assert_comments(
+            "/* block\n"
+            "comment */ let a = 1\n"
+            'let b = "${a /* hole */}" // after hole\n'
+            'let c = "${a // hole line\n'
+            '}"\n'
+            "/* unterminated\n",
+            [
+                (1, "/* block\ncomment */"),
+                (3, "/* hole */"),
+                (3, "// after hole"),
+                (4, "// hole line"),
+                (6, "/* unterminated\n"),
+            ],
+        )
+
+    def test_shebang_is_exempt_only_on_line_one(self) -> None:
+        self.assert_comments(
+            "#!/usr/bin/env -S blood run // it's \"fine\"\nnamespace app // found\n",
+            [(2, "// found")],
+        )
+
+    def test_blood_files_are_scanned_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "app/main.blood", 'const URL: str = "https://example.com"\n')
+            code, out, _ = run_main(["--root", str(root), "--verbose"])
+            self.assertEqual(code, 0)
+            self.assertIn("checked [blood] app/main.blood", out)
+            write(root, "app/package.blood", 'Package { name: "app" }\n/// doc\n')
+            code, out, _ = run_main(["--root", str(root)])
+            self.assertEqual(code, 1)
+            self.assertIn("app/package.blood:2: /// doc", out)
+
+
 class TestCLexer(unittest.TestCase):
     def test_c_objc_preprocessor_and_comments(self) -> None:
         src = (
