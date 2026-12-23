@@ -115,25 +115,20 @@ lint *args:
         {{ self }} blood-lint
     fi
 
-[doc("Run Blood unit tests and any Python compatibility tests (use --verbose for per-test output)")]
+[doc("Run Blood unit tests and schema checks (use --verbose for per-test output)")]
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    py_args=()
     blood_args=()
     for arg in "$@"; do
         case "$arg" in
-            -v|--verbose) py_args+=("$arg") ;;
-            *)
-                py_args+=("$arg")
-                blood_args+=("$arg")
-                ;;
+            -v|--verbose) ;;
+            *) blood_args+=("$arg") ;;
         esac
     done
     {{ self }} blood-test "${blood_args[@]}"
-    if [ -f tests/run.py ]; then
-        python3 tests/run.py "${py_args[@]}"
-    fi
+    python3 -m unittest tests/test_manifest_schema.py
+    python3 checks/no-comments/test_no_comments.py
 
 [doc("Run lint, Blood tests, and codec differential check (use --verbose for details)")]
 fast *args:

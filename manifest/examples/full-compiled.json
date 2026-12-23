@@ -839,17 +839,32 @@
     },
     {
       "expectedPersistedForms": [
+        "latest"
+      ],
+      "id": "desktop.updateChannel",
+      "mode": "default",
+      "path": [
+        "updateChannel"
+      ],
+      "retire": "removeKey",
+      "source": "programs.t3.desktopSettings.default.updateChannel",
+      "strategy": "atomic",
+      "target": "desktopSettings",
+      "value": "latest"
+    },
+    {
+      "expectedPersistedForms": [
         "hold"
       ],
-      "id": "desktop.confirmQuit",
+      "id": "client.confirmQuit",
       "mode": "default",
       "path": [
         "confirmQuit"
       ],
       "retire": "removeKey",
-      "source": "programs.t3.desktopSettings.default.confirmQuit",
+      "source": "programs.t3.clientSettings.default.confirmQuit",
       "strategy": "atomic",
-      "target": "desktopSettings",
+      "target": "clientSettings",
       "value": "hold"
     },
     {

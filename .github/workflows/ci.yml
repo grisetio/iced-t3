@@ -44,11 +44,10 @@ jobs:
       - name: Build native Blood packages, run Blood checks, and verify closure purity
         run: nix build --no-link .#checks.x86_64-linux.closure-purity
 
-      - name: Run Python unit tests
+      - name: Run schema and comment-scanner unit tests
         run: |
-          if [ -f tests/run.py ]; then
-            python3 tests/run.py
-          fi
+          python3 -m unittest tests/test_manifest_schema.py
+          python3 checks/no-comments/test_no_comments.py
 
   nix:
     name: Nix (${{ matrix.system }})

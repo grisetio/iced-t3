@@ -17,7 +17,7 @@ just check
 
 ## Code Rules
 
-- Keep code files free of comments (`.nix`, `.py`, `.sh`, `.bash`, `.zsh`, `.envrc`, `.yml`, `.yaml`, `Justfile`). Line-1 `#!` shebangs and test fixtures under `tests/**/fixtures/` are exempt.
+- Keep code files free of comments (`.blood`, `.nix`, `.mjs`, `.py`, `.sh`, `.bash`, `.zsh`, `.envrc`, `.yml`, `.yaml`, `Justfile`). Line-1 `#!` shebangs and test fixtures under `tests/**/fixtures/` are exempt.
 - Keep default behavior strictly fork-independent. Gate fork-only options behind explicit opt-ins and checks for feature markers in the binary.
 - Never symlink `/nix/store` paths over writable T3 files on disk (`settings.json`, `desktop-settings.json`, `client-settings.json`, `keybindings.json`).
 - Keep credentials, tokens, and auth headers out of outputs in `/nix/store`, manifests, ledgers, and logs.

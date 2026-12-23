@@ -48,8 +48,6 @@ let
     ];
   };
   t3Bin = runtimeLib.resolveT3Binary runtime;
-  reconcilerTests = "test_reconciler_crash_security_cli.py";
-  cliTests = "test_iced_t3_cli.py";
 
   runtimeClosure = pkgs.closureInfo {
     rootPaths = [
@@ -439,8 +437,8 @@ in
       touch "$out"
     '';
 
-  python-tests =
-    pkgs.runCommand "iced-t3-python-tests"
+  schema-unittest =
+    pkgs.runCommand "iced-t3-schema-unittest"
       {
         nativeBuildInputs = [ pkgs.python3 ];
       }
@@ -448,15 +446,7 @@ in
         cp -R ${self} ./src
         chmod -R u+w ./src
         cd ./src
-        python3 - <<'PY'
-        from tests.run import run
-
-        raise SystemExit(run(exclude=(
-            "tests/${reconcilerTests}",
-            "tests/${cliTests}",
-            "checks/no-comments/test_no_comments.py",
-        )))
-        PY
+        python3 -m unittest tests/test_manifest_schema.py
         touch "$out"
       '';
 
@@ -467,13 +457,6 @@ in
         T3_RECONCILE_BIN = "${reconcilePkg}/bin/t3-reconcile";
       }
       ''
-        cp -R ${self} ./src
-        chmod -R u+w ./src
-        (
-          cd ./src
-          python3 -m unittest tests/${reconcilerTests}
-        )
-
         standalone="$(mktemp -d)"
         mkdir -p "$standalone/reconciler"
         printf 'raise RuntimeError("shadowed by CWD")\n' > "$standalone/reconciler/__init__.py"
@@ -481,8 +464,36 @@ in
           cd "$standalone"
           "$T3_RECONCILE_BIN" --help > help.txt
           test -s help.txt
+
+          "$T3_RECONCILE_BIN" apply \
+            --state-dir "$standalone/full-state" \
+            --manifest "${self}/manifest/examples/full-compiled.json" > apply1.txt
+          "$T3_RECONCILE_BIN" diff --json \
+            --state-dir "$standalone/full-state" \
+            --manifest "${self}/manifest/examples/full-compiled.json" > diff1.json
+          python3 - "$standalone/full-state" diff1.json <<'PY'
+        import json, pathlib, sys
+        state = pathlib.Path(sys.argv[1])
+        diff = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+        assert diff["hasChanges"] is False, diff
+        desktop = json.loads((state / "desktop-settings.json").read_text(encoding="utf-8"))
+        client = json.loads((state / "client-settings.json").read_text(encoding="utf-8"))
+        assert desktop == {"updateChannel": "latest"}, desktop
+        assert client == {"confirmQuit": "hold", "timestampFormat": "24-hour"}, client
+        PY
+
+          ln -s /etc/hosts "$standalone/full-state/settings.json.link"
+          ln -sf "$standalone/full-state/settings.json.link" "$standalone/full-state/settings.json"
+          set +e
+          "$T3_RECONCILE_BIN" apply \
+            --state-dir "$standalone/full-state" \
+            --manifest "${self}/manifest/examples/full-compiled.json" 2> sec.err
+          sec_rc=$?
+          set -e
+          test "$sec_rc" -eq 6
+
           PYTHONPATH="/caller/sentinel" "$T3_RECONCILE_BIN" exec \
-            --state-dir "$standalone/state" \
+            --state-dir "$standalone/exec-state" \
             --manifest "${self}/manifest/examples/minimal-compiled.json" \
             -- python3 -c 'import os; assert os.environ.get("PYTHONPATH") == "/caller/sentinel", os.environ.get("PYTHONPATH")'
         )
@@ -492,30 +503,14 @@ in
   cli-tests =
     pkgs.runCommand "iced-t3-cli-tests"
       {
-        nativeBuildInputs = [
-          pkgs.python3
-          pkgs.nix
-        ];
+        nativeBuildInputs = [ pkgs.python3 ];
         ICED_T3_BIN = "${icedT3Pkg}/bin/iced-t3";
-        T3_RECONCILE_BIN = "${reconcilePkg}/bin/t3-reconcile";
         SKILL_DIR = "${self.packages.${system}.skill}";
       }
       ''
         export HOME="$(mktemp -d)"
-        export NIX_STATE_DIR="$HOME/nix/state"
-        export NIX_LOG_DIR="$HOME/nix/log"
-        export NIX_CONF_DIR="$HOME/nix/etc"
-        export NIX_REMOTE="dummy://"
-        mkdir -p "$NIX_STATE_DIR" "$NIX_LOG_DIR" "$NIX_CONF_DIR"
 
-        cp -R ${self} ./src
-        chmod -R u+w ./src
-        (
-          cd ./src
-          python3 -m unittest tests/${cliTests}
-        )
-
-        python3 - "$SKILL_DIR/SKILL.md" ./src/skills <<'PY'
+        python3 - "$SKILL_DIR/SKILL.md" "${self}/skills" <<'PY'
         import re, sys
         from pathlib import Path
 
@@ -551,6 +546,40 @@ in
           test -s help.txt
           "$ICED_T3_BIN" settings --manifest "${self}/manifest/examples/minimal-compiled.json" > settings.txt
           test -s settings.txt
+          "$ICED_T3_BIN" settings --target all --json --manifest "${self}/manifest/examples/full-compiled.json" > all.json
+          "$ICED_T3_BIN" check --manifest "${self}/manifest/examples/minimal-compiled.json"
+          "$ICED_T3_BIN" check --manifest "${self}/manifest/examples/full-compiled.json"
+          "$ICED_T3_BIN" doctor --json --state-dir "$standalone/empty-state" --manifest "${self}/manifest/examples/full-compiled.json" > doctor.json
+
+          mkdir -p "$standalone/dense-state"
+          python3 - "${self}/releases/upstream.facts.json" "$standalone/dense-state/client-settings.json" <<'PY'
+        import json, pathlib, sys
+        facts = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        dense = {k: v["default"] for k, v in facts["clientSettings"].items()}
+        pathlib.Path(sys.argv[2]).write_text(json.dumps(dense, indent=2) + "\n", encoding="utf-8")
+        PY
+          "$ICED_T3_BIN" freeze --target client --format json --state-dir "$standalone/dense-state" > freeze-empty.json
+
+          python3 - "$standalone/dense-state/client-settings.json" <<'PY'
+        import json, pathlib, sys
+        p = pathlib.Path(sys.argv[1])
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc["timestampFormat"] = "24-hour"
+        p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        PY
+          "$ICED_T3_BIN" freeze --target client --format json --state-dir "$standalone/dense-state" > freeze-one.json
+
+          python3 - all.json doctor.json freeze-empty.json freeze-one.json <<'PY'
+        import json, pathlib, sys
+        all_s = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        doctor = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+        empty = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+        one = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+        assert len(all_s["settings"]) >= 400, len(all_s["settings"])
+        assert isinstance(doctor, dict) and "ok" in doctor, doctor
+        assert empty["unmanaged"] == [], empty
+        assert len(one["unmanaged"]) == 1 and one["unmanaged"][0]["path"] == ["timestampFormat"], one
+        PY
         )
         touch "$out"
       '';
