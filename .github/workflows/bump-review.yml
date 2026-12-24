@@ -1,0 +1,24 @@
+name: Bump hold review
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions: {}
+
+jobs:
+  hold-gate:
+    name: Bump hold review
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'chore/bump-t3-held'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require manual review
+        run: |
+          echo "This T3 Code bump is held for manual review. Auto-merge is off because a tracked capability changed or catalog extraction degraded. Read the hold reason in the pull request description, then merge it by hand, or close it and delete the chore/bump-t3-held branch so that bumps can resume. This check is not required and stays red." >&2
+          exit 1
