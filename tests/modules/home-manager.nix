@@ -13,6 +13,9 @@ let
   enabled = modules: h.mkHome pkgs ([ { programs.t3.enable = true; } ] ++ modules);
   t3With = settings: enabled [ { programs.t3 = settings; } ];
 
+  upstreamSync = self.lib.upstreamFacts.capabilities.serverClientSettingsSync;
+  upstreamFeatures = lib.optional upstreamSync "serverClientSettingsSync";
+
   minimal = h.mkHome pkgs [
     {
       programs.t3 = {
@@ -515,7 +518,8 @@ let
 
       "desktop and client settings target their files with v2 deferral metadata" =
         raw.schemaVersion == 2
-        && raw.capabilities.serverClientSettingsSync == "unsupported"
+        &&
+          raw.capabilities.serverClientSettingsSync == (if upstreamSync then "supported" else "unsupported")
         && raw.targets.desktopSettings.consumer == "desktop"
         && raw.targets.desktopSettings.deferLocks == [ t3.desktop.lockPath ]
         && raw.targets.clientSettings.consumer == "desktop"
@@ -611,7 +615,7 @@ let
           "--tailscale-serve-port"
           "8443"
         ];
-      "no fork features are required" = t3.effectiveRequiredFeatures == [ ];
+      "no fork features are required" = t3.effectiveRequiredFeatures == upstreamFeatures;
     };
 
   linuxService = fullLinux.systemd.user.services.t3.Service;
@@ -778,7 +782,7 @@ let
           };
         };
       in
-      cfg.programs.t3.effectiveRequiredFeatures == [ ]
+      cfg.programs.t3.effectiveRequiredFeatures == upstreamFeatures
       && !(cfg.programs.t3.serverSpec.environment ? T3CODE_SENSITIVE_PROVIDER_INSTANCES);
     "fork: environmentTags is emitted with its option source" =
       (h.findOp environmentTags.programs.t3.rawManifest [ "environmentTags" ]).source

@@ -28,9 +28,11 @@ just check
 
 This workflow is scheduled every 30 minutes (GitHub may delay or skip scheduled runs) to check for a new upstream T3 Code release. A read-only job pins and verifies the release, regenerates the compiled example manifests, and runs `nix flake check`. A separate job opens the pull request with a token from a GitHub App and enables squash auto-merge. The pull request merges once all four required checks on `main` pass.
 
-Scheduled runs skip the bump when an open `chore/bump-t3` pull request already pins the same release on top of the current `main` with squash auto-merge enabled. When digests from the GitHub API are available, this check runs before any tarball download or Nix install. If the check fails or finds a mismatch, the workflow continues with the full bump.
+Scheduled runs inspect open `chore/bump-t3` and `chore/bump-t3-held` pull requests before downloading tarballs or installing Nix. If a pure bot bump pull request already pins the same release, the workflow skips the build and only reconciles squash auto-merge if needed. If an open bump pull request has manual commits, extra files, or targets another base, or if a held pull request (`chore/bump-t3-held`) is open, scheduled runs leave it untouched (disabling auto-merge on a held pull request if it was turned on). API errors and orphaned `chore/bump-t3` or `chore/bump-t3-held` branches without an open pull request fail closed instead of overwriting branch state.
 
-To pin a specific release, trigger the workflow manually with the optional `tag` input (for example `v0.1.17`). Manual runs bypass deduplication for open pull requests.
+When a release changes a tracked capability (such as `serverClientSettingsSync`) or catalog extraction degrades, the workflow opens `chore/bump-t3-held` with auto-merge disabled, and `.github/workflows/bump-review.yml` reports a non-required `Bump hold review` failure to signal manual review.
+
+To pin a specific release, trigger the workflow manually from `main` with the optional `tag` input (for example `v0.1.17`). Manual runs enforce the same ownership guards and fail rather than overwriting a modified or held pull request.
 
 Grant the GitHub App write access to contents and pull requests on this repository, then configure:
 

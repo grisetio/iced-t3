@@ -128,6 +128,7 @@ test *args:
     done
     {{ self }} blood-test "${blood_args[@]}"
     python3 -m unittest tests/test_manifest_schema.py
+    python3 -m unittest tests/test_bump_workflow.py
     python3 checks/no-comments/test_no_comments.py
 
 [doc("Run lint, Blood tests, and codec differential check (use --verbose for details)")]
