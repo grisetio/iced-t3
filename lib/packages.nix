@@ -24,7 +24,7 @@ let
     entry = "iced_t3.main";
     binName = "iced-t3";
     doCheck = true;
-    doLint = true;
+    postCheck = "blood lint --dead --entry iced_t3.main";
     buildInputs = [ pkgs.sqlite ];
     env.BLOOD_CPU = "generic";
   };
