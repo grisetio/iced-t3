@@ -342,7 +342,7 @@ just regenerate-examples
 nix flake check
 ```
 
-The `bump-t3.yml` workflow runs every 30 minutes. Unchanged ticks finish in a lightweight metadata probe with no Nix install or Blood compile. When a new release appears, the workflow downloads and verifies every platform tarball, regenerates `releases/upstream.facts.json` and `releases/upstream.codec.mjs` from the pinned release commit, verifies byte-reproducibility, checks whether `capabilities.serverClientSettingsSync` (`pingdotgg/t3code#58867`) changed or extraction degraded, runs `nix flake check` on `x86_64-linux`, and opens a pull request. Normal bumps auto-merge once 3-platform CI passes; `#58867` capability transitions or degraded extractions are pushed to `chore/bump-t3-held` with auto-merge disabled for manual review.
+The `bump-t3.yml` workflow runs on a 6-hour safety-net schedule and supports `workflow_dispatch`. Unchanged ticks finish in a lightweight metadata probe with no Nix install or Blood compile. When a new release appears, the workflow downloads and verifies every platform tarball, regenerates `releases/upstream.facts.json` and `releases/upstream.codec.mjs` from the pinned release commit, verifies byte-reproducibility, checks whether `capabilities.serverClientSettingsSync` (`pingdotgg/t3code#58867`) changed or extraction degraded, runs `nix flake check` on `x86_64-linux`, and opens a pull request. Normal bumps auto-merge once 3-platform CI passes; `#58867` capability transitions or degraded extractions are pushed to `chore/bump-t3-held` with auto-merge disabled for manual review.
 
 Downstream flakes that pin their own release (for example `releases/fork.json`) run `nix run --inputs-from . iced-t3#t3-bump` with `--repo` and `--output`:
 
