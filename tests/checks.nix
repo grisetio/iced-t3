@@ -641,7 +641,19 @@ in
         assert val == {"valid": True}, val
 
         feat = json.loads(open(os.environ["stockFeaturesCheck"], encoding="utf-8").read())
-        assert feat.get("ok") is True or "checked" in feat or len(feat) > 0
+        expected_features = [
+            ("managedPolicy", ["ManagedPolicyFileError"]),
+            ("providerInstances", ["providerInstances"]),
+            ("mcpServers", ["mcpServers"]),
+            ("keybindings", ["keybindings.json"]),
+            ("themes", ["t3-chat-dark"]),
+            ("customPolicySymbol", ["ManagedPolicyFileError"]),
+        ]
+        found_features = [(f["name"], [m["marker"] for m in f["markers"]]) for f in feat["features"]]
+        assert found_features == expected_features, found_features
+        for feature in feat["features"]:
+            for record in feature["markers"]:
+                assert os.path.isfile(record["foundIn"]), (feature["name"], record)
 
         scalar_key = None
         scalar_val = None
