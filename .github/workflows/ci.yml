@@ -83,7 +83,7 @@ jobs:
         shell: bash
         env:
           SYSTEM: ${{ matrix.system }}
-          BLOOD_CACHE_DIR: ${{ endsWith(matrix.system, '-linux') && format('{0}/blood-unwrapped-cache', runner.temp) || '' }}
+          BLOOD_CACHE_DIR: ${{ endsWith(matrix.system, '-linux') && steps.blood-cache.outputs.cache-hit == 'true' && format('{0}/blood-unwrapped-cache', runner.temp) || '' }}
         run: |
           set -euo pipefail
           names="$(nix eval --raw ".#checks.${SYSTEM}" --apply 'checks: builtins.concatStringsSep "\n" (builtins.filter (name: !(builtins.elem name [ "formatting" "no-comments" "deadnix" "statix" "workflow-lint" ])) (builtins.attrNames checks))')"
@@ -95,12 +95,13 @@ jobs:
           printf 'Building %s\n' "${installables[@]}"
           options=(--no-link --keep-going)
           if [ -n "$BLOOD_CACHE_DIR" ] && [ -d "$BLOOD_CACHE_DIR" ]; then
-            options+=(--extra-substituters "file://${BLOOD_CACHE_DIR}?trusted=true")
+            options+=(--fallback --extra-substituters "file://${BLOOD_CACHE_DIR}?trusted=true")
           fi
           nix build "${options[@]}" "${installables[@]}"
 
       - name: Export Blood toolchain to the cache directory
         if: endsWith(matrix.system, '-linux') && steps.blood-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         shell: bash
         env:
           SYSTEM: ${{ matrix.system }}
@@ -109,4 +110,7 @@ jobs:
           set -euo pipefail
           rm -rf "$BLOOD_CACHE_DIR"
           mkdir -p "$BLOOD_CACHE_DIR"
-          nix copy --to "file://${BLOOD_CACHE_DIR}?compression=zstd" ".#packages.${SYSTEM}.blood-toolchain.unwrapped"
+          if ! nix copy --to "file://${BLOOD_CACHE_DIR}?compression=zstd" ".#packages.${SYSTEM}.blood-toolchain.unwrapped"; then
+            rm -rf "$BLOOD_CACHE_DIR"
+            exit 1
+          fi
