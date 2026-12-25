@@ -1,11 +1,10 @@
 namespace runner
 
-const LOCK_GONE: str = "gone"
 const SERVER_ONLY: str = r#"{"server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"}}"#
 
 priv fn hold(base: str, holder: str) needs { std.os.Libc } fails { std.os.Errno } {
     release(base)?
-    if holder != LOCK_GONE { std.os.symlink(holder, "$base/Lock")? }
+    std.os.symlink(holder, "$base/Lock")?
 }
 
 priv fn release(base: str) needs { std.os.Libc } fails { std.os.Errno } {

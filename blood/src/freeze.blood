@@ -1,8 +1,6 @@
 namespace freeze
 
 const SERVER: str = "serverSettings"
-const DESKTOP: str = "desktopSettings"
-const CLIENT: str = "clientSettings"
 const KEYBINDINGS: str = "keybindings"
 const THEMES: str = "themes"
 const PROVIDERS: str = "providerInstances"

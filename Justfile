@@ -62,7 +62,7 @@ blood-check *args:
 
 [doc("Run Blood soundness, style, and dead-code lints")]
 blood-lint *args:
-    cd blood && blood lint "$@"
+    cd blood && blood lint --dead --entry iced_t3.main "$@"
 
 [doc("Run native Blood unit tests")]
 blood-test *args:
