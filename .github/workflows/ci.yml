@@ -29,7 +29,7 @@ jobs:
         run: python3 checks/no-comments/check_no_comments.py --root .
 
       - name: Install Nix
-        uses: DeterminateSystems/determinate-nix-action@d7938fe2aac02e4b32c5bbe01c7d508b2479ecdb
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f
 
       - name: Formatting, lint, codec differential, and schema checks
         run: >-
@@ -69,7 +69,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: DeterminateSystems/determinate-nix-action@d7938fe2aac02e4b32c5bbe01c7d508b2479ecdb
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f
 
       - name: Restore Blood toolchain cache
         id: blood-cache
