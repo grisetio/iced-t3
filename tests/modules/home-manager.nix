@@ -256,6 +256,11 @@ let
 
   themeDepHash = cfg: (h.findOp cfg.programs.t3.rawManifest [ "defaultTheme" ]).dependencyHash;
 
+  crossSystems = map (p: p.stdenv.hostPlatform.system) [
+    linuxPkgs
+    darwinPkgs
+  ];
+
   fullChecks =
     label: cfg:
     let
@@ -1514,7 +1519,9 @@ in
 {
   checks =
     minimalChecks
-    // fullChecks "native" fullNative
+    // lib.optionalAttrs (!(builtins.elem pkgs.stdenv.hostPlatform.system crossSystems)) (
+      fullChecks "native" fullNative
+    )
     // fullChecks "linux" fullLinux
     // fullChecks "darwin" fullDarwin
     // serviceChecks
