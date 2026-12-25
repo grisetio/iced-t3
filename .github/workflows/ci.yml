@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
   fast:
     name: Fast checks
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -29,7 +29,7 @@ jobs:
         run: python3 checks/no-comments/check_no_comments.py --root .
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        uses: DeterminateSystems/determinate-nix-action@d7938fe2aac02e4b32c5bbe01c7d508b2479ecdb
 
       - name: Formatting, lint, codec differential, and schema checks
         run: >-
@@ -42,9 +42,6 @@ jobs:
           .#checks.x86_64-linux.manifest-schema
           .#checks.x86_64-linux.secret-corpus
 
-      - name: Build native Blood packages, run Blood checks, and verify closure purity
-        run: nix build --no-link .#checks.x86_64-linux.closure-purity
-
       - name: Run schema and comment-scanner unit tests
         run: |
           python3 -m unittest tests/test_manifest_schema.py
@@ -54,7 +51,7 @@ jobs:
   nix:
     name: Nix (${{ matrix.system }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -72,12 +69,21 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        uses: DeterminateSystems/determinate-nix-action@d7938fe2aac02e4b32c5bbe01c7d508b2479ecdb
+
+      - name: Restore Blood toolchain cache
+        id: blood-cache
+        if: endsWith(matrix.system, '-linux')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/blood-unwrapped-cache
+          key: blood-unwrapped-${{ matrix.system }}-${{ hashFiles('flake.lock') }}
 
       - name: Build platform checks and packages
         shell: bash
         env:
           SYSTEM: ${{ matrix.system }}
+          BLOOD_CACHE_DIR: ${{ endsWith(matrix.system, '-linux') && format('{0}/blood-unwrapped-cache', runner.temp) || '' }}
         run: |
           set -euo pipefail
           names="$(nix eval --raw ".#checks.${SYSTEM}" --apply 'checks: builtins.concatStringsSep "\n" (builtins.filter (name: !(builtins.elem name [ "formatting" "no-comments" "deadnix" "statix" "workflow-lint" ])) (builtins.attrNames checks))')"
@@ -87,4 +93,20 @@ jobs:
             installables+=(".#checks.${SYSTEM}.\"${name}\"")
           done <<< "$names"
           printf 'Building %s\n' "${installables[@]}"
-          nix build --no-link --keep-going "${installables[@]}"
+          options=(--no-link --keep-going)
+          if [ -n "$BLOOD_CACHE_DIR" ] && [ -d "$BLOOD_CACHE_DIR" ]; then
+            options+=(--extra-substituters "file://${BLOOD_CACHE_DIR}?trusted=true")
+          fi
+          nix build "${options[@]}" "${installables[@]}"
+
+      - name: Export Blood toolchain to the cache directory
+        if: endsWith(matrix.system, '-linux') && steps.blood-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          SYSTEM: ${{ matrix.system }}
+          BLOOD_CACHE_DIR: ${{ runner.temp }}/blood-unwrapped-cache
+        run: |
+          set -euo pipefail
+          rm -rf "$BLOOD_CACHE_DIR"
+          mkdir -p "$BLOOD_CACHE_DIR"
+          nix copy --to "file://${BLOOD_CACHE_DIR}?compression=zstd" ".#packages.${SYSTEM}.blood-toolchain.unwrapped"
