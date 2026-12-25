@@ -7,19 +7,24 @@ rec {
   homeDirectory =
     evalPkgs: if evalPkgs.stdenv.hostPlatform.isDarwin then "/Users/alice" else "/home/alice";
 
-  mkHome =
-    evalPkgs: modules:
+  homeLib = evalPkgs: import "${home-manager}/modules/lib/stdlib-extended.nix" evalPkgs.lib;
+
+  evalHome =
+    homeManagerArgs: evalPkgs: modules:
     let
-      hmLib = import "${home-manager}/modules/lib/stdlib-extended.nix" evalPkgs.lib;
+      hmLib = homeLib evalPkgs;
     in
     (hmLib.evalModules {
       class = "homeManager";
       specialArgs.modulesPath = "${home-manager}/modules";
       modules =
-        import "${home-manager}/modules/modules.nix" {
-          pkgs = evalPkgs;
-          lib = hmLib;
-        }
+        import "${home-manager}/modules/modules.nix" (
+          homeManagerArgs
+          // {
+            pkgs = evalPkgs;
+            lib = hmLib;
+          }
+        )
         ++ [
           self.homeManagerModules.default
           {
@@ -32,6 +37,9 @@ rec {
         ]
         ++ modules;
     }).config;
+
+  mkHome = evalHome { };
+  mkMinimalHome = evalHome { minimal = true; };
 
   failingMessages = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
 
