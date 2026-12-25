@@ -64,11 +64,6 @@ pub enum Availability {
     Busy
 }
 
-pub struct FileState {
-    pub exists: bool
-    pub digest: Option<str>
-}
-
 pub fn Availability.name(state: Availability) -> str {
     match state {
         .Absent => "absent",
@@ -147,10 +142,10 @@ pub fn read_file(root: std.os.DirFd, path: str) -> Option<Vec<u8>> needs { std.o
     .Some(read_all(fd, path, std.u64.MAX)?)
 }
 
-pub fn stat_file(root: std.os.DirFd, path: str) -> FileState needs { std.os.Libc } fails { errors.Error } {
+pub fn stat_file(root: std.os.DirFd, path: str) -> Option<str> needs { std.os.Libc } fails { errors.Error } {
     match read_file(root, path)? {
-        .None => FileState { exists: false, digest: .None },
-        .Some(data) => FileState { exists: true, digest: .Some(sha256_hex(data)) },
+        .None => .None,
+        .Some(data) => .Some(sha256_hex(data)),
     }
 }
 
