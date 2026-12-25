@@ -69,7 +69,7 @@ test "owned desktop units survive edits, retirement and a restart while deferred
         let changed: str = atomic("client", "a", "3", "")
         assert run_with(base, Parts { operations: changed.clone() }, NOON)? == "b:deferred a:deferred pending-exit"
         assert doc(file) == r#"{"a":1,"b":2}"#
-        assert ledger_field(base, "units").replace(r#","unsetForms":[]"#, "") == owned || ledger_field(base, "units") == owned
+        assert ledger_field(base, "units") == owned
         put(file, r#"{"a": 1, "b": 9}"#)?
         release(base)?
         assert run_with(base, Parts { operations: changed }, NOON)? == "b:preserved-user-edit a:applied"
