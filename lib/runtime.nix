@@ -120,8 +120,6 @@ let
     else
       throw "iced-t3: each required feature must be a feature name string or { name = \"...\"; markers = [ \"...\" ]; }, got ${builtins.typeOf feature}";
 
-  uniqueList = builtins.foldl' (acc: x: if builtins.elem x acc then acc else acc ++ [ x ]) [ ];
-
   loadRelease =
     release:
     let
@@ -222,7 +220,6 @@ let
 
 
     def scan_file(path, remaining, found):
-        longest = max(len(marker) for marker in remaining)
         tail = b""
         with open(path, "rb") as handle:
             while remaining:
@@ -358,8 +355,8 @@ let
       pin = loadRelease release;
       platform = selectPlatform pin stdenv.hostPlatform.system;
       extra = map (normalizeFeature featureMarkers) extraFeatures;
-      verifiedFeatures = uniqueList (map (normalizeFeature featureMarkers) stockFeatures ++ extra);
-      features = uniqueList (stockFeatures ++ map (f: f.name) extra);
+      verifiedFeatures = lib.unique (map (normalizeFeature featureMarkers) stockFeatures ++ extra);
+      features = lib.unique (stockFeatures ++ map (f: f.name) extra);
       source = {
         inherit (pin) repo tag;
         inherit (platform) url sha256 hash;
@@ -462,10 +459,10 @@ let
     }:
     let
       inherit (pkgs) lib;
-      features = uniqueList (map (normalizeFeature featureMarkers) requiredFeatures);
+      features = lib.unique (map (normalizeFeature featureMarkers) requiredFeatures);
       unwrapped = runtime.unwrapped or (runtime.passthru.unwrapped or null);
       packages = [ runtime ] ++ lib.optional (unwrapped != null) unwrapped;
-      executables = uniqueList (
+      executables = lib.unique (
         builtins.concatMap (p: [
           (resolveT3Binary p)
           "${p}/bin/t3"
