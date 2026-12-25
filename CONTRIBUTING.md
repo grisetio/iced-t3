@@ -26,7 +26,7 @@ just check
 
 ### T3 Code Releases (`.github/workflows/bump-t3.yml`)
 
-This workflow is scheduled every 30 minutes (GitHub may delay or skip scheduled runs) to check for a new upstream T3 Code release. A read-only job pins and verifies the release, regenerates the compiled example manifests, and runs `nix flake check`. A separate job opens the pull request with a token from a GitHub App and enables squash auto-merge. The pull request merges once all four required checks on `main` pass.
+This workflow runs on a 6-hour safety-net schedule (GitHub may delay or skip scheduled runs) and supports `workflow_dispatch` to check for a new upstream T3 Code release. A read-only job pins and verifies the release, regenerates the compiled example manifests, and runs `nix flake check`. A separate job opens the pull request with a token from a GitHub App and enables squash auto-merge. The pull request merges once all four required checks on `main` pass.
 
 Scheduled runs inspect open `chore/bump-t3` and `chore/bump-t3-held` pull requests before downloading tarballs or installing Nix. If a pure bot bump pull request already pins the same release, the workflow skips the build and only reconciles squash auto-merge if needed. If an open bump pull request has manual commits, extra files, or targets another base, or if a held pull request (`chore/bump-t3-held`) is open, scheduled runs leave it untouched (disabling auto-merge on a held pull request if it was turned on). API errors and orphaned `chore/bump-t3` or `chore/bump-t3-held` branches without an open pull request fail closed instead of overwriting branch state.
 
