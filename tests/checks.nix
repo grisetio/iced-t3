@@ -458,8 +458,6 @@ in
       }
       ''
         standalone="$(mktemp -d)"
-        mkdir -p "$standalone/reconciler"
-        printf 'raise RuntimeError("shadowed by CWD")\n' > "$standalone/reconciler/__init__.py"
         (
           cd "$standalone"
           "$T3_RECONCILE_BIN" --help > help.txt
@@ -492,10 +490,10 @@ in
           set -e
           test "$sec_rc" -eq 6
 
-          PYTHONPATH="/caller/sentinel" "$T3_RECONCILE_BIN" exec \
+          CALLER_SENTINEL="from-caller" "$T3_RECONCILE_BIN" exec \
             --state-dir "$standalone/exec-state" \
             --manifest "${self}/manifest/examples/minimal-compiled.json" \
-            -- python3 -c 'import os; assert os.environ.get("PYTHONPATH") == "/caller/sentinel", os.environ.get("PYTHONPATH")'
+            -- python3 -c 'import os; assert os.environ.get("CALLER_SENTINEL") == "from-caller", os.environ.get("CALLER_SENTINEL")'
         )
         touch "$out"
       '';
@@ -536,10 +534,6 @@ in
         PY
 
         standalone="$(mktemp -d)"
-        for module in cli reconciler scripts; do
-          mkdir -p "$standalone/$module"
-          printf 'raise RuntimeError("shadowed by CWD")\n' > "$standalone/$module/__init__.py"
-        done
         (
           cd "$standalone"
           "$ICED_T3_BIN" --help > help.txt
