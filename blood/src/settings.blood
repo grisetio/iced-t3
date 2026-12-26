@@ -61,18 +61,18 @@ pub fn run(request: Request) -> str needs { std.os.Libc } fails { errors.Error }
     let known: facts.Facts = facts.Facts { runtime: catalog.runtime.clone(), root: catalog.root.clone() }
     if request.scope == "all" && request.found.defaults is .None { fail no_defaults() }
     let root: Option<std.os.DirFd> = if request.state_dir is .Some(path) { sys_posix.open_state_dir(path, false)? } else { .None }
-    defer close(move root)
+    defer sys_posix.close_dir(move root)
     let rows: Vec<Row> = []
     for section in EVERYTHING {
         if request.scope != "all" && request.scope != section { continue }
         match section {
-            "server" => rows.append_move(server_rows(request, read_live(request, view_of(root), SERVER)?)),
-            "client" => rows.append_move(catalog_rows(request, known, CLIENT, read_live(request, view_of(root), CLIENT)?)),
-            "desktop" => rows.append_move(catalog_rows(request, known, DESKTOP, read_live(request, view_of(root), DESKTOP)?)),
-            "keybindings" => rows.append_move(keybinding_rows(request, known, read_live(request, view_of(root), KEYBINDINGS)?)),
-            "themes" => rows.append_move(theme_rows(request, known, view_of(root))?),
+            "server" => rows.append_move(server_rows(request, read_live(request, sys_posix.view_dir(root), SERVER)?)),
+            "client" => rows.append_move(catalog_rows(request, known, CLIENT, read_live(request, sys_posix.view_dir(root), CLIENT)?)),
+            "desktop" => rows.append_move(catalog_rows(request, known, DESKTOP, read_live(request, sys_posix.view_dir(root), DESKTOP)?)),
+            "keybindings" => rows.append_move(keybinding_rows(request, known, read_live(request, sys_posix.view_dir(root), KEYBINDINGS)?)),
+            "themes" => rows.append_move(theme_rows(request, known, sys_posix.view_dir(root))?),
             _ => {
-                if request.scope == CHROME { rows.append_move(seed_rows(request, known, view_of(root))?) }
+                if request.scope == CHROME { rows.append_move(seed_rows(request, known, sys_posix.view_dir(root))?) }
                 rows.append_move(chrome_rows(known))
             }
         }
@@ -119,20 +119,6 @@ pub fn matches(name: str, filter: str) -> bool {
 }
 
 priv fn no_defaults() -> errors.Error { errors.general("settings needs --introspection or --manifest (or the ICED_T3_* wrapper)") }
-
-priv fn close(move root: Option<std.os.DirFd>) needs { std.os.Libc } {
-    match move root {
-        .Some(dir) => std.os.DirFd.close_quiet(move dir),
-        .None => {}
-    }
-}
-
-priv fn view_of(root: Option<std.os.DirFd>) -> Option<view std.os.DirFd> from { root } {
-    match root {
-        .Some(dir) => .Some(dir),
-        .None => .None,
-    }
-}
 
 priv fn read_live(request: Request, root: Option<view std.os.DirFd>, target: str) -> Option<Live> needs { std.os.Libc } fails { errors.Error } {
     let .Some(document) = inputs.read_live(root, request.found, target, target != KEYBINDINGS)? else { return .None }
@@ -247,7 +233,7 @@ priv fn catalog_rows(request: Request, catalog: facts.Facts, target: str, live: 
 priv fn spec_row(catalog: facts.Facts, target: str, name: str) -> Row {
     let known: json.Value = catalog.section(target)
     let .Some(spec) = json.get(known, name) else { return Row { target: target.clone(), name: name.clone(), kind: .Some("unknown") } }
-    let row: Row = Row { target: target.clone(), name: name.clone(), kind: text_of(spec, "type"), reach: text_of(spec, "reach"), shadowed_by: text_of(spec, "shadowedBy") }
+    let row: Row = Row { target: target.clone(), name: name.clone(), kind: freeze.text_of(spec, "type"), reach: freeze.text_of(spec, "reach"), shadowed_by: freeze.text_of(spec, "shadowedBy") }
     if json.get(spec, "default") is .Some(default) { row.default = .Some(default.to_owned()) }
     if json.get(spec, "deprecated") is .Some(flag) && flag is .Bool(old) { row.deprecated = old }
     for limit in SPEC_LIMITS {
@@ -279,13 +265,13 @@ priv fn keybinding_rows(request: Request, catalog: facts.Facts, live: Option<Liv
 priv fn add_commands(rules: json.Value, mut commands: Vec<str>) {
     let .List(items) = rules else { return }
     for rule in items {
-        if text_of(rule, "command") is .Some(command) && !commands.contains(command) { commands.push(command) }
+        if freeze.text_of(rule, "command") is .Some(command) && !commands.contains(command) { commands.push(command) }
     }
 }
 
 priv fn rules_for(rules: json.Value, command: str) -> Vec<json.Value> {
     let .List(items) = rules else { return [] }
-    [rule.clone() for rule in items if text_of(rule, "command") == .Some(command.clone())]
+    [rule.clone() for rule in items if freeze.text_of(rule, "command") == .Some(command.clone())]
 }
 
 priv fn theme_rows(request: Request, catalog: facts.Facts, root: Option<view std.os.DirFd>) -> Vec<Row> needs { std.os.Libc } fails { errors.Error } {
@@ -342,7 +328,7 @@ priv fn chrome_rows(catalog: facts.Facts) -> Vec<Row> {
     let rows: Vec<Row> = []
     if json.get(themes, "cssHooks") is .Some(found) && found is .List(hooks) {
         for hook in hooks {
-            let row: Row = Row { target: CHROME, name: text_of(hook, "selector") ?? "", kind: .Some("css-hook") }
+            let row: Row = Row { target: CHROME, name: freeze.text_of(hook, "selector") ?? "", kind: .Some("css-hook") }
             if json.get(hook, "styles") is .Some(styles) { row.extra.push(json.field("styles", styles.to_owned())) }
             rows.push(row)
         }
@@ -363,10 +349,6 @@ priv fn push_limits(section: json.Value, prefix: str, keys: [str], mut rows: Vec
 
 priv fn sort_rows(mut rows: Vec<Row>) { rows.sort_by { a, b => json.compare_text(a.name, b.name) } }
 
-priv fn text_of(value: json.Value, key: str) -> Option<str> { if json.get(value, key) is .Some(found) && found is .Str(text) { .Some(text.clone()) } else { .None } }
-
-priv fn optional(text: Option<str>) -> json.Value { if text is .Some(found) { json.text(found) } else { .Null } }
-
 priv fn owned_fields(row: Row) -> Vec<json.Entry> {
     let out: Vec<json.Entry> = [json.field("name", json.text(row.name)), json.field("hasDefault", .Bool(row.default is .Some(_)))]
     if row.default is .Some(value) { out.push(json.field("default", value.clone())) }
@@ -382,9 +364,9 @@ priv fn encode_all(request: Request, catalog: facts.Facts, rows: Vec<Row>, total
     for row in rows {
         let entries: Vec<json.Entry> = owned_fields(row)
         entries.push(json.field("target", json.text(row.target)))
-        entries.push(json.field("type", optional(row.kind)))
-        entries.push(json.field("reach", optional(row.reach)))
-        entries.push(json.field("shadowedBy", optional(row.shadowed_by)))
+        entries.push(json.field("type", json.optional_text(row.kind)))
+        entries.push(json.field("reach", json.optional_text(row.reach)))
+        entries.push(json.field("shadowedBy", json.optional_text(row.shadowed_by)))
         entries.push(json.field("deprecated", .Bool(row.deprecated)))
         entries.push(json.field("catalogVersion", json.text(catalog.runtime)))
         if row.live is .Some(value) { entries.push(json.field("scrubbedLiveValue", value.clone())) }
@@ -393,7 +375,7 @@ priv fn encode_all(request: Request, catalog: facts.Facts, rows: Vec<Row>, total
         items.push(.Object(entries))
     }
     .Object([
-        json.field("runtimeVersion", optional(request.found.runtime)),
+        json.field("runtimeVersion", json.optional_text(request.found.runtime)),
         json.field("catalogVersion", json.text(catalog.runtime)),
         json.field("settingCount", .Int(total.to_i64())),
         json.field("matchedCount", .Int(rows.len().to_i64())),

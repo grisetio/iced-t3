@@ -1090,7 +1090,7 @@ priv fn record_parents(mut state: State) fails { errors.Error } {
 
 priv fn file_state(root: Option<view std.os.DirFd>, path: str) -> Option<str> needs { std.os.Libc } fails { errors.Error } {
     match root {
-        .Some(dir) => sys_posix.stat_file(dir, path)?.digest,
+        .Some(dir) => sys_posix.stat_file(dir, path)?,
         .None => .None,
     }
 }

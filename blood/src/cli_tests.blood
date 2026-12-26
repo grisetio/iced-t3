@@ -67,7 +67,7 @@ test "the command line reports each outcome with its exit code" {
         assert code_of(base, "apply @PROFILE@") == 7 && code_of(base, "diff @PROFILE@ --check") == 7
         put("$base/state/settings.json", "[]")?
         assert code_of(base, "apply @PROFILE@") == 5 && code_of(base, "diff @PROFILE@") == 5 && code_of(base, "diff @PROFILE@ --check") == 8
-        assert code_of(base, "apply --state-dir @BASE@/state --manifest @BASE@/missing.json") != 0
+        assert code_of(base, "apply --state-dir @BASE@/state --manifest @BASE@/missing.json") == 7
     }
 }
 

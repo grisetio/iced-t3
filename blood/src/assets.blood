@@ -57,11 +57,11 @@ pub fn load(themes: json.Value, must_exist: bool, rules: secrets.Rules) -> Vec<T
 
 pub fn check_theme(document: json.Value, id: str, where_: str, rules: secrets.Rules) fails { errors.Error } {
     selected_runtime.reject_secret(rules, ["themes", id.clone()], document, where_)?
-    shape.require(is_name(document, "name"), "$where_: missing theme name")?
+    shape.require(shape.is_name(document, "name"), "$where_: missing theme name")?
     let appearance: bool = json.get(document, "appearance") is .Some(found) && found is .Str(text) && (text == "light" || text == "dark")
     shape.require(appearance, "$where_: invalid appearance")?
     let colored: bool = json.get(document, "colors") is .Some(colors) && colors is .Object(roles) && !roles.is_empty()
-    shape.require(colored || (is_name(document, "canvas") && is_name(document, "accent")), "$where_: expected colors or canvas and accent")?
+    shape.require(colored || (shape.is_name(document, "canvas") && shape.is_name(document, "accent")), "$where_: expected colors or canvas and accent")?
 }
 
 pub fn Theme.css(theme: Theme) -> Option<json.Value> {
@@ -145,8 +145,6 @@ pub fn check_frontend(ops: Vec<operations.Op>, desktop: json.Value) needs { std.
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { process.follow(path) is .Some(_) }
 
 priv fn is_digest(text: str) -> bool { shape.is_hex(std.text.strip_prefix(text, "sha256:") ?? text.clone(), 64) }
-
-priv fn is_name(value: json.Value, key: str) -> bool { json.get(value, key) is .Some(found) && found is .Str(text) && !unicode.is_blank(text) }
 
 priv fn measure_background(spec: json.Value, where_: str, must_exist: bool) -> json.Value needs { std.sys.Fs } fails { errors.Error } {
     let .Some(background) = json.get(spec, "background") else { return spec.clone() }
