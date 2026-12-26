@@ -228,6 +228,24 @@ test "the dense default migration reconsiders tracked built-in values once" {
     }
 }
 
+test "the dense default migration leaves a tracked setting without a default alone" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-bare")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/client.json"
+        let bare: str = atomic("client", "nick", "\"ada\"", "")
+        put(file, r#"{"clock": "locale", "nick": "mine"}"#)?
+        assert run_with(base, Parts { operations: "${atomic("client", "clock", "\"24-hour\"", "")}, $bare" }, NOON)? == "clock:preserved-user-edit nick:preserved-user-edit"
+        let units: str = ledger_field(base, "units")
+        let dense: str = "${atomic("client", "clock", "\"24-hour\"", r#", "unsetForms": ["locale"]"#)}, $bare"
+        assert run_with(base, Parts { operations: dense, migrations: DENSE_MIGRATION }, NOON)? == "clock:migrated clock:applied nick:preserved-user-edit"
+        assert doc(file) == r#"{"clock":"24-hour","nick":"mine"}"#
+        let key: str = r#"["client",["nick"]]"#
+        assert json.has(json.parse(std.bytes.of_str(units), "units")?, key) && json.has(json.parse(std.bytes.of_str(ledger_field(base, "units")), "units")?, key)
+    }
+}
+
 test "the dense default migration completes on a fresh profile" {
     provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
         let tmp = std.r#test.TempDir.with_prefix("t3-fresh")?

@@ -5,6 +5,8 @@ Bump-time tool that reads `releases/upstream.json`, inspects the pinned `pingdot
 - `releases/upstream.facts.json`: structured catalog of T3 Code client settings, desktop settings, keybinding commands and grammar, theme constraints and CSS hooks, sidebar row layout constraints, provider driver defaults, and server-sync capability markers.
 - `releases/upstream.codec.mjs`: self-contained, zero-dependency, minified, comment-free ESM validator bundle runnable directly with `node releases/upstream.codec.mjs`.
 
+Each client setting in the facts file records its decoding default under `default`. An optional client setting without a decoding default omits `default` and sets `"hasDefault": false` instead. The extractor fails when a setting has no default and is not optional.
+
 ## Usage
 
 Install the bump-time dependencies (`effect` and `esbuild`) into a temporary directory or `tools/catalog-extractor/node_modules`:

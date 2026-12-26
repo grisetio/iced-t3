@@ -667,7 +667,11 @@ class ValidateArtifactTests(BumpTestCase):
                 "serverClientSettingsSync": False,
                 "pr58867Markers": ["clientSettingsUpdated", "SparseClientSettings"],
             },
-            "clientSettings": {"a": {"type": "boolean"}, "b": {"type": "boolean"}},
+            "clientSettings": {
+                "a": {"default": True, "type": "boolean"},
+                "b": {"default": None, "type": "string|null"},
+            },
+            "desktopSettings": {"c": {"default": False, "type": "boolean"}},
             "themes": {"cssHooks": ["a", "b"]},
         }
         documents = {bw.PIN: pin, bw.FACTS: facts} | {name: {"tag": tag} for name in bw.EXAMPLES}
@@ -724,6 +728,13 @@ class ValidateArtifactTests(BumpTestCase):
         code, log = self.validate(tag=pin["tag"])
         self.assertEqual(code, 0, log)
 
+    def test_new_setting_without_a_default_needs_no_hold(self) -> None:
+        settings = json.loads((self.artifact / bw.FACTS).read_text())["clientSettings"]
+        added = {"hasDefault": False, "type": "string"}
+        self.edit(bw.FACTS, clientSettings=settings | {"added": added})
+        code, log = self.validate(hold="false")
+        self.assertEqual((code, self.outputs()), (0, {"branch": bw.BUMP_BRANCH}), log)
+
     def test_unheld_capability_transition_or_degradation_is_rejected(self) -> None:
         cases = [
             (
@@ -746,6 +757,23 @@ class ValidateArtifactTests(BumpTestCase):
             ),
             ("clientSettings shrank", {"clientSettings": {}}),
             ("themes.cssHooks shrank", {"themes": {"cssHooks": []}}),
+            (
+                "clientSettings.a lost its default",
+                {
+                    "clientSettings": {
+                        "a": {"hasDefault": False, "type": "boolean"},
+                        "b": {"default": None, "type": "string|null"},
+                    }
+                },
+            ),
+            (
+                "clientSettings.b lost its default",
+                {"clientSettings": {"a": {"default": True, "type": "boolean"}, "b": None}},
+            ),
+            (
+                "desktopSettings.c lost its default",
+                {"desktopSettings": {"c": {"type": "boolean"}}},
+            ),
         ]
         for text, change in cases:
             with self.subTest(change=change):

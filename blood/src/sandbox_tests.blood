@@ -62,6 +62,7 @@ pub const FACTS: str = r##"{
     "favorites": {"default": [], "type": "array", "reach": "desktop-only", "shadowedBy": "serverSettings.favorites"},
     "fontSizeCode": {"default": 12, "type": "integer", "min": 8, "max": 32, "reach": "desktop-only"},
     "glass": {"default": {"tint": "none", "blur": 4}, "type": "object", "reach": "desktop-only"},
+    "nickname": {"hasDefault": false, "type": "string", "reach": "desktop-only"},
     "oldToggle": {"default": false, "type": "boolean", "reach": "desktop-only", "deprecated": true}
   },
   "desktopSettings": {

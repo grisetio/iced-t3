@@ -49,6 +49,38 @@ test "facts with a missing or malformed section are refused" {
     }
 }
 
+priv fn verdict(section: str, spec: str) -> str {
+    let root: json.Value = json.put(sandbox.parsed(sandbox.FACTS), [section.clone(), "probe"], 0, sandbox.parsed(spec))
+    try {
+        let _ = read(root, "facts")?
+        "ok"
+    } catch { errors.Error { detail, .. } => detail }
+}
+
+test "only a client setting marked without a default may omit it" {
+    for case in [
+        ("clientSettings", r#"{"hasDefault":false,"type":"string"}"#, "ok"),
+        ("clientSettings", r#"{"hasDefault":true,"default":"x","type":"string"}"#, "ok"),
+        ("clientSettings", r#"{"default":null,"type":"string|null"}"#, "ok"),
+        ("clientSettings", r#"{"type":"string"}"#, "facts.clientSettings.probe: missing field default"),
+        ("clientSettings", r#"{"hasDefault":true,"type":"string"}"#, "facts.clientSettings.probe: missing field default"),
+        ("clientSettings", r#"{"hasDefault":false,"default":"x","type":"string"}"#, "facts.clientSettings.probe: inconsistent hasDefault"),
+        ("clientSettings", r#"{"hasDefault":false,"default":null,"type":"string"}"#, "facts.clientSettings.probe: inconsistent hasDefault"),
+        ("clientSettings", r#"{"hasDefault":"no","type":"string"}"#, "facts.clientSettings.probe.hasDefault: expected a boolean"),
+        ("clientSettings", r#"{"hasDefault":false}"#, "facts.clientSettings.probe: missing field type"),
+        ("desktopSettings", r#"{"default":null,"type":"string|null"}"#, "ok"),
+        ("desktopSettings", r#"{"hasDefault":false,"type":"string"}"#, "facts.desktopSettings.probe: missing field default"),
+    ] { assert "${case.1} ${verdict(case.0, case.1)}" == "${case.1} ${case.2}" }
+}
+
+test "a setting without a default is still checked by type" {
+    let catalog: Facts = known()?
+    assert catalog.default_of("clientSettings", "nickname") is .None
+    for case in [(r#"{"nickname":"ada"}"#, ""), (r#"{"nickname":null}"#, "nickname: expected string"), (r#"{"nickname":1}"#, "nickname: expected string")] {
+        assert std.text.join(catalog.problems("clientSettings", sandbox.parsed(case.0)), "; ") == case.1
+    }
+}
+
 test "the runtime marker is found across a chunk boundary" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("t3-marker")?

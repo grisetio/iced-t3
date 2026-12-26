@@ -554,6 +554,13 @@ def required_hold_reasons(trusted: dict[str, Any], candidate: dict[str, Any]) ->
         if degraded(before, after):
             reasons.append(f"{section} shrank from {size_of(before)} to {size_of(after)}")
         if section in ("clientSettings", "desktopSettings"):
+            for key, spec_before in before.items():
+                if not isinstance(after, dict) or key not in after:
+                    continue
+                had_default = isinstance(spec_before, dict) and "default" in spec_before
+                has_default = isinstance(after[key], dict) and "default" in after[key]
+                if had_default and not has_default:
+                    reasons.append(f"{section}.{key} lost its default")
             continue
         for key, sub_before in before.items():
             sub_after = after.get(key) if isinstance(after, dict) else None
