@@ -209,7 +209,12 @@ test "check-hold holds a release whose sync capability or facts moved" {
         sandbox.install(base)?
         let now: str = sandbox.FACTS
         let synced: str = now.replace("Sync\": false", "Sync\": true")
+        let optional_default: str = now.replace("9.8.7", "9.9.0").replace(
+            "\"oldToggle\": {\"default\": false, \"type\": \"boolean\", \"reach\": \"desktop-only\", \"deprecated\": true}",
+            "\"oldToggle\": {\"default\": false, \"type\": \"boolean\", \"reach\": \"desktop-only\", \"deprecated\": true}, \"telemetryTierUpdatedAt\": {\"type\": \"string\", \"reach\": \"desktop-only\"}",
+        )
         assert hold(base, now, now.replace("9.8.7", "9.9.0"), "")? == "hold=false\nhold_reason=\n"
+        assert hold(base, now, optional_default, "")? == "hold=false\nhold_reason=\n"
         assert hold(base, now, now, " --t3-bin @BASE@/bin/t3")? == "hold=false\nhold_reason=\n"
         assert hold(base, now, synced, "")? == "hold=true\nhold_reason=serverClientSettingsSync changed from false to true (pingdotgg/t3code#58867)\n"
         assert hold(base, synced, now, "")?.contains("changed from true to false")

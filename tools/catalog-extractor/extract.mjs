@@ -1028,13 +1028,18 @@ async function main() {
       const field = mod.ClientSettingsSchema.fields[key];
       const described = describeClientFieldSchema(field);
       const entry = {
-        default: mod.DEFAULT_CLIENT_SETTINGS[key],
         ...described,
         reach:
           serverClientSettingsSync && !DESKTOP_ONLY_UI_CLIENT_KEYS.has(key)
             ? "desktop+web"
             : "desktop-only",
       };
+      if (
+        Object.hasOwn(mod.DEFAULT_CLIENT_SETTINGS, key) &&
+        mod.DEFAULT_CLIENT_SETTINGS[key] !== undefined
+      ) {
+        entry.default = mod.DEFAULT_CLIENT_SETTINGS[key];
+      }
       if (serverFieldNames.has(key)) {
         entry.shadowedBy = `serverSettings.${key}`;
       }
