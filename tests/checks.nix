@@ -555,7 +555,7 @@ in
           python3 - "${self}/releases/upstream.facts.json" "$standalone/dense-state/client-settings.json" <<'PY'
         import json, pathlib, sys
         facts = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-        dense = {k: v["default"] for k, v in facts["clientSettings"].items()}
+        dense = {k: v["default"] for k, v in facts["clientSettings"].items() if "default" in v}
         pathlib.Path(sys.argv[2]).write_text(json.dumps(dense, indent=2) + "\n", encoding="utf-8")
         PY
           "$ICED_T3_BIN" freeze --target client --format json --state-dir "$standalone/dense-state" > freeze-empty.json

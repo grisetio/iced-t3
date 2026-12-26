@@ -106,6 +106,19 @@ test "compile enriches a version 2 manifest" {
     }
 }
 
+test "a client setting without a default gets no unset forms" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-bare")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        sandbox.answer(base, [[]])?
+        let raw: str = sandbox.raw(base, 2, [sandbox.op("clientSettings", "nickname", "default", "atomic", "\"ada\"")], "")
+        assert compile_raw(base, raw, " --facts @BASE@/facts.json --codec @BASE@/codec.mjs")? == "ok"
+        assert compiled(base, "operations/0/expectedPersistedForms") == r#"["ada"]"# && compiled(base, "operations/0/unsetForms") == "absent"
+    }
+}
+
 test "a version 1 manifest keeps its version 1 shape" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("t3-v1")?
