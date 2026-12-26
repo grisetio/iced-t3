@@ -256,6 +256,11 @@ let
 
   themeDepHash = cfg: (h.findOp cfg.programs.t3.rawManifest [ "defaultTheme" ]).dependencyHash;
 
+  crossSystems = map (p: p.stdenv.hostPlatform.system) [
+    linuxPkgs
+    darwinPkgs
+  ];
+
   fullChecks =
     label: cfg:
     let
@@ -1120,6 +1125,74 @@ let
       && h.failingMessages disabled == [ ];
   };
 
+  hostOptionChecks =
+    let
+      managedServices.programs.t3 = {
+        enable = true;
+        desktop.enable = true;
+        server.enable = true;
+      };
+      linuxWithoutLaunchd = h.mkMinimalHome linuxPkgs [
+        { disabledModules = [ "launchd/default.nix" ]; }
+        managedServices
+      ];
+
+      homeStub =
+        { lib, ... }:
+        {
+          options = {
+            assertions = lib.mkOption {
+              type = lib.types.listOf lib.types.unspecified;
+              default = [ ];
+            };
+            home = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+          };
+        };
+      launchdStub =
+        { lib, ... }:
+        {
+          options.launchd.agents = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
+        };
+      mkStubHome =
+        evalPkgs: modules:
+        ((h.homeLib evalPkgs).evalModules {
+          modules = [
+            self.homeManagerModules.default
+            homeStub
+            {
+              _module.args.pkgs = evalPkgs;
+              home.homeDirectory = h.homeDirectory evalPkgs;
+            }
+          ]
+          ++ modules;
+        }).config;
+      darwinWithoutSystemd = mkStubHome darwinPkgs [
+        launchdStub
+        managedServices
+      ];
+      unsupportedSystem = mkStubHome nixpkgs.legacyPackages.riscv64-linux [ ];
+    in
+    {
+      "host options: linux evaluates without the launchd module" =
+        h.evaluates linuxWithoutLaunchd.programs.t3.enable
+        && !(linuxWithoutLaunchd ? launchd)
+        && h.failingMessages linuxWithoutLaunchd == [ ]
+        && linuxWithoutLaunchd.systemd.user.services ? t3
+        && linuxWithoutLaunchd.systemd.user.services ? iced-t3-desktop
+        && linuxWithoutLaunchd.systemd.user.paths ? iced-t3-desktop;
+      "host options: darwin evaluates without the systemd module" =
+        h.evaluates darwinWithoutSystemd.programs.t3.enable
+        && !(darwinWithoutSystemd ? systemd)
+        && h.failingMessages darwinWithoutSystemd == [ ]
+        && darwinWithoutSystemd.launchd.agents ? t3
+        && darwinWithoutSystemd.launchd.agents ? iced-t3-desktop;
+      "host options: reconcilerPackage defaults to null on unsupported systems" =
+        unsupportedSystem.programs.t3.reconcilerPackage == null;
+    };
+
   moduleMergeChecks =
     let
       roleWrappers = enabled [
@@ -1514,7 +1587,9 @@ in
 {
   checks =
     minimalChecks
-    // fullChecks "native" fullNative
+    // lib.optionalAttrs (!(builtins.elem pkgs.stdenv.hostPlatform.system crossSystems)) (
+      fullChecks "native" fullNative
+    )
     // fullChecks "linux" fullLinux
     // fullChecks "darwin" fullDarwin
     // serviceChecks
@@ -1523,6 +1598,7 @@ in
     // forkChecks
     // secretChecks
     // assertionChecks
+    // hostOptionChecks
     // moduleMergeChecks
     // v2Checks
     // cliChecks;

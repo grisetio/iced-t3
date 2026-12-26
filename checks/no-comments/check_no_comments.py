@@ -35,6 +35,7 @@ SKIP_DIRS = frozenset(
     {
         ".git",
         ".work",
+        ".blood",
         ".direnv",
         ".agents",
         "__pycache__",

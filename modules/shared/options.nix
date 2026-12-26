@@ -502,16 +502,12 @@ let
         let
           flags = lib.filterAttrs (n: _: builtins.elem n roleFlags) v;
         in
-        if isString v then
-          { selection = [ v ]; }
-        else if isList v then
+        if isString v || isList v then
           { selection = v; }
         else if v ? selection then
           flags
           // (
-            if isString v.selection then
-              { selection = [ v.selection ]; }
-            else if isAttrs v.selection && !(v.selection ? _type) then
+            if isAttrs v.selection && !(v.selection ? _type) then
               { rawSelection = v.selection; }
             else
               { inherit (v) selection; }
@@ -528,6 +524,38 @@ let
       roleSpecSubmodule;
 
   roleSlots = attrNames compilerLib.roleSettingKeys;
+
+  harnessSettingsOption =
+    {
+      name,
+      product ? name,
+      effortOption ? "effort",
+      effortDescription ? "Effort level.",
+    }:
+    mkOption {
+      type = types.nullOr (
+        types.submodule {
+          options = {
+            model = mkOption {
+              type = types.str;
+              description = "${name} model name.";
+            };
+            ${effortOption} = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = effortDescription;
+            };
+            extra = mkOption {
+              type = jsonObject;
+              default = { };
+              description = "Extra ${name} settings.";
+            };
+          };
+        }
+      );
+      default = null;
+      description = "Equivalent ${product} settings, exposed through `resolvedRoles`.";
+    };
 
   modelSubmodule = types.submodule {
     options = {
@@ -551,78 +579,16 @@ let
           };
         };
       };
-      claude = mkOption {
-        type = types.nullOr (
-          types.submodule {
-            options = {
-              model = mkOption {
-                type = types.str;
-                description = "Claude model name.";
-              };
-              effort = mkOption {
-                type = types.nullOr types.str;
-                default = null;
-                description = "Effort level.";
-              };
-              extra = mkOption {
-                type = jsonObject;
-                default = { };
-                description = "Extra Claude settings.";
-              };
-            };
-          }
-        );
-        default = null;
-        description = "Equivalent Claude Code settings, exposed through `resolvedRoles`.";
+      claude = harnessSettingsOption {
+        name = "Claude";
+        product = "Claude Code";
       };
-      codex = mkOption {
-        type = types.nullOr (
-          types.submodule {
-            options = {
-              model = mkOption {
-                type = types.str;
-                description = "Codex model name.";
-              };
-              reasoningEffort = mkOption {
-                type = types.nullOr types.str;
-                default = null;
-                description = "Reasoning effort.";
-              };
-              extra = mkOption {
-                type = jsonObject;
-                default = { };
-                description = "Extra Codex settings.";
-              };
-            };
-          }
-        );
-        default = null;
-        description = "Equivalent Codex settings, exposed through `resolvedRoles`.";
+      codex = harnessSettingsOption {
+        name = "Codex";
+        effortOption = "reasoningEffort";
+        effortDescription = "Reasoning effort.";
       };
-      agy = mkOption {
-        type = types.nullOr (
-          types.submodule {
-            options = {
-              model = mkOption {
-                type = types.str;
-                description = "Antigravity model name.";
-              };
-              effort = mkOption {
-                type = types.nullOr types.str;
-                default = null;
-                description = "Effort level.";
-              };
-              extra = mkOption {
-                type = jsonObject;
-                default = { };
-                description = "Extra Antigravity settings.";
-              };
-            };
-          }
-        );
-        default = null;
-        description = "Equivalent Antigravity settings, exposed through `resolvedRoles`.";
-      };
+      agy = harnessSettingsOption { name = "Antigravity"; };
     };
   };
 
