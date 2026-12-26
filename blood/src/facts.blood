@@ -19,8 +19,9 @@ pub fn read(move root: json.Value, where_: str) -> Facts fails { errors.Error } 
         if section != "clientSettings" && section != "desktopSettings" { continue }
         for entry in entries.view_of() {
             let at: str = "$where_.$section.${entry.key}"
-            let _ = shape.member(entry.value, "default", at)?
             let _ = shape.name(entry.value, "type", at)?
+            let optional: bool = shape.flag(entry.value, "optional", at, false)?
+            if !optional { let _ = shape.member(entry.value, "default", at)? }
         }
     }
     let themes: view json.Value = shape.member(root, "themes", where_)?

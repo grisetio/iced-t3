@@ -41,12 +41,23 @@ test "facts with a missing or malformed section are refused" {
         ("\"maxThemes\": 32", "\"maxThemes\": \"32\""),
         ("\"defaultDisabledDrivers\"", "\"others\""),
         ("{\"default\": true, \"type\": \"boolean\"}", "{\"type\": \"boolean\"}"),
+        ("{\"default\": true, \"type\": \"boolean\"}", "{\"optional\": false, \"type\": \"boolean\"}"),
+        ("{\"default\": true, \"type\": \"boolean\"}", "{\"optional\": \"yes\", \"type\": \"boolean\"}"),
     ] {
         let text: str = sandbox.FACTS.replace(case.0, case.1)
         assert text != sandbox.FACTS
         let refused: bool = (try read(sandbox.parsed(text), "facts")).err() is .Some(_)
         assert "${case.1} $refused" == "${case.1} true"
     }
+}
+
+test "facts accept an optional setting without a default" {
+    let text: str = sandbox.FACTS.replace(r#""oldToggle": {"#, r#""savedAt": {"optional": true, "type": "string", "reach": "desktop-only"}, "oldToggle": {"#)
+    assert text != sandbox.FACTS
+    let catalog: Facts = read(sandbox.parsed(text), "facts")?
+    assert catalog.problems("clientSettings", sandbox.parsed(r#"{"savedAt":"2026-01-02T03:04:05Z"}"#)).is_empty()
+    assert std.text.join(catalog.problems("clientSettings", sandbox.parsed(r#"{"savedAt":1}"#)), "; ") == "savedAt: expected string"
+    assert catalog.default_of("clientSettings", "savedAt") is .None
 }
 
 test "the runtime marker is found across a chunk boundary" {

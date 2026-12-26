@@ -244,6 +244,16 @@ function describeClientFieldSchema(field) {
   return { type: "unknown" };
 }
 
+function describeClientFieldDefault(key, field, defaults) {
+  if (Object.hasOwn(defaults, key) && defaults[key] !== undefined) {
+    return { default: defaults[key] };
+  }
+  if (field.ast?.context?.isOptional === true) {
+    return { optional: true };
+  }
+  throw new Error(`Client setting ${key} is not optional but has no value in DEFAULT_CLIENT_SETTINGS`);
+}
+
 function readText(filePath) {
   return fs.readFileSync(filePath, "utf8");
 }
@@ -1028,7 +1038,7 @@ async function main() {
       const field = mod.ClientSettingsSchema.fields[key];
       const described = describeClientFieldSchema(field);
       const entry = {
-        default: mod.DEFAULT_CLIENT_SETTINGS[key],
+        ...describeClientFieldDefault(key, field, mod.DEFAULT_CLIENT_SETTINGS),
         ...described,
         reach:
           serverClientSettingsSync && !DESKTOP_ONLY_UI_CLIENT_KEYS.has(key)
