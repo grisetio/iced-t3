@@ -32,6 +32,18 @@ test "facts accept known and dynamic commands with one chord" {
     ] { assert std.text.join(catalog.rule_problems(sandbox.parsed(case.0)), "; ") == case.1 }
 }
 
+test "facts accept settings without a default" {
+    let text: str = sandbox.FACTS.replace(
+        "\"oldToggle\": {\"default\": false, \"type\": \"boolean\", \"reach\": \"desktop-only\", \"deprecated\": true}",
+        "\"oldToggle\": {\"default\": false, \"type\": \"boolean\", \"reach\": \"desktop-only\", \"deprecated\": true}, \"telemetryTierUpdatedAt\": {\"type\": \"string\", \"reach\": \"desktop-only\"}",
+    )
+    assert text != sandbox.FACTS
+    let catalog: Facts = read(sandbox.parsed(text), "facts")?
+    assert catalog.default_of("clientSettings", "telemetryTierUpdatedAt") is .None
+    assert catalog.problems("clientSettings", sandbox.parsed(r#"{"telemetryTierUpdatedAt":"2026-12-26T00:00:00.000Z"}"#)).is_empty()
+    assert std.text.join(catalog.problems("clientSettings", sandbox.parsed(r#"{"telemetryTierUpdatedAt":null}"#)), "; ") == "telemetryTierUpdatedAt: expected string"
+}
+
 test "facts with a missing or malformed section are refused" {
     for case in [
         ("\"schemaVersion\": 1", "\"schemaVersion\": 2"),
@@ -40,7 +52,7 @@ test "facts with a missing or malformed section are refused" {
         ("\"reservedIds\": [\"light\", \"nord\"]", "\"reservedIds\": 1"),
         ("\"maxThemes\": 32", "\"maxThemes\": \"32\""),
         ("\"defaultDisabledDrivers\"", "\"others\""),
-        ("{\"default\": true, \"type\": \"boolean\"}", "{\"type\": \"boolean\"}"),
+        ("{\"default\": true, \"type\": \"boolean\"}", "{\"default\": true}"),
     ] {
         let text: str = sandbox.FACTS.replace(case.0, case.1)
         assert text != sandbox.FACTS
