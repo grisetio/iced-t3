@@ -201,6 +201,28 @@ priv fn hold(base: str, before: str, after: str, more: str) -> str needs {
     outcome.out
 }
 
+test "check-hold accepts a new setting without a default but not a lost one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-defaults")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let now: str = sandbox.FACTS
+        let bare: str = "\"nickname\": {\"hasDefault\": false, \"type\": \"string\", \"reach\": \"desktop-only\"},"
+        let older: str = now.replace(bare, "")
+        assert older != now
+        assert hold(base, older, now, "")? == "hold=false\nhold_reason=\n"
+        assert hold(base, now, now, "")? == "hold=false\nhold_reason=\n"
+        assert hold(base, now, older, "")? == "hold=false\nhold_reason=\n"
+        assert hold(base, now, now.replace("\"hasDefault\": false", "\"default\": \"x\""), "")? == "hold=false\nhold_reason=\n"
+        let lost: str = now.replace("\"default\": 12", "\"hasDefault\": false")
+        assert lost != now
+        assert hold(base, now, lost, "")? == "hold=true\nhold_reason=clientSettings.fontSizeCode lost its default\n"
+        let desktop: str = now.replace("\"autoUpdate\": {\"default\": true", "\"autoUpdate\": {\"hasDefault\": false")
+        assert desktop != now
+        assert hold(base, now, desktop, "")?.contains("hold=true\nhold_reason=the candidate facts are unusable")
+    }
+}
+
 test "check-hold holds a release whose sync capability or facts moved" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("t3-hold")?

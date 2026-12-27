@@ -959,6 +959,7 @@ async function main() {
     await esbuild.build({
       stdin: {
         contents: `
+          export { isOptional as isOptionalAst } from "effect/SchemaAST";
           export { ClientSettingsSchema, DEFAULT_CLIENT_SETTINGS, ServerSettings } from "@t3tools/contracts/settings";
           export { DesktopServerExposureModeSchema, DesktopUpdateChannelSchema } from "@t3tools/contracts/ipc";
           export {
@@ -1027,8 +1028,14 @@ async function main() {
     for (const key of Object.keys(mod.ClientSettingsSchema.fields).sort()) {
       const field = mod.ClientSettingsSchema.fields[key];
       const described = describeClientFieldSchema(field);
+      const hasDefault =
+        Object.hasOwn(mod.DEFAULT_CLIENT_SETTINGS, key) &&
+        mod.DEFAULT_CLIENT_SETTINGS[key] !== undefined;
+      if (!hasDefault && !mod.isOptionalAst(field.ast)) {
+        throw new Error(`Client setting ${key} is not optional and has no default`);
+      }
       const entry = {
-        default: mod.DEFAULT_CLIENT_SETTINGS[key],
+        ...(hasDefault ? { default: mod.DEFAULT_CLIENT_SETTINGS[key] } : { hasDefault: false }),
         ...described,
         reach:
           serverClientSettingsSync && !DESKTOP_ONLY_UI_CLIENT_KEYS.has(key)

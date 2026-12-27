@@ -19,7 +19,11 @@ pub fn read(move root: json.Value, where_: str) -> Facts fails { errors.Error } 
         if section != "clientSettings" && section != "desktopSettings" { continue }
         for entry in entries.view_of() {
             let at: str = "$where_.$section.${entry.key}"
-            let _ = shape.member(entry.value, "default", at)?
+            if section == "desktopSettings" || shape.flag(entry.value, "hasDefault", at, true)? {
+                let _ = shape.member(entry.value, "default", at)?
+            } else {
+                shape.require(!json.has(entry.value, "default"), "$at: inconsistent hasDefault")?
+            }
             let _ = shape.name(entry.value, "type", at)?
         }
     }

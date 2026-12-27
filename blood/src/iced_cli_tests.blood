@@ -149,6 +149,25 @@ test "freezing an untouched dense Desktop profile emits nothing" {
     }
 }
 
+test "a client setting without a default is listed, frozen when set and type checked" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-nodefault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        prepare(base)?
+        let row: json.Value = setting(sandbox.parsed(ask(base, "settings --target client --json")?.out), "nickname")
+        assert sandbox.at(row, "hasDefault") == "false" && sandbox.at(row, "default") == "absent" && sandbox.at(row, "type") == "\"string\""
+        let flags: str = "freeze --target client --include-defaults --format json"
+        assert json.canonical(unit(sandbox.parsed(ask(base, flags)?.out), "unmanaged", "nickname")) == "null"
+        sandbox.put("$base/state/client-settings.json", r#"{"diffLayout":"split","favorites":["a","b"],"nickname":"ada"}"#)?
+        assert sandbox.at(unit(sandbox.parsed(ask(base, flags)?.out), "unmanaged", "nickname"), "value") == "\"ada\""
+        assert ask(base, "check --client @BASE@/state/client-settings.json")?.code == 0
+        sandbox.put("$base/state/client-settings.json", r#"{"nickname":null}"#)?
+        let refused: reconcile_cli.Outcome = ask(base, "check --client @BASE@/state/client-settings.json")?
+        assert refused.code != 0 && sandbox.mention(refused.out, "nickname: expected string") == "nickname: expected string"
+    }
+}
+
 test "freeze captures edits, withholds secrets and drops bookkeeping" {
     provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
         let tmp = std.r#test.TempDir.with_prefix("t3-freeze")?

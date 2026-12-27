@@ -351,8 +351,14 @@ priv fn differences(base: facts.Facts, candidate: facts.Facts) -> Vec<str> {
         if !(section.value is .Object(_)) || section.key == "capabilities" { continue }
         let next: json.Value = candidate.section(section.key)
         if degraded(section.value, next) { out.push("${section.key} shrank from ${size_of(section.value)} to ${size_of(next)} entries") }
-        if section.key == "clientSettings" || section.key == "desktopSettings" { continue }
         let .Object(members) = section.value else { continue }
+        if section.key == "clientSettings" || section.key == "desktopSettings" {
+            for member in members {
+                let .Some(found) = json.get(next, member.key) else { continue }
+                if json.has(member.value, "default") && !json.has(found, "default") { out.push("${section.key}.${member.key} lost its default") }
+            }
+            continue
+        }
         for member in members {
             let found: json.Value = if json.get(next, member.key) is .Some(value) { value.to_owned() } else { .Null }
             if degraded(member.value, found) { out.push("${section.key}.${member.key} shrank from ${size_of(member.value)} to ${size_of(found)} entries") }
