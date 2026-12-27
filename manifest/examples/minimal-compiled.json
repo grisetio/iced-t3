@@ -6,7 +6,7 @@
     },
     "agentFeedback.mode": {
       "hasDefault": true,
-      "value": "off"
+      "value": "on-request"
     },
     "autoResumeLimitedThreads": {
       "hasDefault": true,
@@ -142,6 +142,10 @@
     "defaultThreadEnvMode": {
       "hasDefault": false
     },
+    "deleteOldToolCalls": {
+      "hasDefault": true,
+      "value": false
+    },
     "deviceHosts": {
       "hasDefault": true,
       "value": []
@@ -159,6 +163,10 @@
       "value": []
     },
     "dismissedMcpSignIns": {
+      "hasDefault": true,
+      "value": []
+    },
+    "eagerMcpServers": {
       "hasDefault": true,
       "value": []
     },
@@ -232,10 +240,6 @@
     "keepAwakeWhileAgentsWork": {
       "hasDefault": true,
       "value": true
-    },
-    "mcpGatewayEnabled": {
-      "hasDefault": true,
-      "value": false
     },
     "mcpServers": {
       "hasDefault": true,
@@ -324,10 +328,6 @@
     "simlockDeviceHosts": {
       "hasDefault": true,
       "value": []
-    },
-    "simlockDeviceHostsEnabled": {
-      "hasDefault": true,
-      "value": false
     },
     "snoozeLimitedThreads": {
       "hasDefault": true,
@@ -541,7 +541,7 @@
       "value": "t3"
     }
   ],
-  "runtimeVersion": "0.1.17",
+  "runtimeVersion": "0.1.18",
   "schemaVersion": 1,
   "targets": {
     "serverSettings": {

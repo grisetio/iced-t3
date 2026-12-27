@@ -1,26 +1,26 @@
 {
   "platforms": {
     "aarch64-darwin": {
-      "asset": "t3-0.1.17-darwin-arm64.tar.gz",
-      "hash": "sha256-YC/V53UV4w8EyfGwi34upvShzYoytPN10NZp3QMPjOw=",
-      "sha256": "602fd5e77515e30f04c9f1b08b7e2ea6f4a1cd8a32b4f375d0d669dd030f8cec",
-      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/t3-0.1.17-darwin-arm64.tar.gz"
+      "asset": "t3-0.1.18-darwin-arm64.tar.gz",
+      "hash": "sha256-h/hNL8zm3cO62jNzuzL6whaJIxCmt+iJH28svkCQ8m0=",
+      "sha256": "87f84d2fcce6ddc3bada3373bb32fac216892310a6b7e8891f6f2cbe4090f26d",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.18/t3-0.1.18-darwin-arm64.tar.gz"
     },
     "aarch64-linux": {
-      "asset": "t3-0.1.17-linux-arm64.tar.gz",
-      "hash": "sha256-FuPyLcrQoyY9jIkIlhqwhafM38vGmr2UAPJip97w+TE=",
-      "sha256": "16e3f22dcad0a3263d8c8908961ab085a7ccdfcbc69abd9400f262a7def0f931",
-      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/t3-0.1.17-linux-arm64.tar.gz"
+      "asset": "t3-0.1.18-linux-arm64.tar.gz",
+      "hash": "sha256-LKcEN/o+WrAdsMn5eo1KjpzV93SBVSKBZTbxum7Qm7U=",
+      "sha256": "2ca70437fa3e5ab01db0c9f97a8d4a8e9cd5f774815522816536f1ba6ed09bb5",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.18/t3-0.1.18-linux-arm64.tar.gz"
     },
     "x86_64-linux": {
-      "asset": "t3-0.1.17-linux-x64.tar.gz",
-      "hash": "sha256-v09ftCfMxE2YD2eIQlL+vI809ZAqwHc0wcrCsrM/My4=",
-      "sha256": "bf4f5fb427ccc44d980f67884252febc8f34f5902ac07734c1cac2b2b33f332e",
-      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/t3-0.1.17-linux-x64.tar.gz"
+      "asset": "t3-0.1.18-linux-x64.tar.gz",
+      "hash": "sha256-8OEXyh/ZMZphYdtDL5nbf1HvJtWeHv213TAB6rl/dbI=",
+      "sha256": "f0e117ca1fd9319a6161db432f99db7f51ef26d59e1efdb5dd3001eab97f75b2",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.18/t3-0.1.18-linux-x64.tar.gz"
     }
   },
-  "publishedAt": "2026-12-19T03:06:50Z",
+  "publishedAt": "2026-12-26T00:39:33Z",
   "repo": "pingdotgg/t3code",
-  "tag": "v0.1.17",
-  "version": "0.1.17"
+  "tag": "v0.1.18",
+  "version": "0.1.18"
 }
