@@ -144,6 +144,8 @@ pub fn texts(values: Vec<str>) -> Value {
     .List(items)
 }
 
+pub fn optional_text(value: Option<str>) -> Value { if value is .Some(found) { text(found) } else { .Null } }
+
 pub fn shown(root: Value, key: str) -> str {
     let .Some(value) = get(root, key) else { return "None" }
     if value is .Str(found) { unicode.quoted(found) } else { canonical(value) }

@@ -398,13 +398,7 @@ let
           }
         else
           null;
-      retire =
-        if e.retire != null then
-          e.retire
-        else if e.mode == "seedOnce" then
-          "none"
-        else
-          "removeEntryIfOwned";
+      retire = if e.retire != null then e.retire else defaultRetire "recordEntry" e.mode;
       assertions = [
         (check (
           !(e.transport != null && (stdioShorthand || httpShorthand))

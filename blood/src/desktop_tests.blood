@@ -1,11 +1,10 @@
 namespace runner
 
-const LOCK_GONE: str = "gone"
 const SERVER_ONLY: str = r#"{"server": {"relativePath": "settings.json", "format": "json-object", "permissions": "0600"}}"#
 
 priv fn hold(base: str, holder: str) needs { std.os.Libc } fails { std.os.Errno } {
     release(base)?
-    if holder != LOCK_GONE { std.os.symlink(holder, "$base/Lock")? }
+    std.os.symlink(holder, "$base/Lock")?
 }
 
 priv fn release(base: str) needs { std.os.Libc } fails { std.os.Errno } {
@@ -70,7 +69,7 @@ test "owned desktop units survive edits, retirement and a restart while deferred
         let changed: str = atomic("client", "a", "3", "")
         assert run_with(base, Parts { operations: changed.clone() }, NOON)? == "b:deferred a:deferred pending-exit"
         assert doc(file) == r#"{"a":1,"b":2}"#
-        assert ledger_field(base, "units").replace(r#","unsetForms":[]"#, "") == owned || ledger_field(base, "units") == owned
+        assert ledger_field(base, "units") == owned
         put(file, r#"{"a": 1, "b": 9}"#)?
         release(base)?
         assert run_with(base, Parts { operations: changed }, NOON)? == "b:preserved-user-edit a:applied"

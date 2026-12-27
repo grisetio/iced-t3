@@ -17,7 +17,7 @@ Manage T3 Code declaratively through Nix (`programs.t3.*`, or `services.t3.*` on
 - `iced-t3 adopt (--operation-id <id> ... | --all) [--server-owner-db <path>] [--verbose]`: Apply Nix declarations back onto disk over diverged UI edits. `--all` resets diverged `default` units and never overwrites `seedOnce`. Exits `8` with retry guidance if a selected override is deferred while T3 Desktop is running or blocked by pending recovery.
 - `nix run .#t3-bump -- [--repo OWNER/NAME] [--tag TAG] [--output PATH] [--github-token-env VAR] [--check] [--verify-downloads]` (or `nix run --inputs-from . iced-t3#t3-bump -- ...` from a downstream flake): Pin a T3 Code release from GitHub in `releases/upstream.json` or a custom path. Home Manager does not install `t3-bump` on `PATH`.
 
-Global options (`--state-dir`, `--manifest`, `--introspection`, `--reconciler`, `--server-owner-db`) work before or after any `iced-t3` subcommand. Compatibility wrappers `iced-t3-diff` and `iced-t3-adopt` invoke the same `diff` and `adopt` actions.
+Global options (`--state-dir`, `--manifest`, `--introspection`, `--facts`, `--secret-rules`, `--reconciler`, `--server-owner-db`) work before or after any `iced-t3` command listed above. The maintenance commands `reconcile`, `oracle`, `bump`, and `bump-ci` take their own flags after the command name (see `iced-t3 <command> --help`). Compatibility wrappers `iced-t3-diff` and `iced-t3-adopt` invoke the same `diff` and `adopt` actions.
 
 Keep `freeze` and `adopt` distinct: `freeze` captures live edits from disk into Nix, while `adopt` overwrites diverged edits on disk with what Nix declares.
 

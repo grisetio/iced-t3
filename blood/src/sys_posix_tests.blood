@@ -95,8 +95,7 @@ test "staged writes are private, exclusive and replace atomically" {
         replace_file(root, "x/y/.stage", "x/y/file", 0o640)?
         assert mode_of("$base/x/y/file")? == 0o640
         assert std.sys.Fs.read_text("$base/x/y/file")? == "hello"
-        let state: FileState = stat_file(root, "x/y/file")?
-        assert state.exists && state.digest is .Some(d) && d == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        assert stat_file(root, "x/y/file")? == .Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
         assert std.text.join(list_names(root, "x/y")?, ",") == "file"
         assert list_names(root, "none")?.is_empty()
         unlink_file(root, "x/y/file", false)?

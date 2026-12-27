@@ -1,8 +1,6 @@
 namespace freeze
 
 const SERVER: str = "serverSettings"
-const DESKTOP: str = "desktopSettings"
-const CLIENT: str = "clientSettings"
 const KEYBINDINGS: str = "keybindings"
 const THEMES: str = "themes"
 const PROVIDERS: str = "providerInstances"
@@ -121,8 +119,8 @@ pub fn collect(request: Request) -> Result needs { std.sys.Fs, std.os.Libc, sys_
         if op.target == KEYBINDINGS && result.rules_op is .None { result.rules_op = .Some(op.clone()) }
     }
     let root: Option<std.os.DirFd> = sys_posix.open_state_dir(request.state_dir, false)?
-    defer close(move root)
-    let held: Option<view std.os.DirFd> = view_of(root)
+    defer sys_posix.close_dir(move root)
+    let held: Option<view std.os.DirFd> = sys_posix.view_dir(root)
     let events: Vec<Seen> = if held is .Some(_) { observe(request, ops)? } else { [] }
     let record_roots: Vec<str> = [name.clone() for name in RECORD_ROOTS]
     for op in ops {
@@ -168,20 +166,6 @@ pub fn order_of(target: str) -> u64 {
         if TARGETS[i].1 == target { return i }
     }
     TARGETS.len()
-}
-
-priv fn close(move root: Option<std.os.DirFd>) needs { std.os.Libc } {
-    match move root {
-        .Some(dir) => std.os.DirFd.close_quiet(move dir),
-        .None => {}
-    }
-}
-
-priv fn view_of(root: Option<std.os.DirFd>) -> Option<view std.os.DirFd> from { root } {
-    match root {
-        .Some(dir) => .Some(dir),
-        .None => .None,
-    }
 }
 
 priv fn bump(mut result: Result, name: str) {
@@ -324,12 +308,6 @@ priv fn Scope.is_default(scope: Scope, path: Vec<str>, value: json.Value) -> boo
     default_at(scope.defaults, path) is .Some(default) && json.equal(json.normalized(value), json.normalized(default))
 }
 
-priv fn below(path: Vec<str>, key: str) -> Vec<str> {
-    let out: Vec<str> = path.clone()
-    out.push(key.clone())
-    out
-}
-
 priv fn sorted_keys(value: Option<json.Value>, more: Vec<str>) -> Vec<str> {
     let keys: Vec<str> = more.clone()
     if value is .Some(found) && found is .Object(entries) {
@@ -370,7 +348,7 @@ priv fn walk(scope: Scope, path: Vec<str>, live: Option<json.Value>, mut result:
     }
     let owned: Vec<str> = scope.children_of(path)
     if !owned.is_empty() {
-        for key in sorted_keys(live, owned) { walk(scope, below(path, key), child_of(live, key), mut result) }
+        for key in sorted_keys(live, owned) { walk(scope, shape.child_path(path, key), child_of(live, key), mut result) }
         return
     }
     if live is .Some(value) { split_natural(scope, path, value, mut result) }
@@ -381,7 +359,7 @@ priv fn split_natural(scope: Scope, path: Vec<str>, value: json.Value, mut resul
         false
     } else if path.len() == 1 && scope.record_roots.contains(path[0]) && value is .Object(entries) && !entries.is_empty() {
         for key in sorted_keys(.Some(value.clone()), []) {
-            if json.get(value, key) is .Some(child) { freeze_free(scope, below(path, key), child, .Value, .None, mut result) }
+            if json.get(value, key) is .Some(child) { freeze_free(scope, shape.child_path(path, key), child, .Value, .None, mut result) }
         }
         return
     } else {
@@ -392,7 +370,7 @@ priv fn split_natural(scope: Scope, path: Vec<str>, value: json.Value, mut resul
         return
     }
     for key in sorted_keys(.Some(value.clone()), []) {
-        if json.get(value, key) is .Some(child) { split_natural(scope, below(path, key), child, mut result) }
+        if json.get(value, key) is .Some(child) { split_natural(scope, shape.child_path(path, key), child, mut result) }
     }
 }
 
@@ -559,7 +537,7 @@ priv fn freeze_themes(request: Request, root: Option<view std.os.DirFd>, events:
     let extensions: Vec<str> = if request.catalog is .Some(catalog) { catalog.names(THEMES, "backgroundExtensions") } else { ["webp", "png", "jpg", "jpeg"] }
     let place: str = inputs.file_of(request.found, THEMES)
     let export: Option<std.os.DirFd> = if request.output_dir is .Some(path) { sys_posix.open_state_dir(path, true)? } else { .None }
-    defer close(move export)
+    defer sys_posix.close_dir(move export)
     for file in theme_files.list(dir, place, extensions)? {
         if file.document is .None {
             bump(mut result, "unsupported-theme")
@@ -583,7 +561,7 @@ priv fn freeze_themes(request: Request, root: Option<view std.os.DirFd>, events:
         if (declared && status is .Unmanaged) || (status is .Managed && !request.include_managed) { continue }
         let .Some(document) = file.document else { continue }
         let image: Option<str> = if file.images.is_empty() { .None } else { .Some(file.images[0].clone()) }
-        if view_of(export) is .Some(target) {
+        if sys_posix.view_dir(export) is .Some(target) {
             export_file(target, "${file.id}.json", file.data)?
             if image is .Some(extension) {
                 let path: str = "$place/${file.id}.$extension"

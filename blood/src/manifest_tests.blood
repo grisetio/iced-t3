@@ -93,7 +93,11 @@ test "malformed v2 manifests are refused with the offending place" {
         (r#""value": 24, "expected"#, r#""value": 25, "expected"#, "declared value"),
         (r#""unsetForms": ["locale"]"#, r#""unsetForms": [{"__iced_t3_absent__": true}]"#, "unsetForms"),
         (r#""unsetForms": ["locale"]"#, r#""unsetForms": "locale""#, "unsetForms"),
-        (r#""value": [2, 2.0]"#, r#""value": [2, 2]"#, ""),
+        (
+            r#""value": [2, 2.0], "expectedPersistedForms": [[2, 2.0]]"#,
+            r#""value": [2, 2], "expectedPersistedForms": [[2, 2]]"#,
+            "duplicate set member",
+        ),
         (r#""path": ["store", "b", "c"]"#, r#""path": ["store", "b", "d"]"#, "leafUnits"),
         (r#""id": "look""#, r#""id": "theme""#, "duplicate operation id"),
         (r#""path": ["tags"]"#, r#""path": ["store"]"#, "overlapping"),

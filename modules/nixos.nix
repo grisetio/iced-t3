@@ -114,8 +114,9 @@ in
     runtimePackage =
       option types.package packages.t3-runtime
         "Package containing the T3 server executable.";
-    reconcilerPackage = option (types.nullOr types.package) (packages.t3-reconcile or null
-    ) "Package containing t3-reconcile.";
+    reconcilerPackage =
+      option (types.nullOr types.package) packages.t3-reconcile
+        "Package containing t3-reconcile.";
     compiledManifest =
       option (types.nullOr types.package) null
         "Validated manifest to reconcile before starting T3.";

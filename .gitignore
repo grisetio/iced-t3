@@ -1,6 +1,7 @@
 .work/
 .blood/
 .direnv/
+node_modules/
 result
 result-*
 __pycache__/

@@ -143,7 +143,7 @@ priv fn fetch(repo: str, tag: Option<str>, token: Option<str>) -> Release needs 
 
 priv fn read_release(document: json.Value) -> Release fails { errors.Error } {
     let shown: str = json.shown(document, "tag_name")
-    let tag: str = text_of(document, "tag_name") ?? ""
+    let tag: str = freeze.text_of(document, "tag_name") ?? ""
     if tag == "" { fail errors.general("release has no usable tag_name: $shown") }
     let .Some(version) = version_of(tag) else { fail errors.general("cannot derive a version from tag_name $shown") }
     if json.get(document, "draft") is .Some(draft) && !(draft is .Null) && !(draft is .Bool(flag) && !flag) { fail errors.general("release $shown is a draft") }
@@ -154,11 +154,11 @@ priv fn read_release(document: json.Value) -> Release fails { errors.Error } {
     let missing: Vec<str> = []
     for i in 0..SYSTEMS.len() {
         let name: str = "t3-$version-${SUFFIXES[i]}.tar.gz"
-        let matching: Vec<json.Value> = [item.clone() for item in listed if text_of(item, "name") is .Some(label) && label == name]
+        let matching: Vec<json.Value> = [item.clone() for item in listed if freeze.text_of(item, "name") is .Some(label) && label == name]
         if matching.is_empty() { missing.push("${SYSTEMS[i]} ($name)") } else { chosen.push(matching[matching.len() - 1].clone()) }
     }
     if !missing.is_empty() { fail errors.general("release $shown is missing required platform assets: ${std.text.join(missing, ", ")}") }
-    let published: Option<str> = text_of(document, "published_at")
+    let published: Option<str> = freeze.text_of(document, "published_at")
     if published is .Some(moment) && moment.is_empty() { published = .None }
     let assets: Vec<Asset> = []
     for i in 0..chosen.len() { assets.push(read_asset(chosen[i], SYSTEMS[i])?) }
@@ -166,8 +166,8 @@ priv fn read_release(document: json.Value) -> Release fails { errors.Error } {
 }
 
 priv fn read_asset(document: json.Value, system: str) -> Asset fails { errors.Error } {
-    let name: str = text_of(document, "name") ?? ""
-    let url: str = text_of(document, "browser_download_url") ?? ""
+    let name: str = freeze.text_of(document, "name") ?? ""
+    let url: str = freeze.text_of(document, "browser_download_url") ?? ""
     if !url.starts_with("https://") {
         fail errors.general("asset $name: missing or non-HTTPS browser_download_url ${json.shown(document, "browser_download_url")}")
     }
@@ -176,7 +176,7 @@ priv fn read_asset(document: json.Value, system: str) -> Asset fails { errors.Er
     }
     let digest: Option<str> = .None
     if json.get(document, "digest") is .Some(found) && !(found is .Null) {
-        let text: str = text_of(document, "digest") ?? ""
+        let text: str = freeze.text_of(document, "digest") ?? ""
         let hex: str = std.text.strip_prefix(text, "sha256:") ?? ""
         if !shape.is_hex(hex, 64) { fail errors.general("asset $name: malformed digest ${json.shown(document, "digest")} (expected 'sha256:<64 hex>')") }
         digest = .Some(hex)
@@ -184,8 +184,6 @@ priv fn read_asset(document: json.Value, system: str) -> Asset fails { errors.Er
     let size: Option<i64> = if json.get(document, "size") is .Some(found) && found is .Int(count) { .Some(count) } else { .None }
     Asset { system: system.clone(), name, url, digest, size }
 }
-
-priv fn text_of(document: json.Value, key: str) -> Option<str> { if json.get(document, key) is .Some(found) && found is .Str(text) { .Some(text.clone()) } else { .None } }
 
 priv fn pin_of(release: Release, repo: str, verify: bool) -> json.Value needs {
     std.sys.Env,

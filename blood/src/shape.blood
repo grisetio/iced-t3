@@ -32,6 +32,8 @@ pub fn name(value: json.Value, key: str, where_: str) -> str fails { errors.Erro
     found
 }
 
+pub fn is_name(value: json.Value, key: str) -> bool { json.get(value, key) is .Some(found) && found is .Str(text) && !unicode.is_blank(text) }
+
 pub fn list(value: json.Value, key: str, where_: str) -> view Vec<json.Value> from { value } fails { errors.Error } {
     let .List(found) = member(value, key, where_)? else { fail errors.validation("$where_.$key: expected an array") }
     found
@@ -149,6 +151,12 @@ pub fn digest(value: str, where_: str) -> str fails { errors.Error } {
 }
 
 pub fn path_key(target: str, path: Vec<str>) -> str { json.canonical(.List([json.text(target), json.texts(path)])) }
+
+pub fn child_path(path: Vec<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = path.clone()
+    out.push(key.clone())
+    out
+}
 
 pub fn is_prefix(a: Vec<str>, b: Vec<str>) -> bool {
     if a.len() > b.len() { return false }

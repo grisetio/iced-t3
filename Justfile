@@ -62,7 +62,7 @@ blood-check *args:
 
 [doc("Run Blood soundness, style, and dead-code lints")]
 blood-lint *args:
-    cd blood && blood lint "$@"
+    cd blood && blood lint --dead --entry iced_t3.main "$@"
 
 [doc("Run native Blood unit tests")]
 blood-test *args:
@@ -131,7 +131,7 @@ test *args:
     python3 -m unittest tests/test_bump_workflow.py
     python3 checks/no-comments/test_no_comments.py
 
-[doc("Run lint, Blood tests, and codec differential check (use --verbose for details)")]
+[doc("Run lint and tests, then check that the codec bundle reports its version (use --verbose for details)")]
 fast *args:
     #!/usr/bin/env bash
     set -euo pipefail

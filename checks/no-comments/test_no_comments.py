@@ -579,6 +579,16 @@ class TestExemptionsAndWalk(unittest.TestCase):
             self.assertEqual(checked, 2)
             self.assertEqual([h.path for h in hits], ["result-dir/real.py"])
 
+    def test_blood_build_directories_are_skipped_but_blood_sources_are_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, ".blood/store/std.blood", "// bad\n")
+            write(root, "blood/.blood/build/run.sh", "# bad\n")
+            write(root, "blood/src/main.blood", "// bad\n")
+            checked, hits = cnc.check_files(root=root, explicit_paths=[])
+            self.assertEqual(checked, 1)
+            self.assertEqual([h.path for h in hits], ["blood/src/main.blood"])
+
     def test_shell_files_without_shebangs(self) -> None:
         names = (".envrc", "profile.bash", "profile.zsh")
         with tempfile.TemporaryDirectory() as tmp:

@@ -146,8 +146,6 @@ priv fn own(mut owners: Vec<Owner>, op: operations.Op) {
     owners.push(Owner { name: op.path[1].clone(), ops: [op.clone()] })
 }
 
-priv fn is_name(value: json.Value, key: str) -> bool { json.get(value, key) is .Some(found) && found is .Str(text) && !unicode.is_blank(text) }
-
 priv fn is_flag(value: json.Value, key: str) -> bool { !(json.get(value, key) is .Some(found)) || found is .Bool(_) }
 
 priv fn is_text(value: json.Value, key: str) -> bool { !(json.get(value, key) is .Some(found)) || found is .Str(_) }
@@ -157,7 +155,7 @@ priv fn is_text_list(value: json.Value) -> bool { value is .List(items) && std.s
 priv fn check_instance(name: str, instance: json.Value, label: str) fails { errors.Error } {
     let where_: str = "$label: $PROVIDERS.$name"
     shape.require(!unicode.is_blank(name) && instance is .Object(_), "$where_: expected a named instance object")?
-    shape.require(is_name(instance, "driver"), "$where_: explicit non-empty driver required")?
+    shape.require(shape.is_name(instance, "driver"), "$where_: explicit non-empty driver required")?
     shape.require(is_flag(instance, "enabled"), "$where_.enabled: expected boolean")?
     shape.require(is_text(instance, "displayName"), "$where_.displayName: expected string")?
     if json.get(instance, "environment") is .Some(environment) {
@@ -166,7 +164,7 @@ priv fn check_instance(name: str, instance: json.Value, label: str) fails { erro
             let at: str = "$where_.environment[$i]"
             operations.fields(variables[i], at, ["name", "value"], ["sensitive"])?
             shape.require(
-                is_name(variables[i], "name") && is_text(variables[i], "value") && is_flag(variables[i], "sensitive"),
+                shape.is_name(variables[i], "name") && is_text(variables[i], "value") && is_flag(variables[i], "sensitive"),
                 "$at: invalid environment entry",
             )?
         }
@@ -338,7 +336,7 @@ pub fn check_selections(op: operations.Op, providers: json.Value, generators: js
         shape.require(op.strategy == "atomic", "$where_: ModelSelection requires atomic strategy")?
         if selection.value is .Null { continue }
         operations.fields(selection.value, where_, ["instanceId", "model"], ["options"])?
-        shape.require(is_name(selection.value, "instanceId") && is_name(selection.value, "model"), "$where_: expected non-empty instanceId and model")?
+        shape.require(shape.is_name(selection.value, "instanceId") && shape.is_name(selection.value, "model"), "$where_: expected non-empty instanceId and model")?
         let name: str = shape.text(selection.value, "instanceId", where_)?
         check_options(selection.value, where_)?
         let generates: bool = selection.path[selection.path.len() - 1] != PROVIDER_ONLY_SELECTION
@@ -363,7 +361,7 @@ priv fn check_options(selection: json.Value, where_: str) fails { errors.Error }
     for option in options {
         operations.fields(option, where_, ["id", "value"], [])?
         let scalar: bool = json.get(option, "value") is .Some(value) && !(value is .Null) && !(value is .List(_)) && !(value is .Object(_))
-        shape.require(is_name(option, "id") && scalar, "$where_: invalid model option id or value")?
+        shape.require(shape.is_name(option, "id") && scalar, "$where_: invalid model option id or value")?
         let id: str = shape.text(option, "id", where_)?
         shape.require(!seen.contains(id), "$where_: duplicate option id")?
         seen.push(id)

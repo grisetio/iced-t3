@@ -62,7 +62,7 @@ jobs:
 
       - name: Install Nix
         if: steps.probe.outputs.needs_bump == 'true'
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f
 
       - name: Bump upstream release pin and verify downloads
         id: bump

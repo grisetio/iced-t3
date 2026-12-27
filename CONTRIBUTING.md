@@ -11,7 +11,7 @@ just check
 ```
 
 - `just fmt` formats all Nix files.
-- `just fast` runs `just lint` (formatting check, zero-comments check, `deadnix`, `statix`, `actionlint` with `shellcheck`, and `zizmor`) followed by a concise `just test`.
+- `just fast` runs `just lint` (formatting check, zero-comments check, `deadnix`, `statix`, `actionlint` with `shellcheck`, `zizmor`, `blood check`, and `blood lint`), then a concise `just test`, then `node releases/upstream.codec.mjs version` to check that the codec bundle reports its version.
 - `just check` runs `nix flake check`.
 - Validation recipes (`fmt-check`, `no-comments`, `workflow-lint`, `lint`, `test`, `fast`, and `check`) accept `--verbose` (or `-v`) for detailed output.
 

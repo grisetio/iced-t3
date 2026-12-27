@@ -1,6 +1,5 @@
 namespace sandbox
 
-pub const RUNTIME: str = "9.8.7"
 const T3: str = r##"#!/bin/sh
 [ "$NO_COLOR" = 1 ] && [ -d "$HOME" ] && [ -d "$XDG_CONFIG_HOME" ] && [ -d "$XDG_DATA_HOME" ] && [ -z "$PRIVATE" ] || exit 9
 body=

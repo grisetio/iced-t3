@@ -77,7 +77,7 @@ pub fn Journal.paths(journal: Journal) -> Vec<str> {
     paths
 }
 
-pub fn has_journal(root: std.os.DirFd) -> bool needs { std.os.Libc } fails { errors.Error } { sys_posix.stat_file(root, JOURNAL)?.exists }
+pub fn has_journal(root: std.os.DirFd) -> bool needs { std.os.Libc } fails { errors.Error } { sys_posix.stat_file(root, JOURNAL)? is .Some(_) }
 
 pub fn load_journal(root: std.os.DirFd, reserved: Vec<str>) -> Option<Journal> needs { std.os.Libc } fails { errors.Error } {
     let .Some(data) = sys_posix.read_file(root, JOURNAL)? else { return .None }
@@ -322,7 +322,7 @@ priv fn check_ledger(root: std.os.DirFd, path: str, digest: str) needs { std.os.
 }
 
 priv fn holds(root: std.os.DirFd, path: str, digest: Option<str>) -> bool needs { std.os.Libc } fails { errors.Error } {
-    sys_posix.stat_file(root, path)?.digest == digest
+    sys_posix.stat_file(root, path)? == digest
 }
 
 priv fn is_pending_write(root: std.os.DirFd, entry: Entry, recovery: bool) -> bool needs { std.os.Libc } fails { errors.Error } {

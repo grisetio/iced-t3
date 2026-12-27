@@ -29,7 +29,7 @@ pub fn encode(request: freeze.Request, result: freeze.Result) -> json.Value {
     let skipped: Vec<json.Entry> = [json.field(tally.name, .Int(tally.count.to_i64())) for tally in result.skipped]
     let entries: Vec<json.Entry> = [
         json.field("stateDir", json.text(request.state_dir)),
-        json.field("runtimeVersion", optional(request.found.runtime)),
+        json.field("runtimeVersion", json.optional_text(request.found.runtime)),
         json.field("targets", json.texts(request.targets)),
         json.field("mode", json.text(request.mode)),
         json.field("includeManaged", .Bool(request.include_managed)),
@@ -105,8 +105,6 @@ pub fn render(request: freeze.Request, result: freeze.Result) -> str fails { err
 }
 
 priv fn clone_groups(groups: Vec<nix_format.Group>) -> Vec<nix_format.Group> { [group.clone() for group in groups] }
-
-priv fn optional(text: Option<str>) -> json.Value { if text is .Some(found) { json.text(found) } else { .Null } }
 
 priv fn tallies(result: freeze.Result) -> str { std.text.join(["${tally.name}=${tally.count}" for tally in result.skipped], ", ") }
 
