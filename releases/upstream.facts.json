@@ -235,6 +235,15 @@
       "shadowedBy": "serverSettings.favorites",
       "type": "array"
     },
+    "fileLinkOpenTarget": {
+      "default": "dialog",
+      "enum": [
+        "dialog",
+        "panel"
+      ],
+      "reach": "desktop-only",
+      "type": "enum"
+    },
     "followUpBehavior": {
       "default": "steer",
       "enum": [
@@ -314,6 +323,11 @@
       "reach": "desktop-only",
       "type": "integer"
     },
+    "hostRequestNotificationsEnabled": {
+      "default": true,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
     "htmlPreviewWidth": {
       "default": "chat",
       "enum": [
@@ -325,6 +339,11 @@
       "type": "enum"
     },
     "inAppNotificationsEnabled": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
+    },
+    "keepRunningInTray": {
       "default": false,
       "reach": "desktop-only",
       "type": "boolean"
@@ -364,6 +383,11 @@
       ],
       "reach": "desktop-only",
       "type": "enum"
+    },
+    "notificationsOnlyWhenNeeded": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
     },
     "onboardingCompletedAt": {
       "default": null,
@@ -606,6 +630,23 @@
       "default": false,
       "reach": "desktop-only",
       "type": "boolean"
+    },
+    "telemetryTier": {
+      "default": "minimal",
+      "enum": [
+        "off",
+        "minimal",
+        "full"
+      ],
+      "reach": "desktop-only",
+      "shadowedBy": "serverSettings.telemetryTier",
+      "type": "enum"
+    },
+    "telemetryTierUpdatedAt": {
+      "hasDefault": false,
+      "reach": "desktop-only",
+      "shadowedBy": "serverSettings.telemetryTierUpdatedAt",
+      "type": "string"
     },
     "threadDetailsItems": {
       "default": {},
@@ -915,6 +956,7 @@
       "antigravity",
       "cursor",
       "fx",
+      "githubCopilot",
       "kiro",
       "muse",
       "opencode",
@@ -925,7 +967,7 @@
       "codex"
     ]
   },
-  "runtimeVersion": "0.1.17",
+  "runtimeVersion": "0.1.18",
   "schemaVersion": 1,
   "sidebarRowLayout": {
     "cannotHide": [
@@ -1005,9 +1047,9 @@
       "keep"
     ]
   },
-  "sourceCommit": "7d83e0cad934e53da313b1e4e410695d9706669d",
+  "sourceCommit": "54edf6af83e72fefa86c2977afdd762b9075101c",
   "sourceRepo": "pingdotgg/t3code",
-  "sourceTag": "v0.1.17",
+  "sourceTag": "v0.1.18",
   "themes": {
     "backgroundExtensions": [
       "webp",
