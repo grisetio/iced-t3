@@ -302,6 +302,7 @@ in
       && standaloneService.EnvironmentFile == "/run/secrets/t3.env"
       && builtins.elem "T3CODE_HOME=/var/lib/t3" standaloneService.Environment
       && builtins.elem "T3_LOG_LEVEL=info" standaloneService.Environment
+      && !(builtins.any (lib.hasPrefix "OPENSSL_CONF=") standaloneService.Environment)
       && h.hasAll standaloneService.ExecStart [
         "/bin/t3-reconcile exec --state-dir /var/lib/t3/userdata --manifest ${builtins.storeDir}/"
         "--server-owner-db /var/lib/t3/owner.db"

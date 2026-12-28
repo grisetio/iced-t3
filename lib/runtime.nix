@@ -413,7 +413,7 @@ let
         runHook preInstallCheck
 
         tmpdir="$(mktemp -d)"
-        version_output="$(env -i HOME="$tmpdir" PATH="/usr/bin:/bin" "$out/bin/t3" --version)"
+        version_output="$(env -i HOME="$tmpdir" OPENSSL_CONF=/dev/null PATH="/usr/bin:/bin" "$out/bin/t3" --version)"
         echo "t3 --version: $version_output"
         case "$version_output" in
           *${lib.escapeShellArg finalAttrs.version}*) ;;

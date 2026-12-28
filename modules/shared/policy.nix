@@ -84,6 +84,7 @@ let
           XDG_CONFIG_HOME="$scratch/config" \
           XDG_DATA_HOME="$scratch/data" \
           NO_COLOR=1 \
+          OPENSSL_CONF=/dev/null \
           PATH=/usr/bin:/bin \
           "$t3Binary" policy check "$policySrc" >/dev/null; then
           echo "iced-t3: t3 policy check rejected the managed policy (see the error above)" >&2

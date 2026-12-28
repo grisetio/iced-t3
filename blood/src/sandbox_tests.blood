@@ -1,7 +1,7 @@
 namespace sandbox
 
 const T3: str = r##"#!/bin/sh
-[ "$NO_COLOR" = 1 ] && [ -d "$HOME" ] && [ -d "$XDG_CONFIG_HOME" ] && [ -d "$XDG_DATA_HOME" ] && [ -z "$PRIVATE" ] || exit 9
+[ "$NO_COLOR" = 1 ] && [ "$OPENSSL_CONF" = /dev/null ] && [ -d "$HOME" ] && [ -d "$XDG_CONFIG_HOME" ] && [ -d "$XDG_DATA_HOME" ] && [ -z "$PRIVATE" ] || exit 9
 body=
 case "$1 $2" in
   "--version ") echo "t3 v9.8.7" ;;

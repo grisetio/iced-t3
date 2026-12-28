@@ -640,6 +640,7 @@ let
       && linuxService.EnvironmentFile == "/run/secrets/t3.env"
       && builtins.elem "T3CODE_HOME=${linuxBaseDir}" linuxService.Environment
       && builtins.elem "T3_LOG_LEVEL=info" linuxService.Environment
+      && !(builtins.any (lib.hasPrefix "OPENSSL_CONF=") linuxService.Environment)
       && fullLinux.systemd.user.services.t3.Install.WantedBy == [ "default.target" ];
     "linux: no launchd agent" = !(fullLinux.launchd.agents ? t3);
     "darwin: launchd agent" =
@@ -655,6 +656,7 @@ let
       && darwinAgent.EnvironmentVariables.T3CODE_HOME == darwinBaseDir
       && darwinAgent.EnvironmentVariables.HOME == "/Users/alice"
       && darwinAgent.EnvironmentVariables.T3_LOG_LEVEL == "info"
+      && !(darwinAgent.EnvironmentVariables ? OPENSSL_CONF)
       && !(darwinAgent ? EnvironmentFile);
     "darwin: no systemd user service" = !(fullDarwin.systemd.user.services ? t3);
   }

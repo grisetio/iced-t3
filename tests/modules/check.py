@@ -52,6 +52,7 @@ def run_t3_policy_check(path):
                 f"XDG_CONFIG_HOME={scratch}/config",
                 f"XDG_DATA_HOME={scratch}/data",
                 "NO_COLOR=1",
+                "OPENSSL_CONF=/dev/null",
                 "PATH=/usr/bin:/bin",
                 plan["t3Bin"],
                 "policy",
@@ -259,6 +260,7 @@ for needle in [
 ]:
     check(f"full: wrapper contains {needle.strip()!r}", needle in wrapper, wrapper)
 check("full: wrapper is executable", os.access(full_plan["wrapper"], os.X_OK))
+check("full: wrapper does not set OPENSSL_CONF", "OPENSSL_CONF" not in wrapper, wrapper)
 for command in ["diff", "adopt"]:
     text = Path(full_plan[command]).read_text(encoding="utf-8")
     check(
