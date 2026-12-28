@@ -30,7 +30,7 @@ test "introspect reports every default of the selected runtime" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base: str = tmp.path()
         sandbox.install(base)?
-        let shown: reconcile_cli.Outcome = ask(base, "introspect --t3-bin @BASE@/bin/t3 --facts @BASE@/facts.json --codec @BASE@/codec.mjs", [])?
+        let shown: reconcile_cli.Outcome = ask(base, "introspect --t3-bin @BASE@/bin/t3 --facts @BASE@/facts.json --codec @BASE@/codec.mjs", [("OPENSSL_CONF", "/System/Library/OpenSSL/openssl.cnf")])?
         assert shown.code == 0 && shown.err == ""
         let document: json.Value = sandbox.parsed(shown.out)
         assert sandbox.at(document, "schemaVersion") == "1" && sandbox.at(document, "runtimeVersion") == "\"9.8.7\""

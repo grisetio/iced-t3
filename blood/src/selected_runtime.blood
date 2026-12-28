@@ -17,7 +17,7 @@ pub fn run(binary: str, args: Vec<str>, input: Option<str>) -> process.Finished 
     let .Some(program) = process.find_program(binary) else { fail errors.general("cannot find an executable T3 runtime at $binary") }
     let root: str = process.scratch_dir()?
     defer process.discard_dir(root)
-    let env: Vec<str> = ["NO_COLOR=1", "PATH=/usr/bin:/bin"]
+    let env: Vec<str> = ["NO_COLOR=1", "OPENSSL_CONF=/dev/null", "PATH=/usr/bin:/bin"]
     for (name, dir) in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data")] {
         std.sys.Fs.create_dir_mode("$root/$dir", 0o700) catch { std.sys.IoError { .. } => fail errors.general("cannot create a scratch directory") }
         env.push("$name=$root/$dir")

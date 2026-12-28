@@ -27,6 +27,7 @@ let
     }:
     pkgs.runCommand "iced-t3-introspection.json"
       {
+        OPENSSL_CONF = "/dev/null";
         t3Binary = runtimeLib.resolveT3Binary runtime;
       }
       ''
@@ -53,6 +54,7 @@ let
     assert assertNoManifestSecrets manifest;
     pkgs.runCommand "iced-t3-${if compile then "manifest" else "validation"}.json"
       {
+        OPENSSL_CONF = "/dev/null";
         featureReport =
           if requiredFeatures == [ ] then
             null
