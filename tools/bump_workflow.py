@@ -49,6 +49,10 @@ PLATFORMS = {
 }
 
 TAG_RE = re.compile(r"[vV]?[0-9A-Za-z][0-9A-Za-z.+_-]*")
+SEMVER_RE = re.compile(
+    r"[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 REPOSITORY_RE = re.compile(r"[0-9A-Za-z_-][0-9A-Za-z._-]*/[0-9A-Za-z_-][0-9A-Za-z._-]*")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -347,6 +351,38 @@ def read_release(document: dict[str, Any], tag: str) -> tuple[Release, list[str]
     return Release(tag, published if isinstance(published, str) else "", ready), pending
 
 
+def parse_semver(tag: object) -> tuple[tuple[int, int, int], tuple[str, ...] | None] | None:
+    if not isinstance(tag, str):
+        return None
+    match = SEMVER_RE.fullmatch(tag)
+    if match is None:
+        return None
+    core = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    prerelease = tuple(match.group(4).split(".")) if match.group(4) is not None else None
+    return core, prerelease
+
+
+def is_older_semver(candidate: object, current: object) -> bool:
+    left = parse_semver(candidate)
+    right = parse_semver(current)
+    if left is None or right is None:
+        return False
+    if left[0] != right[0]:
+        return left[0] < right[0]
+    left_pre, right_pre = left[1], right[1]
+    if left_pre is None or right_pre is None:
+        return left_pre is not None and right_pre is None
+    for a, b in zip(left_pre, right_pre):
+        if a == b:
+            continue
+        if a.isdigit() and b.isdigit():
+            return int(a) < int(b)
+        if a.isdigit() != b.isdigit():
+            return a.isdigit()
+        return a < b
+    return len(left_pre) < len(right_pre)
+
+
 def pin_matches(pin: dict[str, Any], release: Release) -> bool:
     if pin.get("tag") != release.tag or (pin.get("publishedAt") or "") != release.published:
         return False
@@ -416,6 +452,9 @@ def plan(api: GitHub, args: argparse.Namespace) -> dict[str, str]:
         return {"needs_bump": "false"}
     if pin_matches(local, release):
         say(f"{BASE} already pins {release.tag}")
+        return {"needs_bump": "false"}
+    if not args.input_tag and is_older_semver(release.tag, local.get("tag")):
+        say(f"{BASE} pins newer release {local.get('tag')} than latest {release.tag}")
         return {"needs_bump": "false"}
 
     if held is not None:

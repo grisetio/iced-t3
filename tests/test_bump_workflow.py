@@ -332,6 +332,17 @@ class ProbeTests(BumpTestCase):
         self.github.refs = {"main": MAIN_SHA, bw.BUMP_BRANCH: OTHER_SHA}
         self.assert_fails("without an open pull request")
 
+    def test_newer_prerelease_pin_skips_older_latest_and_upgrades_to_stable(self) -> None:
+        nightly = "v0.1.19-nightly.20261230.7045"
+        self.pin.write_text(json.dumps(make_pin(nightly)))
+        self.github.latest = "v0.1.18"
+        self.github.releases["v0.1.18"] = make_release("v0.1.18")
+        self.assert_skips("pins newer release")
+        self.assert_bumps(tag="v0.1.18", event="workflow_dispatch", input_tag="v0.1.18")
+        self.github.latest = "v0.1.19"
+        self.github.releases["v0.1.19"] = make_release("v0.1.19")
+        self.assert_bumps(tag="v0.1.19")
+
     def test_input_tag_selects_the_release(self) -> None:
         self.github.releases["v2.0.0+a.1"] = make_release("v2.0.0+a.1")
         self.assert_bumps(tag="v2.0.0+a.1", event="workflow_dispatch", input_tag="v2.0.0+a.1")
