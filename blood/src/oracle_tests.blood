@@ -167,7 +167,12 @@ test "the oracle explains why it refuses a manifest" {
             (sandbox.op(server, "nope", "default", "atomic", "1"), "source=programs.t3.settings.default.nope: setting root 'nope' is not present in t3 policy settings for runtime 9.8.7"),
             (sandbox.op(server, "locale", "enforce", "atomic", "\"refused\""), "[locale] source=programs.t3.settings.enforce.locale (policy locale): ManagedPolicyFileError: \"refused\" is not allowed\n"),
             (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"enabled":true}"#), "providerInstances.work: explicit non-empty driver required"),
-            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"codex","config":{"autoCompactWindow":5}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"codex","config":{"autoCompactWindow":5}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string or an integer string in 100000..1000000 without leading zeros"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"claudeAgent","config":{"autoCompactWindow":300000}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string or an integer string in 100000..1000000 without leading zeros"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"claudeAgent","config":{"autoCompactWindow":null}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string or an integer string in 100000..1000000 without leading zeros"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"claudeAgent","config":{"autoCompactWindow":"0300000"}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string or an integer string in 100000..1000000 without leading zeros"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"claudeAgent","config":{"autoCompactWindow":"99999"}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string or an integer string in 100000..1000000 without leading zeros"),
+            (sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"claudeAgent","config":{"autoCompactWindow":"1000001"}}"#), "providerInstances.work.config.autoCompactWindow: expected an empty string or an integer string in 100000..1000000 without leading zeros"),
             (sandbox.op(server, "defaultModelSelection", "default", "atomic", selection), "undeclared instanceId work"),
             (sandbox.op(server, "defaultModelSelection", "default", "leaves", selection), "ModelSelection requires atomic strategy"),
             ("${sandbox.op(server, "defaultModelSelection", "default", "atomic", selection)},${sandbox.op(server, "providerInstances/work", "default", "recordEntry", r#"{"driver":"cursor"}"#)}", "disabled instanceId work (driver 'cursor' requires explicit enabled=true if not enabled by default)"),
@@ -188,6 +193,10 @@ test "the oracle explains why it refuses a manifest" {
         assert compile_raw(base, "[]", "")?.contains("manifest: expected an object")
         assert compile_raw(base, sandbox.raw(base, 3, [], ""), "")?.contains("unsupported manifest schemaVersion (expected 1 or 2)")
         assert compile_raw(base, sandbox.raw(base, 2, [], "").replace("\"migrations\":[]", "\"extra\":1"), "")?.contains("extra")
+        for valid in ["", "100000", "300000", "1000000"] {
+            let op: str = sandbox.op(server, "providerInstances/work", "default", "recordEntry", "{\"driver\":\"claudeAgent\",\"config\":{\"autoCompactWindow\":\"$valid\"}}")
+            assert compile_raw(base, sandbox.raw(base, 2, [op], ""), "")? == "ok"
+        }
     }
 }
 

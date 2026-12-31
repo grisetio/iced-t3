@@ -187,7 +187,7 @@ priv fn check_config(config: json.Value, where_: str) fails { errors.Error } {
             "enabled" => shape.require(entry.value is .Bool(_), "$at: expected boolean")?,
             "autoCompactWindow" => shape.require(
                 is_compact_window(entry.value),
-                "$at: expected an empty string, an integer in $MIN_WINDOW..$MAX_WINDOW (as a digit string without leading zeros or number), or null",
+                "$at: expected an empty string or an integer string in $MIN_WINDOW..$MAX_WINDOW without leading zeros",
             )?,
             _ => {}
         }
@@ -195,20 +195,14 @@ priv fn check_config(config: json.Value, where_: str) fails { errors.Error } {
 }
 
 priv fn is_compact_window(value: json.Value) -> bool {
-    match value {
-        .Null => true,
-        .Int(number) => number >= MIN_WINDOW && number <= MAX_WINDOW,
-        .Str(text) => {
-            if text == "" { return true }
-            if text.starts_with("0") || !std.slice.all(std.bytes.of_str(text), { c => std.text.is_ascii_digit(c) }) { return false }
-            let number: i64 = std.num.parse_i64(text) catch {
-                std.Malformed { .. } => return false,
-                std.Overflow { .. } => return false,
-            }
-            number >= MIN_WINDOW && number <= MAX_WINDOW
-        }
-        _ => false,
+    let .Str(text) = value else { return false }
+    if text == "" { return true }
+    if text.starts_with("0") || !std.slice.all(std.bytes.of_str(text), { c => std.text.is_ascii_digit(c) }) { return false }
+    let number: i64 = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
     }
+    number >= MIN_WINDOW && number <= MAX_WINDOW
 }
 
 priv fn is_http_url(url: str) -> bool {
