@@ -1,26 +1,26 @@
 {
   "platforms": {
     "aarch64-darwin": {
-      "asset": "t3-0.1.18-darwin-arm64.tar.gz",
-      "hash": "sha256-h/hNL8zm3cO62jNzuzL6whaJIxCmt+iJH28svkCQ8m0=",
-      "sha256": "87f84d2fcce6ddc3bada3373bb32fac216892310a6b7e8891f6f2cbe4090f26d",
-      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.18/t3-0.1.18-darwin-arm64.tar.gz"
+      "asset": "t3-0.1.19-nightly.20261230.7045-darwin-arm64.tar.gz",
+      "hash": "sha256-yPWRuk/gX8VwH05RvB4lvKZPJOLimnCRhIV1yO8KjVE=",
+      "sha256": "c8f591ba4fe05fc5701f4e51bc1e25bca64f24e2e29a7091848575c8ef0a8d51",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.19-nightly.20261230.7045/t3-0.1.19-nightly.20261230.7045-darwin-arm64.tar.gz"
     },
     "aarch64-linux": {
-      "asset": "t3-0.1.18-linux-arm64.tar.gz",
-      "hash": "sha256-LKcEN/o+WrAdsMn5eo1KjpzV93SBVSKBZTbxum7Qm7U=",
-      "sha256": "2ca70437fa3e5ab01db0c9f97a8d4a8e9cd5f774815522816536f1ba6ed09bb5",
-      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.18/t3-0.1.18-linux-arm64.tar.gz"
+      "asset": "t3-0.1.19-nightly.20261230.7045-linux-arm64.tar.gz",
+      "hash": "sha256-Z/uMOHwU/g9L1P18U8aD1sTKRKOBxJCaQsM2cGXOmnU=",
+      "sha256": "67fb8c387c14fe0f4bd4fd7c53c683d6c4ca44a381c4909a42c3367065ce9a75",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.19-nightly.20261230.7045/t3-0.1.19-nightly.20261230.7045-linux-arm64.tar.gz"
     },
     "x86_64-linux": {
-      "asset": "t3-0.1.18-linux-x64.tar.gz",
-      "hash": "sha256-8OEXyh/ZMZphYdtDL5nbf1HvJtWeHv213TAB6rl/dbI=",
-      "sha256": "f0e117ca1fd9319a6161db432f99db7f51ef26d59e1efdb5dd3001eab97f75b2",
-      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.18/t3-0.1.18-linux-x64.tar.gz"
+      "asset": "t3-0.1.19-nightly.20261230.7045-linux-x64.tar.gz",
+      "hash": "sha256-DVOqNe7AEj278Khz9MamoHd5UfeUSn/i8BcRc/ed/zE=",
+      "sha256": "0d53aa35eec0123dbbf0a873f4c6a6a0777951f7944a7fe2f0171173f79dff31",
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.19-nightly.20261230.7045/t3-0.1.19-nightly.20261230.7045-linux-x64.tar.gz"
     }
   },
-  "publishedAt": "2026-12-26T00:39:33Z",
+  "publishedAt": "2026-12-30T21:19:38Z",
   "repo": "pingdotgg/t3code",
-  "tag": "v0.1.18",
-  "version": "0.1.18"
+  "tag": "v0.1.19-nightly.20261230.7045",
+  "version": "0.1.19-nightly.20261230.7045"
 }
