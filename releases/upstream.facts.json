@@ -244,11 +244,6 @@
       "reach": "desktop-only",
       "type": "enum"
     },
-    "foldBackgroundUpdates": {
-      "default": false,
-      "reach": "desktop-only",
-      "type": "boolean"
-    },
     "followUpBehavior": {
       "default": "steer",
       "enum": [
@@ -327,11 +322,6 @@
       "min": 40,
       "reach": "desktop-only",
       "type": "integer"
-    },
-    "hiddenSettingsUnlocked": {
-      "default": false,
-      "reach": "desktop-only",
-      "type": "boolean"
     },
     "hostRequestNotificationsEnabled": {
       "default": true,
@@ -534,6 +524,11 @@
       "default": "",
       "reach": "desktop-only",
       "type": "string"
+    },
+    "sidebarThreadGroupTint": {
+      "default": false,
+      "reach": "desktop-only",
+      "type": "boolean"
     },
     "sidebarThreadSortOrder": {
       "default": "updated_at",
@@ -972,7 +967,7 @@
       "codex"
     ]
   },
-  "runtimeVersion": "0.1.19-nightly.20261230.7045",
+  "runtimeVersion": "0.1.18",
   "schemaVersion": 1,
   "sidebarRowLayout": {
     "cannotHide": [
@@ -1052,9 +1047,9 @@
       "keep"
     ]
   },
-  "sourceCommit": "f32ac987e9b550beeab647b0427ac2a6af244adf",
+  "sourceCommit": "54edf6af83e72fefa86c2977afdd762b9075101c",
   "sourceRepo": "pingdotgg/t3code",
-  "sourceTag": "v0.1.19-nightly.20261230.7045",
+  "sourceTag": "v0.1.18",
   "themes": {
     "backgroundExtensions": [
       "webp",

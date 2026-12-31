@@ -541,7 +541,7 @@
       "value": "t3"
     }
   ],
-  "runtimeVersion": "0.1.19-nightly.20261230.7045",
+  "runtimeVersion": "0.1.18",
   "schemaVersion": 1,
   "targets": {
     "serverSettings": {
