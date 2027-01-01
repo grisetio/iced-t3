@@ -320,3 +320,68 @@ test "the dense default migration leaves settings seeded by this tool alone" {
         assert doc(file) == r#"{"clock":"locale"}"#
     }
 }
+
+const NULL_PREFERENCES: str = r#""server": [["providerModelPreferences"]]"#
+
+priv fn preference(mode: str, value: str, forms: str) -> str {
+    let text: str = r#"{"id": "p", "target": "server", "path": ["providerModelPreferences", "work"], "mode": "@MODE@", "strategy": "recordEntry", "value": @VALUE@, "expectedPersistedForms": [@FORMS@], "retire": "removeEntryIfOwned"}"#
+    text.replace("@MODE@", mode).replace("@VALUE@", value).replace("@FORMS@", forms)
+}
+
+priv fn declared(mode: str, value: str) -> Parts { Parts { operations: preference(mode, value, value), nullable: NULL_PREFERENCES } }
+
+priv fn saved(value: str) -> str { value.replace(r#""modelOrder""#, r#""hiddenOptionValues":{},"modelOrder""#) }
+
+priv fn omitting(value: str) -> Parts { Parts { operations: preference("default", value, "$value, ${saved(value)}") } }
+
+priv fn hiding(values: str) -> str { "{\"hiddenModels\":[],\"hiddenOptionValues\":$values,\"modelOrder\":[\"m\"]}" }
+
+test "a record entry with hidden option values is applied, updated, preserved, enforced and retired" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-hidden")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        let low: str = hiding(r#"{"m":{"effort":["low"]}}"#)
+        let high: str = hiding(r#"{"m":{"effort":["low","high"]}}"#)
+        let mine: str = hiding(r#"{"m":{"effort":["medium"]}}"#)
+        put(file, r#"{"providerModelPreferences": null}"#)?
+        assert run_with(base, declared("default", low), NOON)? == "providerModelPreferences.work:applied"
+        assert doc(file) == "{\"providerModelPreferences\":{\"work\":$low}}"
+        assert run_with(base, declared("default", high), NOON)? == "providerModelPreferences.work:applied"
+        assert doc(file) == "{\"providerModelPreferences\":{\"work\":$high}}"
+        put(file, "{\"providerModelPreferences\":{\"other\":$low,\"work\":$mine}}")?
+        assert run_with(base, declared("default", low), NOON)? == "providerModelPreferences.work:preserved-user-edit clean"
+        assert run_with(base, declared("enforce", low), NOON)? == "providerModelPreferences.work:applied"
+        assert doc(file) == "{\"providerModelPreferences\":{\"other\":$low,\"work\":$low}}"
+        assert run_with(base, declared("default", low), NOON)? == "providerModelPreferences.work:unchanged"
+        assert run_with(base, Parts { nullable: NULL_PREFERENCES }, NOON)? == "providerModelPreferences.work:retired"
+        assert doc(file) == "{\"providerModelPreferences\":{\"other\":$low}}"
+        assert run_with(base, declared("default", low), NOON)? == "providerModelPreferences.work:applied"
+        put(file, "{\"providerModelPreferences\":{\"work\":$mine}}")?
+        assert run_with(base, Parts { nullable: NULL_PREFERENCES }, NOON)? == "providerModelPreferences.work:preserved-user-edit"
+        assert doc(file) == "{\"providerModelPreferences\":{\"work\":$mine}}"
+    }
+}
+
+test "an entry T3 saved with empty hidden option values still counts as managed" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-decoded")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        let file: str = "$base/state/settings.json"
+        let old: str = r#"{"hiddenModels":["a"],"modelOrder":[]}"#
+        let new: str = r#"{"hiddenModels":["b"],"modelOrder":[]}"#
+        put(file, "{\"providerModelPreferences\":{\"work\":${saved(old)}}}")?
+        assert run_with(base, Parts { operations: preference("default", old, old) }, NOON)? == "providerModelPreferences.work:preserved-user-edit"
+        std.os.unlink("$base/state/${ledger.FILE}")?
+        assert run_with(base, omitting(old), NOON)? == "providerModelPreferences.work:unchanged"
+        assert doc(file) == "{\"providerModelPreferences\":{\"work\":${saved(old)}}}"
+        assert run_with(base, omitting(new), NOON)? == "providerModelPreferences.work:applied"
+        assert doc(file) == "{\"providerModelPreferences\":{\"work\":$new}}"
+        put(file, "{\"providerModelPreferences\":{\"work\":${saved(new)}}}")?
+        assert run_with(base, omitting(new), NOON)? == "providerModelPreferences.work:unchanged clean"
+        assert run_with(base, Parts {}, NOON)? == "providerModelPreferences.work:retired"
+        assert doc(file) == r#"{"providerModelPreferences":{}}"#
+    }
+}

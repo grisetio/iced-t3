@@ -346,6 +346,67 @@ let
       selfTextGeneration = active && p.fork.selfTextGeneration;
     };
 
+  normalizeHiddenOptionValues =
+    models:
+    lib.filterAttrs (_: options: options != { }) (
+      lib.mapAttrs (
+        _: options: lib.filterAttrs (_: values: values != [ ]) (lib.mapAttrs (_: lib.unique) options)
+      ) models
+    );
+
+  compilePreference =
+    mode: id: p:
+    let
+      where = showSource [
+        "providers"
+        id
+      ];
+      validKey = key: lib.trim key != "" && key != "outPath";
+      assertions = [
+        (check (lib.all validKey (attrNames p.hiddenOptionValues)) "${where}.hiddenOptionValues: model names must not be blank or \"outPath\"")
+      ]
+      ++ lib.mapAttrsToList (
+        model: options:
+        check (lib.all validKey (attrNames options)) "${
+          showSource [
+            "providers"
+            id
+            "hiddenOptionValues"
+            model
+          ]
+        }: option ids must not be blank or \"outPath\""
+      ) p.hiddenOptionValues;
+      valid = lib.all (a: a.assertion) assertions;
+      hiddenOptionValues = normalizeHiddenOptionValues p.hiddenOptionValues;
+      hidesOptions = hiddenOptionValues != { };
+      fields =
+        if hidesOptions then
+          "{hiddenModels,hiddenOptionValues,modelOrder}"
+        else
+          "{hiddenModels,modelOrder}";
+    in
+    {
+      inherit assertions;
+      operation =
+        lib.optional (valid && (p.hiddenModels != [ ] || p.modelOrder != [ ] || hidesOptions))
+          (mkOp {
+            target = "serverSettings";
+            path = [
+              "providerModelPreferences"
+              id
+            ];
+            inherit mode;
+            strategy = "recordEntry";
+            value = {
+              hiddenModels = lib.unique p.hiddenModels;
+              inherit (p) modelOrder;
+            }
+            // lib.optionalAttrs hidesOptions { inherit hiddenOptionValues; };
+            retire = defaultRetire "recordEntry" mode;
+            source = "${where}.${fields}";
+          });
+    };
+
   normalizeTransport =
     t:
     let
@@ -550,32 +611,8 @@ let
         attrNames providerResults
       );
 
-      preferenceIds = filter (
-        id: cfg.providers.${id}.hiddenModels != [ ] || cfg.providers.${id}.modelOrder != [ ]
-      ) (attrNames cfg.providers);
-      preferenceOps = map (
-        id:
-        mkOp {
-          target = "serverSettings";
-          path = [
-            "providerModelPreferences"
-            id
-          ];
-          mode = cfg.providerModelPreferencesMode;
-          strategy = "recordEntry";
-          value = {
-            hiddenModels = lib.unique cfg.providers.${id}.hiddenModels;
-            inherit (cfg.providers.${id}) modelOrder;
-          };
-          retire = defaultRetire "recordEntry" cfg.providerModelPreferencesMode;
-          source = "${
-            showSource [
-              "providers"
-              id
-            ]
-          }.{hiddenModels,modelOrder}";
-        }
-      ) preferenceIds;
+      preferenceResults = lib.mapAttrs (compilePreference cfg.providerModelPreferencesMode) cfg.providers;
+      preferenceOps = concatMap (r: r.operation) (lib.attrValues preferenceResults);
 
       mcpResults = lib.mapAttrs compileMcpServer cfg.mcpServers;
       mcpOps = concatMap (r: r.operation) (lib.attrValues mcpResults);
@@ -700,6 +737,14 @@ let
           { };
       declaredGenerators =
         if isAttrs (declaredServer.textGenerators or null) then declaredServer.textGenerators else { };
+      declaredPreferences =
+        if isAttrs (declaredServer.providerModelPreferences or null) then
+          declaredServer.providerModelPreferences
+        else
+          { };
+      declaresHiddenOptionValues = lib.any (entry: isAttrs entry && entry ? hiddenOptionValues) (
+        lib.attrValues declaredPreferences
+      );
 
       instanceProblem =
         slot: allowExternal: id:
@@ -965,10 +1010,12 @@ let
         ++ lib.optional (sync == "supported") "serverClientSettingsSync"
         ++ lib.optional (sensitiveInstances != [ ]) "sensitiveProviderInstances"
         ++ lib.optional (selfTextGenerationInstances != [ ]) "selfTextGeneration"
+        ++ lib.optional declaresHiddenOptionValues "hiddenOptionValues"
       );
 
       assertions =
         concatMap (r: r.assertions) (lib.attrValues providerResults)
+        ++ concatMap (r: r.assertions) (lib.attrValues preferenceResults)
         ++ concatMap (r: r.assertions) (lib.attrValues mcpResults)
         ++ concatMap (r: r.assertions) (lib.attrValues themeResults)
         ++ concatMap (slot: roleResults.${slot}.assertions) setRoles

@@ -6,6 +6,8 @@ const CLIENT: str = "clientSettings"
 const DESKTOP: str = "desktopSettings"
 const KEYBINDINGS: str = "keybindings"
 const SIDEBAR: str = "defaultSidebarRowLayout"
+const PREFERENCES: str = "providerModelPreferences"
+const HIDDEN_OPTIONS: str = "hiddenOptionValues"
 const KNOWN_FORMATS: [(str, str); 5] = [
     ("serverSettings", "json-object"),
     ("desktopSettings", "json-object"),
@@ -13,7 +15,7 @@ const KNOWN_FORMATS: [(str, str); 5] = [
     ("keybindings", "json-array"),
     ("themes", "theme-files"),
 ]
-const ATOMIC_ROOTS: [str; 3] = ["backgroundActivity", "providerModelPreferences", "worktreeCleanup"]
+const ATOMIC_ROOTS: [str; 3] = ["backgroundActivity", PREFERENCES, "worktreeCleanup"]
 const CLIENT_SWITCHES: [str; 16] = [
     "confirmThreadDelete",
     "confirmThreadArchive",
@@ -531,7 +533,22 @@ priv fn persisted_forms(defaults: json.Value, path: Vec<str>, value: json.Value,
     } else if composite && sparse_composite(defaults, path, value) is .Some(sparse) {
         if sparse is .Object(entries) && !entries.is_empty() && !json.equal(sparse, value) { forms.push(sparse) }
     }
+    if decoded_preferences(path, value) is .Some(decoded) && !std.slice.any(forms, { form => json.equal(form, decoded) }) { forms.push(decoded) }
     forms
+}
+
+priv fn decoded_preferences(path: Vec<str>, value: json.Value) -> Option<json.Value> {
+    if path.is_empty() || path[0] != PREFERENCES { return .None }
+    let .Object(entries) = value else { return .None }
+    if path.len() == 2 { return if json.has(value, HIDDEN_OPTIONS) { .None } else { .Some(with_hidden_options(value)) } }
+    if path.len() != 1 { return .None }
+    if !std.slice.any(entries, { entry => entry.value is .Object(_) && !json.has(entry.value, HIDDEN_OPTIONS) }) { return .None }
+    .Some(.Object([json.field(entry.key, with_hidden_options(entry.value)) for entry in entries]))
+}
+
+priv fn with_hidden_options(preference: json.Value) -> json.Value {
+    if !(preference is .Object(_)) || json.has(preference, HIDDEN_OPTIONS) { return preference.clone() }
+    json.put(preference.clone(), [HIDDEN_OPTIONS.clone()], 0, .Object([]))
 }
 
 priv fn matches_default(defaults: json.Value, path: Vec<str>, value: json.Value, composite: bool) -> bool {

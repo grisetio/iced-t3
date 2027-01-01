@@ -244,6 +244,83 @@ for label, initial in [
         json.dumps(retired),
     )
 
+
+
+def with_empty_options(value):
+    """The entry as a T3 runtime with hiddenOptionValues saves it again."""
+    return {**value, "hiddenOptionValues": {}}
+
+
+codex_op = next(op for op in preference_ops if op["path"][1] == "codex")
+check(
+    "full: preferences without hiddenOptionValues also accept the empty object T3 saves",
+    all(op["expectedPersistedForms"] == [op["value"], with_empty_options(op["value"])] for op in preference_ops),
+    json.dumps(preference_ops),
+)
+
+
+def codex_preferences(value, mode="default", forms=None):
+    return [{**codex_op, "mode": mode, "value": value, "expectedPersistedForms": forms or [value]}]
+
+
+class PreferenceProfile:
+    def __init__(self, scratch, entries):
+        self.manifest = Path(scratch, "manifest.json")
+        self.state = Path(scratch, "userdata")
+        self.state.mkdir(mode=0o700)
+        self.settings = self.state / "settings.json"
+        self.save(entries)
+
+    def save(self, entries):
+        self.settings.write_text(json.dumps({"providerModelPreferences": entries}), encoding="utf-8")
+        self.settings.chmod(0o600)
+
+    def apply(self, operations):
+        self.manifest.write_text(json.dumps({**preference_manifest, "operations": operations}), encoding="utf-8")
+        rc, out = run([plan["reconcilerBin"], "apply", "--state-dir", str(self.state), "--manifest", str(self.manifest)])
+        assert rc == 0, out
+        return json.loads(self.settings.read_text(encoding="utf-8"))["providerModelPreferences"]
+
+
+def hiding(*values):
+    return {"hiddenModels": [], "hiddenOptionValues": {"gpt-6-luna": {"reasoningEffort": list(values)}}, "modelOrder": []}
+
+
+with tempfile.TemporaryDirectory() as scratch:
+    siblings = {"claudeWork": hiding("max")}
+    profile = PreferenceProfile(scratch, siblings)
+    for label, operations, expected in [
+        ("apply", codex_preferences(hiding("low")), hiding("low")),
+        ("update", codex_preferences(hiding("low", "high")), hiding("low", "high")),
+    ]:
+        live = profile.apply(operations)
+        check(f"preferences: hiddenOptionValues {label}", live == {**siblings, "codex": expected}, json.dumps(live))
+    edited = {**siblings, "codex": hiding("medium")}
+    profile.save(edited)
+    live = profile.apply(codex_preferences(hiding("low")))
+    check("preferences: default mode keeps edited hiddenOptionValues", live == edited, json.dumps(live))
+    live = profile.apply(codex_preferences(hiding("low"), mode="enforce"))
+    check("preferences: enforce mode replaces edited hiddenOptionValues", live == {**siblings, "codex": hiding("low")}, json.dumps(live))
+    live = profile.apply([])
+    check("preferences: retiring hiddenOptionValues keeps the other entries", live == siblings, json.dumps(live))
+
+with tempfile.TemporaryDirectory() as scratch:
+    siblings = {"claudeWork": with_empty_options(USER_PREFS)}
+    profile = PreferenceProfile(scratch, {**siblings, "codex": with_empty_options(codex_op["value"])})
+    before = profile.settings.read_bytes()
+    profile.apply([codex_op])
+    check("preferences: an added empty hiddenOptionValues is not a user edit", profile.settings.read_bytes() == before)
+    updated = {"hiddenModels": ["gpt-older"], "modelOrder": []}
+    update = codex_preferences(updated, forms=[updated, with_empty_options(updated)])
+    live = profile.apply(update)
+    check("preferences: a later Nix update still applies over it", live == {**siblings, "codex": updated}, json.dumps(live))
+    profile.save({**siblings, "codex": with_empty_options(updated)})
+    before = profile.settings.read_bytes()
+    profile.apply(update)
+    check("preferences: a second save by T3 stays unchanged", profile.settings.read_bytes() == before)
+    live = profile.apply([])
+    check("preferences: an entry T3 saved again is still retired", live == siblings, json.dumps(live))
+
 wrapper = Path(full_plan["wrapper"]).read_text(encoding="utf-8")
 manifest_path = full_plan["compiled"]
 for needle in [

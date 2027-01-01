@@ -1052,6 +1052,7 @@ in
                 "environmentTags"
                 "sensitiveProviderInstances"
                 "selfTextGeneration"
+                "hiddenOptionValues"
                 "elevation"
               ]
           )
@@ -1082,7 +1083,7 @@ in
             }
         }
 
-        def expect_oracle_failure(name, manifest, required_substrings, forbidden_substrings=()):
+        def run_oracle(manifest):
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
                 json.dump(manifest, tf)
                 mpath = tf.name
@@ -1102,15 +1103,18 @@ in
                     text=True,
                     capture_output=True,
                 )
-                combined = (res.stdout + "\n" + res.stderr).strip()
-                assert res.returncode != 0, f"{name}: expected failure, got rc=0: {combined}"
-                for sub in required_substrings:
-                    assert sub in combined, f"{name}: missing {sub!r} in output:\n{combined}"
-                for sub in forbidden_substrings:
-                    assert sub not in combined, f"{name}: unexpected {sub!r} in output:\n{combined}"
-                print(f"PASS negative [{name}]: rc={res.returncode}")
+                return res.returncode, (res.stdout + "\n" + res.stderr).strip()
             finally:
                 os.unlink(mpath)
+
+        def expect_oracle_failure(name, manifest, required_substrings, forbidden_substrings=()):
+            rc, combined = run_oracle(manifest)
+            assert rc != 0, f"{name}: expected failure, got rc=0: {combined}"
+            for sub in required_substrings:
+                assert sub in combined, f"{name}: missing {sub!r} in output:\n{combined}"
+            for sub in forbidden_substrings:
+                assert sub not in combined, f"{name}: unexpected {sub!r} in output:\n{combined}"
+            print(f"PASS negative [{name}]: rc={rc}")
 
         dead_key = "__iced_t3_nonexistent_setting_canary__"
         expect_oracle_failure(
@@ -1271,6 +1275,37 @@ in
             },
             ["__iced_t3_nonexistent_provider__", f"programs.t3.settings.{model_key}"],
         )
+
+        def preference_manifest(instance_id, extra):
+            return {
+                "schemaVersion": 1,
+                "targets": base_targets,
+                "operations": [
+                    {
+                        "id": "model-preferences",
+                        "target": "serverSettings",
+                        "path": ["providerModelPreferences", instance_id],
+                        "mode": "default",
+                        "strategy": "recordEntry",
+                        "value": {"hiddenModels": [], "modelOrder": ["gpt-6-luna"], **extra},
+                        "retire": "removeEntryIfOwned",
+                        "source": f"programs.t3.providers.{instance_id}",
+                    }
+                ],
+            }
+
+        rc, combined = run_oracle(preference_manifest(driver, {}))
+        assert rc == 0, f"upstream must accept preferences without hiddenOptionValues:\n{combined}"
+        for name, hidden in [
+            ("hidden-option-values", {"gpt-6-luna": {"reasoningEffort": ["minimal"]}}),
+            ("empty-hidden-option-values", {}),
+        ]:
+            expect_oracle_failure(
+                name,
+                preference_manifest(driver, {"hiddenOptionValues": hidden}),
+                [f"programs.t3.providers.{driver} (policy providerModelPreferences)", "ManagedPolicyFileError", "providerModelPreferences"],
+                ["cross-group policy error"],
+            )
 
         reserved_theme = facts["themes"]["reservedIds"][0]
         expect_oracle_failure(

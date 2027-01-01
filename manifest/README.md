@@ -117,6 +117,7 @@ For every operation (and every leaf inside `leafUnits`), `t3-oracle compile` com
 
 - It always includes the canonical `value` itself.
 - If `value` equals the runtime's built-in default from `defaults`, `t3-oracle compile` also appends `{"__iced_t3_absent__": true}`.
+- If a `providerModelPreferences` value omits `hiddenOptionValues`, `t3-oracle compile` also appends the same value with `"hiddenOptionValues": {}` (see section 6).
 - When comparing live disk state to `expectedPersistedForms`, a missing key on disk is represented as `{"__iced_t3_absent__": true}`.
 
 ### State transitions for three-way reconciliation (`mode: "default"`)
@@ -187,8 +188,31 @@ In `serverSettings` (`settings.json`), T3's built-in default for `providerModelP
 
 An operation manages `providerModelPreferences` in one of two shapes:
 
-- **Whole object:** `path: ["providerModelPreferences"]` with `strategy: "atomic"` (for `null`, `{}`, or a full object) or `strategy: "leaves"` (for a non-empty object `{ "<id>": { "hiddenModels": string[], "modelOrder": string[] } }`). With `"atomic"`, it replaces every instance's preferences, including ones T3 saved for instances Nix does not declare.
-- **Per instance:** `path: ["providerModelPreferences", "<id>"]` with `strategy: "recordEntry"` and a value of `{ "hiddenModels": string[], "modelOrder": string[] }`. The Nix modules compile `programs.t3.providers.<id>.{hiddenModels,modelOrder}` this way so entries for other instances survive activation and retirement. `retire: "removeEntryIfOwned"` removes only the owned entry.
+- **Whole object:** `path: ["providerModelPreferences"]` with `strategy: "atomic"` (for `null`, `{}`, or a full object) or `strategy: "leaves"` (for a non-empty object that maps each `<id>` to the record below). With `"atomic"`, it replaces every instance's preferences, including ones T3 saved for instances Nix does not declare.
+- **Per instance:** `path: ["providerModelPreferences", "<id>"]` with `strategy: "recordEntry"` and a record as its value. The Nix modules compile `programs.t3.providers.<id>.{hiddenModels,hiddenOptionValues,modelOrder}` this way so entries for other instances survive activation and retirement. `retire: "removeEntryIfOwned"` removes only the owned entry.
+
+Each instance's record has this shape, with no other keys:
+
+```json
+{
+  "hiddenModels": ["gpt-5-mini"],
+  "modelOrder": ["gpt-6-luna"],
+  "hiddenOptionValues": { "gpt-6-luna": { "reasoningEffort": ["minimal"] } }
+}
+```
+
+`hiddenModels` and `modelOrder` are required string arrays. `hiddenOptionValues` is optional and maps model names to option ids to arrays of hidden choice ids. Model names, option ids, and choice ids must not be blank, but any of the maps and arrays may be empty. Only runtimes with the `hiddenOptionValues` feature marker accept the field. Upstream T3 rejects it even as `{}`, so `programs.t3.providers.<id>` emits it only when it hides something.
+
+A runtime with this feature reads a missing `hiddenOptionValues` as `{}` and writes `"hiddenOptionValues": {}` into the entry the next time it saves settings. That is not a user edit, so when a declared record omits the field, `expectedPersistedForms` accepts both forms:
+
+```json
+[
+  { "hiddenModels": ["gpt-5-mini"], "modelOrder": [] },
+  { "hiddenModels": ["gpt-5-mini"], "hiddenOptionValues": {}, "modelOrder": [] }
+]
+```
+
+A whole-object value gets one extra form, with `{}` added to every record that omits the field. `value` itself never changes, and a record that declares `hiddenOptionValues` has no extra form.
 
 The two shapes overlap, so one manifest cannot use both. T3 rejects a policy that locks `providerModelPreferences.<id>` ("inside a setting that can be empty"), so `t3-oracle` combines every per-instance entry into one `providerModelPreferences` value for `t3 policy check`.
 

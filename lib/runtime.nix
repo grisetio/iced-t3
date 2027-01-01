@@ -10,6 +10,7 @@ let
     environmentTags = [ "environmentTags" ];
     sensitiveProviderInstances = [ "T3CODE_SENSITIVE_PROVIDER_INSTANCES" ];
     selfTextGeneration = [ "T3CODE_SELF_TEXT_GENERATION_PROVIDER_INSTANCES" ];
+    hiddenOptionValues = [ "hiddenOptionValues" ];
     elevation = [
       "elevation.sock"
       "t3-elevation"

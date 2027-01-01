@@ -523,3 +523,68 @@ test "an external reconciler receives the whole command line" {
         assert ask(base, "diff --check --reconciler $own")?.command.is_empty()
     }
 }
+
+test "freeze captures hidden option values and ignores the empty form T3 adds" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-hidden")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let file: str = "$base/state/settings.json"
+        let declared: str = r#"{"hiddenModels":["old"],"modelOrder":[]}"#
+        let hidden: str = r#"{"hiddenModels":[],"hiddenOptionValues":{"fastModelSelection":{"reasoningEffort":["low","minimal"]}},"modelOrder":["m"]}"#
+        let ops: Vec<str> = [sandbox.op(SERVER, "providerModelPreferences/team", "default", "recordEntry", declared)]
+        assert sandbox.compile(base, ops, "")? == ""
+        assert ask(base, "apply")?.code == 0
+        let rewritten: str = declared.replace(r#""modelOrder""#, r#""hiddenOptionValues":{},"modelOrder""#)
+        sandbox.put(file, "{\"providerModelPreferences\":{\"team\":$rewritten,\"work\":$hidden}}")?
+        assert ask(base, "diff --check")?.code == 0
+        let frozen: reconcile_cli.Outcome = ask(base, "freeze --target server --format json")?
+        assert frozen.code == 0 && frozen.err == "iced-t3 freeze: 1 unmanaged, 0 diverged, 0 managed\n"
+        let document: json.Value = sandbox.parsed(frozen.out)
+        assert sandbox.at(unit(document, "unmanaged", "providerModelPreferences/work"), "value") == hidden
+        assert sandbox.at(unit(document, "unmanaged", "providerModelPreferences/work"), "invalidSelection") == "absent"
+        assert sandbox.at(document, "diverged") == "[]"
+        let nix: str = ask(base, "freeze --target server")?.out
+        for line in [
+            "per-instance preferences require recordEntry (or set programs.t3.providers.work.{hiddenModels,hiddenOptionValues,modelOrder})",
+            "strategy = \"recordEntry\";",
+            "hiddenOptionValues = {",
+            "fastModelSelection = {",
+            "reasoningEffort = [",
+            "\"minimal\"",
+        ] { assert sandbox.mention(nix, line) == line }
+        ops.push(sandbox.op(SERVER, "providerModelPreferences/work", "default", "recordEntry", hidden))
+        assert sandbox.compile(base, ops, "")? == ""
+        assert ask(base, "apply")?.code == 0
+        assert ask(base, "freeze --target server")?.err == "iced-t3 freeze: 0 unmanaged, 0 diverged, 0 managed\n"
+        ops = [sandbox.op(SERVER, "providerModelPreferences/team", "default", "recordEntry", declared.replace("old", "new"))]
+        assert sandbox.compile(base, ops, "")? == ""
+        assert ask(base, "apply")?.code == 0
+        assert sandbox.at(sandbox.parsed(sandbox.text_of(file)), "providerModelPreferences") == r#"{"team":{"hiddenModels":["new"],"modelOrder":[]}}"#
+    }
+}
+
+test "check accepts well formed hidden option values and reports malformed ones" {
+    provide { std.sys.Host, std.os.Libc, sys_posix.Sqlite, sys_posix.Proc, commit.Checkpoint.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-hidden")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        for case in [
+            (r#"{"m":{"effort":["low"]},"fastModelSelection":{"effortModelSelection":["high"]}}"#, ""),
+            ("{}", ""),
+            ("[]", "providerModelPreferences.work.hiddenOptionValues: expected an object keyed by model"),
+            (r#"{"m":{"effort":"low"}}"#, "providerModelPreferences.work.hiddenOptionValues.m.effort: expected a list of non-empty strings"),
+        ] {
+            let value: str = "{\"hiddenModels\":[],\"hiddenOptionValues\":${case.0},\"modelOrder\":[]}"
+            sandbox.put("$base/raw.json", sandbox.raw(base, 2, [sandbox.op(SERVER, "providerModelPreferences/work", "default", "recordEntry", value)], ""))?
+            let seen: reconcile_cli.Outcome = ask(base, "check --manifest @BASE@/raw.json")?
+            if case.1 == "" {
+                assert seen.code == 0 && seen.out.starts_with("ok manifest ")
+            } else {
+                assert seen.code == 7 && sandbox.mention(seen.out, case.1) == case.1
+            }
+        }
+    }
+}

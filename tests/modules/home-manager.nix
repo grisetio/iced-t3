@@ -754,6 +754,117 @@ let
       ]).source == ''programs.t3.providers."my.codex".{hiddenModels,modelOrder}'';
   };
 
+  hiddenOptions = t3With {
+    providerModelPreferencesMode = "enforce";
+    providers = {
+      work = {
+        driver = "codex";
+        hiddenOptionValues = {
+          zeta.reasoningEffort = [
+            "minimal"
+            "low"
+            "minimal"
+          ];
+          alpha = {
+            verbosity = [ "high" ];
+            effort = [ "max" ];
+            unused = [ ];
+          };
+          spare = { };
+          hollow.effort = [ ];
+        };
+      };
+      "my.claude" = {
+        driver = "claudeAgent";
+        hiddenModels = [ "claude-old" ];
+        modelOrder = [ "claude-opus-5-6" ];
+        hiddenOptionValues.claude-opus-5-6.effort = [ "low" ];
+      };
+      pruned = {
+        driver = "codex";
+        hiddenModels = [ "gpt-old" ];
+        hiddenOptionValues = {
+          spare = { };
+          hollow.effort = [ ];
+        };
+      };
+      empty = {
+        driver = "codex";
+        hiddenOptionValues.hollow.effort = [ ];
+      };
+    };
+  };
+  hiddenOptionsOp =
+    id:
+    h.findOp hiddenOptions.programs.t3.rawManifest [
+      "providerModelPreferences"
+      id
+    ];
+  preferenceManifest =
+    provider:
+    builtins.toJSON
+      (t3With {
+        providers.work = {
+          driver = "codex";
+        }
+        // provider;
+      }).programs.t3.rawManifest;
+
+  hiddenOptionChecks = {
+    "hidden options: no failing assertions" = h.failingMessages hiddenOptions == [ ];
+    "hidden options: values are deduplicated, pruned and serialized in canonical key order" =
+      builtins.toJSON (hiddenOptionsOp "work").value
+      == ''{"hiddenModels":[],"hiddenOptionValues":{"alpha":{"effort":["max"],"verbosity":["high"]},"zeta":{"reasoningEffort":["minimal","low"]}},"modelOrder":[]}'';
+    "hidden options: combine with hiddenModels and modelOrder in one recordEntry" =
+      hiddenOptionsOp "my.claude" == {
+        id = "server.providerModelPreferences.my.claude";
+        target = "serverSettings";
+        path = [
+          "providerModelPreferences"
+          "my.claude"
+        ];
+        mode = "enforce";
+        strategy = "recordEntry";
+        value = {
+          hiddenModels = [ "claude-old" ];
+          hiddenOptionValues.claude-opus-5-6.effort = [ "low" ];
+          modelOrder = [ "claude-opus-5-6" ];
+        };
+        retire = "removeEntryIfOwned";
+        source = ''programs.t3.providers."my.claude".{hiddenModels,hiddenOptionValues,modelOrder}'';
+      };
+    "hidden options: entries that prune to nothing leave the operation as it was" =
+      builtins.toJSON (hiddenOptionsOp "pruned")
+      == ''{"id":"server.providerModelPreferences.pruned","mode":"enforce","path":["providerModelPreferences","pruned"],"retire":"removeEntryIfOwned","source":"programs.t3.providers.pruned.{hiddenModels,modelOrder}","strategy":"recordEntry","target":"serverSettings","value":{"hiddenModels":["gpt-old"],"modelOrder":[]}}'';
+    "hidden options: a provider with only empty entries gets no operation" =
+      !(h.hasOp hiddenOptions.programs.t3.rawManifest [
+        "providerModelPreferences"
+        "empty"
+      ]);
+    "hidden options: empty declarations keep the manifest byte-identical" =
+      lib.all
+        (
+          base:
+          lib.all
+            (
+              hiddenOptionValues:
+              preferenceManifest (base // { inherit hiddenOptionValues; }) == preferenceManifest base
+            )
+            [
+              { }
+              { spare = { }; }
+              { hollow.effort = [ ]; }
+            ]
+        )
+        [
+          { }
+          { modelOrder = [ "gpt-6-luna" ]; }
+        ];
+    "hidden options: blank values are rejected by the option type" = h.throws (preferenceManifest {
+      hiddenOptionValues.gpt-6-luna.effort = [ " " ];
+    });
+  };
+
   sensitive = t3With {
     providers.claudeWork = {
       driver = "claudeAgent";
@@ -767,6 +878,66 @@ let
     };
   };
   environmentTags = t3With { settings.default.environmentTags = [ "prod" ]; };
+
+  plainPreference = {
+    hiddenModels = [ ];
+    modelOrder = [ "gpt-6-luna" ];
+  };
+  hiddenPreference = plainPreference // {
+    hiddenOptionValues.gpt-6-luna.reasoningEffort = [ "minimal" ];
+  };
+  clearedPreference = plainPreference // {
+    hiddenOptionValues = { };
+  };
+  preferenceOperation = path: strategy: value: {
+    id = "freeze.providerModelPreferences";
+    target = "serverSettings";
+    mode = "default";
+    retire = "none";
+    inherit path strategy value;
+  };
+  hiddenOptionSources = {
+    "a typed provider".providers.work = {
+      driver = "codex";
+      hiddenOptionValues.gpt-6-luna.reasoningEffort = [ "minimal" ];
+    };
+    "settings.default".settings.default.providerModelPreferences.work = hiddenPreference;
+    "settings.enforce with an empty object".settings.enforce.providerModelPreferences = {
+      other = plainPreference;
+      work = clearedPreference;
+    };
+    "settings.seedOnce with a dotted key".settings.seedOnce."providerModelPreferences.work" =
+      hiddenPreference;
+    "settings.leaves".settings.leaves.providerModelPreferences.value.work = hiddenPreference;
+    "extraOperations".extraOperations = [
+      (preferenceOperation [
+        "providerModelPreferences"
+        "work"
+      ] "recordEntry" hiddenPreference)
+    ];
+    "extraOperations with an empty object".extraOperations = [
+      (preferenceOperation [
+        "providerModelPreferences"
+        "work"
+      ] "recordEntry" clearedPreference)
+    ];
+  };
+  plainPreferenceSources = {
+    "an empty typed provider".providers.work = {
+      driver = "codex";
+      hiddenModels = [ "gpt-old" ];
+      hiddenOptionValues.gpt-6-luna.reasoningEffort = [ ];
+    };
+    "plain settings".settings.default.providerModelPreferences.work = plainPreference;
+    "null settings".settings.default.providerModelPreferences = null;
+    "plain extraOperations".extraOperations = [
+      (preferenceOperation [
+        "providerModelPreferences"
+        "work"
+      ] "recordEntry" plainPreference)
+    ];
+  };
+  featuresOf = settings: (t3With settings).programs.t3.effectiveRequiredFeatures;
 
   forkChecks = {
     "fork: sensitive provider requires sensitiveProviderInstances" =
@@ -794,7 +965,19 @@ let
     "fork: environmentTags is emitted with its option source" =
       (h.findOp environmentTags.programs.t3.rawManifest [ "environmentTags" ]).source
       == "programs.t3.settings.default.environmentTags";
-  };
+  }
+  // lib.mapAttrs' (
+    name: settings:
+    lib.nameValuePair "fork: hiddenOptionValues from ${name} requires hiddenOptionValues" (
+      featuresOf settings == upstreamFeatures ++ [ "hiddenOptionValues" ]
+    )
+  ) hiddenOptionSources
+  // lib.mapAttrs' (
+    name: settings:
+    lib.nameValuePair "fork: ${name} adds no hiddenOptionValues feature" (
+      featuresOf settings == upstreamFeatures
+    )
+  ) plainPreferenceSources;
 
   deadKey = t3With { settings.enforce.codexAccountUsageEnabled = true; };
   badDriver = t3With {
@@ -1030,6 +1213,16 @@ let
       rejected = policySupportOf "https://example.com/support?%74oken=secret123";
       control = policySupportOf "https://example.com/support?lang=en";
     };
+    "provider hiddenOptionValues URL credentials" = {
+      rejected = rawOf {
+        providers.work.driver = "codex";
+        providers.work.hiddenOptionValues.gpt-6-luna.endpoint = [ "https://user:secret@api.internal" ];
+      };
+      control = rawOf {
+        providers.work.driver = "codex";
+        providers.work.hiddenOptionValues.gpt-6-luna.endpoint = [ "https://api.internal" ];
+      };
+    };
     "theme css embedded credentials" = {
       rejected = rawOf {
         themes.bad = {
@@ -1050,8 +1243,41 @@ let
     "secret control evaluates: ${name}" = h.evaluates c.control;
   }) secretCases;
 
+  badHiddenOptionKeys =
+    let
+      badKeys = {
+        "an empty" = "";
+        "a blank" = "   ";
+        "an outPath" = "outPath";
+      };
+      refuses =
+        hiddenOptionValues: message:
+        let
+          cfg = t3With {
+            providers.work = {
+              driver = "codex";
+              hiddenModels = [ "gpt-old" ];
+              inherit hiddenOptionValues;
+            };
+          };
+        in
+        h.assertionFails cfg [
+          "programs.t3.providers.work.hiddenOptionValues"
+          message
+        ]
+        && !(lib.hasInfix "providerModelPreferences" (builtins.toJSON cfg.programs.t3.rawManifest));
+    in
+    lib.concatMapAttrs (name: key: {
+      "assertion: hiddenOptionValues with ${name} model name" =
+        refuses { ${key}.effort = [ "low" ]; } "model names must not be blank"
+        && refuses { ${key} = { }; } "model names must not be blank";
+      "assertion: hiddenOptionValues with ${name} option id" =
+        refuses { gpt-6-luna.${key} = [ "low" ]; } "option ids must not be blank"
+        && refuses { gpt-6-luna.${key} = [ ]; } "option ids must not be blank";
+    }) badKeys;
+
   stub = pkgs.writeShellScriptBin "t3-reconcile" "exit 0";
-  assertionChecks = {
+  assertionChecks = badHiddenOptionKeys // {
     "assertion: role without a usable candidate" =
       h.assertionFails
         (t3With {
@@ -1597,6 +1823,7 @@ in
     // serviceChecks
     // themeChecks
     // preferenceChecks
+    // hiddenOptionChecks
     // forkChecks
     // secretChecks
     // assertionChecks
@@ -1642,6 +1869,10 @@ in
         name = "selfTextGeneration";
         features = scannerFeatures selfText;
       }
+      {
+        name = "hiddenOptionValues";
+        features = scannerFeatures hiddenOptions;
+      }
     ];
     oracleFailures = [
       {
@@ -1650,6 +1881,14 @@ in
         expect = [
           "environmentTags"
           "programs.t3.settings.default.environmentTags"
+        ];
+      }
+      {
+        name = "fork-only hiddenOptionValues";
+        manifest = toFile "hidden-options.json" hiddenOptions.programs.t3.rawManifest;
+        expect = [
+          "hiddenOptionValues"
+          "programs.t3.providers.work.{hiddenModels,hiddenOptionValues,modelOrder}"
         ];
       }
       {

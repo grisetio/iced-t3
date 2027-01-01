@@ -228,6 +228,16 @@ let
           default = [ ];
           description = "Models hidden in the picker (compiled into `providerModelPreferences.${name}`).";
         };
+        hiddenOptionValues = mkOption {
+          type = types.attrsOf (types.attrsOf (types.listOf types.nonEmptyStr));
+          default = { };
+          example = literalExpression ''
+            {
+              gpt-6-luna.reasoningEffort = [ "minimal" ];
+            }
+          '';
+          description = "Fork-only: option choices hidden in the picker, by model and then by option id (compiled into `providerModelPreferences.${name}.hiddenOptionValues`). Empty models and options are dropped. Requires the `hiddenOptionValues` runtime feature.";
+        };
         modelOrder = mkOption {
           type = types.listOf types.str;
           default = [ ];
@@ -799,7 +809,7 @@ in
     providerModelPreferencesMode = mkOption {
       type = modeType;
       default = "default";
-      description = "Ownership mode for each managed `providerModelPreferences.<id>` entry.";
+      description = "Ownership mode for each managed `providerModelPreferences.<id>` entry, compiled from `hiddenModels`, `hiddenOptionValues`, and `modelOrder`.";
     };
 
     mcpServers = mkOption {

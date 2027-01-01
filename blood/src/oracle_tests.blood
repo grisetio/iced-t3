@@ -349,3 +349,80 @@ test "catalog, codec and rules default to the wrapper environment" {
         assert ask(base, "$line --introspection @BASE@/cache.json", [])?.err.contains("introspection cache version 9.8.6 does not match selected T3 runtime 9.8.7")
     }
 }
+
+test "hidden option values are compiled with the form T3 saves for omitted ones" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-hidden")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let server: str = "serverSettings"
+        let hidden: str = r#"{"hiddenModels":["y"],"hiddenOptionValues":{"fastModelSelection":{"effortModelSelection":["low","high"]},"none":{},"spare":{"effort":[]}},"modelOrder":[]}"#
+        let plain: str = r#"{"hiddenModels":[],"modelOrder":["x"]}"#
+        let decoded: str = r#"{"hiddenModels":[],"hiddenOptionValues":{},"modelOrder":["x"]}"#
+        let entries: str = sandbox.raw(base, 2, [
+            sandbox.op(server, "providerModelPreferences/work", "default", "recordEntry", hidden),
+            sandbox.op(server, "providerModelPreferences/plain", "default", "recordEntry", plain),
+            sandbox.op(server, "providerModelPreferences/cleared", "enforce", "recordEntry", decoded),
+            sandbox.op(server, "providerModelPreferences/oddModelSelection", "default", "recordEntry", plain),
+        ], "")
+        assert compile_raw(base, entries, "")? == "ok"
+        assert compiled(base, "operations/0/value") == hidden && compiled(base, "operations/0/expectedPersistedForms") == "[$hidden]"
+        assert compiled(base, "operations/1/value") == plain && compiled(base, "operations/1/expectedPersistedForms") == "[$plain,$decoded]"
+        assert compiled(base, "operations/2/expectedPersistedForms") == "[$decoded]"
+        assert compiled(base, "operations/3/expectedPersistedForms") == "[$plain,$decoded]"
+        let groups: Vec<server_policy.Group> = server_policy.groups(operations.read_all(sandbox.parsed(entries))?, server_policy.drivers(.None))?
+        assert sandbox.at(server_policy.document(groups, .Null), "settings/providerModelPreferences/value/work") == hidden
+        assert sandbox.at(server_policy.document(groups, .Null), "settings/providerModelPreferences/value/plain") == plain
+        for case in [
+            ("{\"plain\":$plain,\"work\":$hidden}", "[{\"plain\":$plain,\"work\":$hidden},{\"plain\":$decoded,\"work\":$hidden}]"),
+            ("{\"work\":$hidden}", "[{\"work\":$hidden}]"),
+            ("{\"cleared\":$decoded}", "[{\"cleared\":$decoded}]"),
+            ("{}", r#"[{},{"__iced_t3_absent__":true}]"#),
+            ("null", "[null]"),
+        ] {
+            assert compile_raw(base, sandbox.raw(base, 2, [sandbox.op(server, "providerModelPreferences", "default", "atomic", case.0)], ""), "")? == "ok"
+            assert compiled(base, "operations/0/value") == case.0 && compiled(base, "operations/0/expectedPersistedForms") == case.1
+        }
+        let leaves: str = sandbox.op(server, "providerModelPreferences", "default", "leaves", "{\"work\":$hidden}")
+        assert compile_raw(base, sandbox.raw(base, 2, [leaves], ""), "")? == "ok"
+        assert compiled(base, "operations/0/leafUnits/1") == r#"{"expectedPersistedForms":[["low","high"]],"path":["providerModelPreferences","work","hiddenOptionValues","fastModelSelection","effortModelSelection"],"value":["low","high"]}"#
+    }
+}
+
+test "malformed hidden option values are refused for one instance and for the whole setting" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-malformed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = tmp.path()
+        sandbox.install(base)?
+        let server: str = "serverSettings"
+        for case in [
+            (r#"["m"]"#, "providerModelPreferences.work.hiddenOptionValues: expected an object keyed by model"),
+            ("null", "providerModelPreferences.work.hiddenOptionValues: expected an object keyed by model"),
+            (r#"{"":{"effort":["low"]}}"#, "providerModelPreferences.work.hiddenOptionValues: expected non-empty model names"),
+            (r#"{"  ":{}}"#, "providerModelPreferences.work.hiddenOptionValues: expected non-empty model names"),
+            (r#"{"m":["effort"]}"#, "providerModelPreferences.work.hiddenOptionValues.m: expected an object keyed by option id"),
+            (r#"{"m":null}"#, "providerModelPreferences.work.hiddenOptionValues.m: expected an object keyed by option id"),
+            (r#"{"m":{"":["low"]}}"#, "providerModelPreferences.work.hiddenOptionValues.m: expected non-empty option ids"),
+            (r#"{"m":{" ":[]}}"#, "providerModelPreferences.work.hiddenOptionValues.m: expected non-empty option ids"),
+            (r#"{"m":{"effort":"low"}}"#, "providerModelPreferences.work.hiddenOptionValues.m.effort: expected a list of non-empty strings"),
+            (r#"{"m":{"effort":{"low":true}}}"#, "providerModelPreferences.work.hiddenOptionValues.m.effort: expected a list of non-empty strings"),
+            (r#"{"m":{"effort":["low",""]}}"#, "providerModelPreferences.work.hiddenOptionValues.m.effort: expected a list of non-empty strings"),
+            (r#"{"m":{"effort":["\u00a0"]}}"#, "providerModelPreferences.work.hiddenOptionValues.m.effort: expected a list of non-empty strings"),
+            (r#"{"m":{"effort":["low",1]}}"#, "providerModelPreferences.work.hiddenOptionValues.m.effort: expected a list of non-empty strings"),
+        ] {
+            let entry: str = "{\"hiddenModels\":[],\"hiddenOptionValues\":${case.0},\"modelOrder\":[]}"
+            for op in [
+                sandbox.op(server, "providerModelPreferences/work", "default", "recordEntry", entry),
+                sandbox.op(server, "providerModelPreferences", "default", "atomic", "{\"work\":$entry}"),
+            ] {
+                let refused: str = compile_raw(base, sandbox.raw(base, 2, [op.clone()], ""), "")?
+                assert refused.starts_with("1 t3-oracle: ") && sandbox.mention(refused, case.1) == case.1
+                assert sandbox.text_of("$base/out.json") == "absent"
+            }
+        }
+        let typo: str = sandbox.op(server, "providerModelPreferences/work", "default", "recordEntry", r#"{"hiddenModels":[],"hiddenOptionValue":{},"modelOrder":[]}"#)
+        assert compile_raw(base, sandbox.raw(base, 2, [typo], ""), "")?.contains("unknown field(s) hiddenOptionValue")
+    }
+}
