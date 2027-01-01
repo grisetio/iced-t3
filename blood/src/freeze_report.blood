@@ -269,7 +269,7 @@ priv fn place_value(unit: freeze.Unit, mode: str, comments: Vec<str>, mut draft:
     draft.extra_titled = true
     for comment in comments { lines.push(comment.clone()) }
     if preference && unit.path.len() == 2 {
-        lines.push("per-instance preferences require recordEntry (or set programs.t3.providers.${nix_format.name(unit.path[1])?}.{hiddenModels,modelOrder})")
+        lines.push("per-instance preferences require recordEntry (or set programs.t3.providers.${nix_format.name(unit.path[1])?}.{hiddenModels,hiddenOptionValues,modelOrder})")
     }
     draft.extra.push(nix_format.Group { comments: lines, items: [extra_operation(unit, mode)] })
 }

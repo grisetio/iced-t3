@@ -3,6 +3,7 @@ namespace server_policy
 const PROVIDERS: str = "providerInstances"
 const GENERATORS: str = "textGenerators"
 const PREFERENCES: str = "providerModelPreferences"
+const HIDDEN_OPTIONS: str = "hiddenOptionValues"
 const CLEANUP: str = "storageCleanup"
 const COMPANION: str = "worktreeCleanup"
 const SELECTION_SUFFIX: str = "ModelSelection"
@@ -152,6 +153,8 @@ priv fn is_text(value: json.Value, key: str) -> bool { !(json.get(value, key) is
 
 priv fn is_text_list(value: json.Value) -> bool { value is .List(items) && std.slice.all(items, { item => item is .Str(_) }) }
 
+priv fn is_name_list(value: json.Value) -> bool { value is .List(items) && std.slice.all(items, { item => item is .Str(text) && !unicode.is_blank(text) }) }
+
 priv fn check_instance(name: str, instance: json.Value, label: str) fails { errors.Error } {
     let where_: str = "$label: $PROVIDERS.$name"
     shape.require(!unicode.is_blank(name) && instance is .Object(_), "$where_: expected a named instance object")?
@@ -264,11 +267,24 @@ priv fn check_models(models: json.Value, where_: str) fails { errors.Error } {
 }
 
 priv fn check_preference(name: str, value: json.Value, where_: str) fails { errors.Error } {
-    operations.fields(value, where_, ["hiddenModels", "modelOrder"], [])?
+    operations.fields(value, where_, ["hiddenModels", "modelOrder"], [HIDDEN_OPTIONS])?
     shape.require(
         !unicode.is_blank(name) && is_text_list(section(value, "hiddenModels")) && is_text_list(section(value, "modelOrder")),
         "$where_: invalid model preferences",
     )?
+    if json.get(value, HIDDEN_OPTIONS) is .Some(hidden) { check_hidden_options(hidden, "$where_: $PREFERENCES.$name.$HIDDEN_OPTIONS")? }
+}
+
+priv fn check_hidden_options(hidden: json.Value, where_: str) fails { errors.Error } {
+    let .Object(models) = hidden else { fail errors.validation("$where_: expected an object keyed by model") }
+    for model in models {
+        shape.require(!unicode.is_blank(model.key), "$where_: expected non-empty model names")?
+        let .Object(options) = model.value else { fail errors.validation("$where_.${model.key}: expected an object keyed by option id") }
+        for option in options {
+            shape.require(!unicode.is_blank(option.key), "$where_.${model.key}: expected non-empty option ids")?
+            shape.require(is_name_list(option.value), "$where_.${model.key}.${option.key}: expected a list of non-empty strings")?
+        }
+    }
 }
 
 priv fn check_preferences(op: operations.Op) fails { errors.Error } {
@@ -322,6 +338,7 @@ priv fn selections(path: Vec<str>, value: json.Value) -> Vec<operations.Leaf> {
 }
 
 pub fn check_selections(op: operations.Op, providers: json.Value, generators: json.Value, disabled: Drivers) fails { errors.Error } {
+    if op.path[0] == PREFERENCES { return }
     let label: str = op.describe()
     let nested: bool = std.slice.any(op.path.view_of()[..op.path.len() - 1], { segment => segment.ends_with(SELECTION_SUFFIX) })
     shape.require(!nested, "$label: manage ModelSelection as a whole with atomic strategy")?
